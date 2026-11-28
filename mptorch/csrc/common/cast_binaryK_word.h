@@ -13,8 +13,8 @@
 // and a loop that branches cannot be vectorized at all.
 // Each function below computes every arm of its cast on every input, as
 // integer arithmetic on the word, and selects one: the same expressions,
-// in the same order, as the shipped arms, so the result is the shipped
-// cast's word for word. dev/benchmarks/sweeps/cpu_word_cast_sweep.cpp holds
+// in the same order, as the shipped arms, so the result is bit-identical to
+// the shipped cast. dev/benchmarks/sweeps/cpu_word_cast_sweep.cpp holds
 // them to the shipped casts over all 2^32 binary32 inputs.
 //
 // They read the same BinaryKParams, and nothing new: adding a field would
@@ -212,8 +212,8 @@ inline bool word_cast_format(bool is_signed, SubnormalsMode subnormals, const Bi
          p.man_bits <= 22;
 }
 
-// The cast of x to the format p describes, rounded as RM says, word for word
-// the shipped cast for a format word_cast_format admits.
+// The cast of x to the format p describes, rounded as RM says, bit-identical
+// to the shipped cast for any format word_cast_format admits.
 template <RoundMode RM>
 inline float cast_binaryK_word(float x, const BinaryKParams &p)
 {

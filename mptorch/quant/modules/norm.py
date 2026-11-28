@@ -1,11 +1,12 @@
-"""Softmax and norm modules that round as a ``SoftmaxFormats`` or ``NormFormats`` says.
+"""Softmax and normalization modules rounded by ``SoftmaxFormats`` or ``NormFormats``.
 
-Each class is its torch class with a ``formats`` attribute: ``None`` runs the
-torch module's own forward, and a :class:`~mptorch.quant.SoftmaxFormats` or
-:class:`~mptorch.quant.NormFormats` runs the matching
-``mptorch.quant.functional.norm`` op. Their parameters, buffers and
-``state_dict`` are torch's. :func:`~mptorch.quant.convert_` turns torch's
-softmax and norm modules into these.
+Each class subclasses its PyTorch counterpart and adds a ``formats`` attribute.
+When ``formats`` is ``None``, the module runs PyTorch's standard forward pass.
+When set to a :class:`~mptorch.quant.SoftmaxFormats` or
+:class:`~mptorch.quant.NormFormats`, it runs the matching op in
+:mod:`mptorch.quant.functional.norm`. Parameters, buffers, and ``state_dict``
+keys match PyTorch identically. :func:`~mptorch.quant.convert_` replaces
+PyTorch softmax and normalization modules with these.
 """
 
 from typing import Any
@@ -17,8 +18,28 @@ from ..functional.norm import qbatchnorm, qgroupnorm, qlayernorm, qrmsnorm, qsof
 
 
 class QSoftmax(nn.Softmax):
-    """:class:`torch.nn.Softmax` that rounds as ``formats``, a
-    :class:`~mptorch.quant.SoftmaxFormats`, says (:func:`~mptorch.quant.qsoftmax`)."""
+    """Quantized :class:`torch.nn.Softmax` backed by :func:`~mptorch.quant.qsoftmax`.
+
+    Forwards ``dim`` to :class:`torch.nn.Softmax`. When ``formats`` is ``None``,
+    the forward pass falls back to PyTorch's :class:`torch.nn.Softmax`.
+
+    Args:
+        dim: Dimension along which softmax is computed, forwarded to
+            :class:`torch.nn.Softmax`. Default: ``None``
+        formats: Rounding configuration, accepting a
+            :class:`~mptorch.quant.SoftmaxFormats` or ``None``. ``None`` falls
+            back to standard PyTorch. Default: ``None``
+
+    Example::
+
+        >>> import torch
+        >>> from mptorch import BinaryK
+        >>> from mptorch.quant import QSoftmax, SoftmaxFormats
+        >>> fmt = BinaryK(16, 11)
+        >>> sm = QSoftmax(dim=-1, formats=SoftmaxFormats.uniform(fmt, fmt))
+        >>> sm(torch.randn(2, 4)).shape
+        torch.Size([2, 4])
+    """
 
     _mptorch_owned = True
 
@@ -27,15 +48,37 @@ class QSoftmax(nn.Softmax):
         self.formats = formats
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        """The softmax, rounded as ``formats`` says (torch's with ``None``)."""
+        """Compute softmax rounded by ``formats``, or PyTorch's ``nn.Softmax`` when ``None``."""
         if self.formats is None:
             return super().forward(input)
         return qsoftmax(input, self.dim, self.formats)
 
 
 class QLayerNorm(nn.LayerNorm):
-    """:class:`torch.nn.LayerNorm` that rounds as ``formats`` says
-    (:func:`~mptorch.quant.qlayernorm`)."""
+    """Quantized :class:`torch.nn.LayerNorm` backed by :func:`~mptorch.quant.qlayernorm`.
+
+    Forwards all positional and keyword constructor arguments to
+    :class:`torch.nn.LayerNorm`, keeping identical parameters and
+    ``state_dict`` keys. When ``formats`` is ``None``, the forward pass falls
+    back to PyTorch's :class:`torch.nn.LayerNorm`.
+
+    Args:
+        *args: Positional arguments forwarded to :class:`torch.nn.LayerNorm`.
+        formats: Rounding configuration, accepting a
+            :class:`~mptorch.quant.NormFormats` or ``None``. ``None`` falls
+            back to standard PyTorch. Default: ``None``
+        **kwargs: Keyword arguments forwarded to :class:`torch.nn.LayerNorm`.
+
+    Example::
+
+        >>> import torch
+        >>> from mptorch import BinaryK
+        >>> from mptorch.quant import NormFormats, QLayerNorm
+        >>> fmt = BinaryK(16, 11)
+        >>> ln = QLayerNorm(8, formats=NormFormats.uniform(fmt, fmt))
+        >>> ln(torch.randn(2, 8)).shape
+        torch.Size([2, 8])
+    """
 
     _mptorch_owned = True
 
@@ -44,7 +87,7 @@ class QLayerNorm(nn.LayerNorm):
         self.formats = formats
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        """The norm, rounded as ``formats`` says (torch's with ``None``)."""
+        """Apply layer norm rounded by ``formats``, or PyTorch's ``nn.LayerNorm`` when ``None``."""
         if self.formats is None:
             return super().forward(input)
         return qlayernorm(
@@ -53,8 +96,20 @@ class QLayerNorm(nn.LayerNorm):
 
 
 class QRMSNorm(nn.RMSNorm):
-    """:class:`torch.nn.RMSNorm` that rounds as ``formats`` says
-    (:func:`~mptorch.quant.qrmsnorm`)."""
+    """Quantized :class:`torch.nn.RMSNorm` backed by :func:`~mptorch.quant.qrmsnorm`.
+
+    Forwards all positional and keyword constructor arguments to
+    :class:`torch.nn.RMSNorm`, keeping identical parameters and ``state_dict``
+    keys. When ``formats`` is ``None``, the forward pass falls back to
+    PyTorch's :class:`torch.nn.RMSNorm`.
+
+    Args:
+        *args: Positional arguments forwarded to :class:`torch.nn.RMSNorm`.
+        formats: Rounding configuration, accepting a
+            :class:`~mptorch.quant.NormFormats` or ``None``. ``None`` falls
+            back to standard PyTorch. Default: ``None``
+        **kwargs: Keyword arguments forwarded to :class:`torch.nn.RMSNorm`.
+    """
 
     _mptorch_owned = True
 
@@ -63,15 +118,27 @@ class QRMSNorm(nn.RMSNorm):
         self.formats = formats
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """The norm, rounded as ``formats`` says (torch's with ``None``)."""
+        """Apply RMS norm rounded by ``formats``, or PyTorch's ``nn.RMSNorm`` when ``None``."""
         if self.formats is None:
             return super().forward(x)
         return qrmsnorm(x, self.normalized_shape, self.weight, self.eps, self.formats)
 
 
 class QGroupNorm(nn.GroupNorm):
-    """:class:`torch.nn.GroupNorm` that rounds as ``formats`` says
-    (:func:`~mptorch.quant.qgroupnorm`)."""
+    """Quantized :class:`torch.nn.GroupNorm` backed by :func:`~mptorch.quant.qgroupnorm`.
+
+    Forwards all positional and keyword constructor arguments to
+    :class:`torch.nn.GroupNorm`, keeping identical parameters and
+    ``state_dict`` keys. When ``formats`` is ``None``, the forward pass falls
+    back to PyTorch's :class:`torch.nn.GroupNorm`.
+
+    Args:
+        *args: Positional arguments forwarded to :class:`torch.nn.GroupNorm`.
+        formats: Rounding configuration, accepting a
+            :class:`~mptorch.quant.NormFormats` or ``None``. ``None`` falls
+            back to standard PyTorch. Default: ``None``
+        **kwargs: Keyword arguments forwarded to :class:`torch.nn.GroupNorm`.
+    """
 
     _mptorch_owned = True
 
@@ -80,21 +147,24 @@ class QGroupNorm(nn.GroupNorm):
         self.formats = formats
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        """The norm, rounded as ``formats`` says (torch's with ``None``)."""
+        """Apply group norm rounded by ``formats``, or PyTorch's ``nn.GroupNorm`` when ``None``."""
         if self.formats is None:
             return super().forward(input)
         return qgroupnorm(input, self.num_groups, self.weight, self.bias, self.eps, self.formats)
 
 
 class _QBatchNorm:
-    """The forward of the three batch norm modules: torch's ``_BatchNorm``
-    forward (the momentum, ``num_batches_tracked``, the choice of the
-    batch's statistics or the running ones), then :func:`~mptorch.quant.qbatchnorm`."""
+    """Shared forward pass for quantized batch normalization modules.
+
+    Mirrors PyTorch's ``_BatchNorm`` logic (momentum, ``num_batches_tracked``,
+    and selection between batch and running statistics), then dispatches to
+    :func:`~mptorch.quant.qbatchnorm`.
+    """
 
     formats: Any
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        """The norm, rounded as ``formats`` says (torch's with ``None``)."""
+        """Apply batch norm rounded by ``formats``, or PyTorch's ``_BatchNorm`` when ``None``."""
         bn = self
         assert isinstance(bn, nn.modules.batchnorm._BatchNorm)
         if self.formats is None:
@@ -129,8 +199,20 @@ class _QBatchNorm:
 
 
 class QBatchNorm1d(_QBatchNorm, nn.BatchNorm1d):
-    """:class:`torch.nn.BatchNorm1d` that rounds as ``formats`` says
-    (:func:`~mptorch.quant.qbatchnorm`)."""
+    """Quantized :class:`torch.nn.BatchNorm1d` backed by :func:`~mptorch.quant.qbatchnorm`.
+
+    Forwards all positional and keyword constructor arguments to
+    :class:`torch.nn.BatchNorm1d`, keeping identical parameters, running
+    buffers, and ``state_dict`` keys. When ``formats`` is ``None``, the forward
+    pass falls back to PyTorch's :class:`torch.nn.BatchNorm1d`.
+
+    Args:
+        *args: Positional arguments forwarded to :class:`torch.nn.BatchNorm1d`.
+        formats: Rounding configuration, accepting a
+            :class:`~mptorch.quant.NormFormats` or ``None``. ``None`` falls
+            back to standard PyTorch. Default: ``None``
+        **kwargs: Keyword arguments forwarded to :class:`torch.nn.BatchNorm1d`.
+    """
 
     _mptorch_owned = True
 
@@ -140,8 +222,20 @@ class QBatchNorm1d(_QBatchNorm, nn.BatchNorm1d):
 
 
 class QBatchNorm2d(_QBatchNorm, nn.BatchNorm2d):
-    """:class:`torch.nn.BatchNorm2d` that rounds as ``formats`` says
-    (:func:`~mptorch.quant.qbatchnorm`)."""
+    """Quantized :class:`torch.nn.BatchNorm2d` backed by :func:`~mptorch.quant.qbatchnorm`.
+
+    Forwards all positional and keyword constructor arguments to
+    :class:`torch.nn.BatchNorm2d`, keeping identical parameters, running
+    buffers, and ``state_dict`` keys. When ``formats`` is ``None``, the forward
+    pass falls back to PyTorch's :class:`torch.nn.BatchNorm2d`.
+
+    Args:
+        *args: Positional arguments forwarded to :class:`torch.nn.BatchNorm2d`.
+        formats: Rounding configuration, accepting a
+            :class:`~mptorch.quant.NormFormats` or ``None``. ``None`` falls
+            back to standard PyTorch. Default: ``None``
+        **kwargs: Keyword arguments forwarded to :class:`torch.nn.BatchNorm2d`.
+    """
 
     _mptorch_owned = True
 
@@ -151,8 +245,20 @@ class QBatchNorm2d(_QBatchNorm, nn.BatchNorm2d):
 
 
 class QBatchNorm3d(_QBatchNorm, nn.BatchNorm3d):
-    """:class:`torch.nn.BatchNorm3d` that rounds as ``formats`` says
-    (:func:`~mptorch.quant.qbatchnorm`)."""
+    """Quantized :class:`torch.nn.BatchNorm3d` backed by :func:`~mptorch.quant.qbatchnorm`.
+
+    Forwards all positional and keyword constructor arguments to
+    :class:`torch.nn.BatchNorm3d`, keeping identical parameters, running
+    buffers, and ``state_dict`` keys. When ``formats`` is ``None``, the forward
+    pass falls back to PyTorch's :class:`torch.nn.BatchNorm3d`.
+
+    Args:
+        *args: Positional arguments forwarded to :class:`torch.nn.BatchNorm3d`.
+        formats: Rounding configuration, accepting a
+            :class:`~mptorch.quant.NormFormats` or ``None``. ``None`` falls
+            back to standard PyTorch. Default: ``None``
+        **kwargs: Keyword arguments forwarded to :class:`torch.nn.BatchNorm3d`.
+    """
 
     _mptorch_owned = True
 

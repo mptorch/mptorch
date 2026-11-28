@@ -1,13 +1,15 @@
-"""Activation modules that round as an ``ActivationFormats`` says.
+"""Activation modules that round according to an ``ActivationFormats``.
 
-Each class is its torch class with a ``formats`` attribute: ``None`` runs the
-torch module's own forward, ``inplace`` included, and an
-:class:`~mptorch.quant.ActivationFormats` runs the matching
-``mptorch.quant.functional.activation`` op, out of place even when
-``inplace`` is set (a rounded result is a new tensor, so the input is never
-written); :class:`QPWLActivation` evaluates a table. :class:`QSoftmax` is
-with the norms, in ``modules/norm.py``. :func:`~mptorch.quant.convert_` turns
-torch's activation modules into these.
+Each activation subclasses its PyTorch module and adds a ``formats`` attribute.
+When ``formats`` is ``None``, the module runs PyTorch's standard forward pass
+(honoring ``inplace`` where supported). When set to an
+:class:`~mptorch.quant.ActivationFormats`, it runs the matching op in
+:mod:`mptorch.quant.functional.activation` out of place, even when ``inplace``
+is ``True``, because rounding always produces a new tensor.
+
+:class:`QPWLActivation` evaluates a custom piecewise-linear table directly.
+:class:`QSoftmax` lives alongside normalization layers in ``modules/norm.py``.
+:func:`~mptorch.quant.convert_` replaces PyTorch activation modules with these.
 """
 
 from typing import Any
@@ -20,7 +22,27 @@ from ..functional.pwl import qpwl
 
 
 class QGELU(nn.GELU):
-    """:class:`torch.nn.GELU` that rounds as ``formats`` says (:func:`~mptorch.quant.qgelu`)."""
+    """Quantized :class:`torch.nn.GELU` backed by :func:`~mptorch.quant.qgelu`.
+
+    Forwards ``approximate`` to :class:`torch.nn.GELU`. When ``formats`` is
+    ``None``, the forward pass falls back to PyTorch's :class:`torch.nn.GELU`.
+
+    Args:
+        approximate: GELU approximation mode (``"none"`` or ``"tanh"``),
+            forwarded to :class:`torch.nn.GELU`. Default: ``"none"``
+        formats: Rounding configuration, accepting an
+            :class:`~mptorch.quant.ActivationFormats` or ``None``. ``None``
+            falls back to standard PyTorch. Default: ``None``
+
+    Example::
+
+        >>> import torch
+        >>> from mptorch import BinaryK
+        >>> from mptorch.quant import ActivationFormats, QGELU
+        >>> act = QGELU(formats=ActivationFormats.uniform(BinaryK(8, 4)))
+        >>> act(torch.randn(2, 4)).shape
+        torch.Size([2, 4])
+    """
 
     _mptorch_owned = True
 
@@ -29,14 +51,26 @@ class QGELU(nn.GELU):
         self.formats = formats
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        """The activation, rounded as ``formats`` says (torch's with ``None``)."""
+        """Apply GELU rounded by ``formats``, or PyTorch's ``nn.GELU`` when ``None``."""
         if self.formats is None:
             return super().forward(input)
         return qgelu(input, self.formats, self.approximate)
 
 
 class QSiLU(nn.SiLU):
-    """:class:`torch.nn.SiLU` that rounds as ``formats`` says (:func:`~mptorch.quant.qsilu`)."""
+    """Quantized :class:`torch.nn.SiLU` backed by :func:`~mptorch.quant.qsilu`.
+
+    Forwards ``inplace`` to :class:`torch.nn.SiLU`. When ``formats`` is
+    ``None``, the forward pass falls back to PyTorch's :class:`torch.nn.SiLU`
+    (honoring ``inplace``); otherwise it runs out of place.
+
+    Args:
+        inplace: Whether PyTorch's fallback executes in place. Ignored when
+            ``formats`` is set. Default: ``False``
+        formats: Rounding configuration, accepting an
+            :class:`~mptorch.quant.ActivationFormats` or ``None``. ``None``
+            falls back to standard PyTorch. Default: ``None``
+    """
 
     _mptorch_owned = True
 
@@ -45,15 +79,23 @@ class QSiLU(nn.SiLU):
         self.formats = formats
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        """The activation, rounded as ``formats`` says (torch's with ``None``)."""
+        """Apply SiLU rounded by ``formats``, or PyTorch's ``nn.SiLU`` when ``None``."""
         if self.formats is None:
             return super().forward(input)
         return qsilu(input, self.formats)
 
 
 class QSigmoid(nn.Sigmoid):
-    """:class:`torch.nn.Sigmoid` that rounds as ``formats`` says
-    (:func:`~mptorch.quant.qsigmoid`)."""
+    """Quantized :class:`torch.nn.Sigmoid` backed by :func:`~mptorch.quant.qsigmoid`.
+
+    When ``formats`` is ``None``, the forward pass falls back to PyTorch's
+    :class:`torch.nn.Sigmoid`.
+
+    Args:
+        formats: Rounding configuration, accepting an
+            :class:`~mptorch.quant.ActivationFormats` or ``None``. ``None``
+            falls back to standard PyTorch. Default: ``None``
+    """
 
     _mptorch_owned = True
 
@@ -62,14 +104,23 @@ class QSigmoid(nn.Sigmoid):
         self.formats = formats
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        """The activation, rounded as ``formats`` says (torch's with ``None``)."""
+        """Apply sigmoid rounded by ``formats``, or PyTorch's ``nn.Sigmoid`` when ``None``."""
         if self.formats is None:
             return super().forward(input)
         return qsigmoid(input, self.formats)
 
 
 class QTanh(nn.Tanh):
-    """:class:`torch.nn.Tanh` that rounds as ``formats`` says (:func:`~mptorch.quant.qtanh`)."""
+    """Quantized :class:`torch.nn.Tanh` backed by :func:`~mptorch.quant.qtanh`.
+
+    When ``formats`` is ``None``, the forward pass falls back to PyTorch's
+    :class:`torch.nn.Tanh`.
+
+    Args:
+        formats: Rounding configuration, accepting an
+            :class:`~mptorch.quant.ActivationFormats` or ``None``. ``None``
+            falls back to standard PyTorch. Default: ``None``
+    """
 
     _mptorch_owned = True
 
@@ -78,15 +129,27 @@ class QTanh(nn.Tanh):
         self.formats = formats
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        """The activation, rounded as ``formats`` says (torch's with ``None``)."""
+        """Apply tanh rounded by ``formats``, or PyTorch's ``nn.Tanh`` when ``None``."""
         if self.formats is None:
             return super().forward(input)
         return qtanh(input, self.formats)
 
 
 class QHardswish(nn.Hardswish):
-    """:class:`torch.nn.Hardswish` that rounds as ``formats`` says
-    (:func:`~mptorch.quant.qhardswish`)."""
+    """Quantized :class:`torch.nn.Hardswish` backed by :func:`~mptorch.quant.qhardswish`.
+
+    Forwards ``inplace`` to :class:`torch.nn.Hardswish`. When ``formats`` is
+    ``None``, the forward pass falls back to PyTorch's
+    :class:`torch.nn.Hardswish` (honoring ``inplace``); otherwise it runs out
+    of place.
+
+    Args:
+        inplace: Whether PyTorch's fallback executes in place. Ignored when
+            ``formats`` is set. Default: ``False``
+        formats: Rounding configuration, accepting an
+            :class:`~mptorch.quant.ActivationFormats` or ``None``. ``None``
+            falls back to standard PyTorch. Default: ``None``
+    """
 
     _mptorch_owned = True
 
@@ -95,15 +158,27 @@ class QHardswish(nn.Hardswish):
         self.formats = formats
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        """The activation, rounded as ``formats`` says (torch's with ``None``)."""
+        """Apply hardswish rounded by ``formats``, or PyTorch's ``nn.Hardswish`` when ``None``."""
         if self.formats is None:
             return super().forward(input)
         return qhardswish(input, self.formats)
 
 
 class QHardsigmoid(nn.Hardsigmoid):
-    """:class:`torch.nn.Hardsigmoid` that rounds as ``formats`` says
-    (:func:`~mptorch.quant.qhardsigmoid`)."""
+    """Quantized :class:`torch.nn.Hardsigmoid` backed by :func:`~mptorch.quant.qhardsigmoid`.
+
+    Forwards ``inplace`` to :class:`torch.nn.Hardsigmoid`. When ``formats`` is
+    ``None``, the forward pass falls back to PyTorch's
+    :class:`torch.nn.Hardsigmoid` (honoring ``inplace``); otherwise it runs out
+    of place.
+
+    Args:
+        inplace: Whether PyTorch's fallback executes in place. Ignored when
+            ``formats`` is set. Default: ``False``
+        formats: Rounding configuration, accepting an
+            :class:`~mptorch.quant.ActivationFormats` or ``None``. ``None``
+            falls back to standard PyTorch. Default: ``None``
+    """
 
     _mptorch_owned = True
 
@@ -112,14 +187,26 @@ class QHardsigmoid(nn.Hardsigmoid):
         self.formats = formats
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        """The activation, rounded as ``formats`` says (torch's with ``None``)."""
+        """Apply hardsigmoid rounded by ``formats``, or PyTorch's ``nn.Hardsigmoid`` if ``None``."""
         if self.formats is None:
             return super().forward(input)
         return qhardsigmoid(input, self.formats)
 
 
 class QReLU(nn.ReLU):
-    """:class:`torch.nn.ReLU` that rounds as ``formats`` says (:func:`~mptorch.quant.qrelu`)."""
+    """Quantized :class:`torch.nn.ReLU` backed by :func:`~mptorch.quant.qrelu`.
+
+    Forwards ``inplace`` to :class:`torch.nn.ReLU`. When ``formats`` is
+    ``None``, the forward pass falls back to PyTorch's :class:`torch.nn.ReLU`
+    (honoring ``inplace``); otherwise it runs out of place.
+
+    Args:
+        inplace: Whether PyTorch's fallback executes in place. Ignored when
+            ``formats`` is set. Default: ``False``
+        formats: Rounding configuration, accepting an
+            :class:`~mptorch.quant.ActivationFormats` or ``None``. ``None``
+            falls back to standard PyTorch. Default: ``None``
+    """
 
     _mptorch_owned = True
 
@@ -128,20 +215,33 @@ class QReLU(nn.ReLU):
         self.formats = formats
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        """The activation, rounded as ``formats`` says (torch's with ``None``)."""
+        """Apply ReLU rounded by ``formats``, or PyTorch's ``nn.ReLU`` when ``None``."""
         if self.formats is None:
             return super().forward(input)
         return qrelu(input, self.formats)
 
 
 class QPWLActivation(nn.Module):
-    """A piecewise-linear table as a module (:func:`~mptorch.quant.qpwl`), for
-    a function of your own; torch's activations take a table through their
-    ``formats`` (:class:`~mptorch.quant.ActivationFormats`' ``table``).
+    """Piecewise-linear lookup-table activation backed by :func:`~mptorch.quant.qpwl`.
+
+    Use this module for custom activation functions defined by a
+    :class:`~mptorch.quant.PWLTable`. Standard PyTorch activations can also
+    evaluate a table via the ``table`` attribute of
+    :class:`~mptorch.quant.ActivationFormats`.
 
     Args:
-        table (PWLTable): the table.
-        quant, grad_quant, derivative, carrier: as for :func:`~mptorch.quant.qpwl`.
+        table: Piecewise-linear lookup table (:class:`~mptorch.quant.PWLTable`)
+            to evaluate.
+        quant: Forward pass output quantizer (:class:`~mptorch.quant.Quant`,
+            callable, or ``None``), as for :func:`~mptorch.quant.qpwl`.
+            Default: ``None``
+        grad_quant: Backward pass gradient quantizer
+            (:class:`~mptorch.quant.Quant`, callable, or ``None``), as for
+            :func:`~mptorch.quant.qpwl`. Default: ``None``
+        derivative: Optional analytic backward callable ``derivative(g, x)``,
+            or ``None`` to use the table's default derivative. Default: ``None``
+        carrier: Float carrier dtype (``torch.float32``, ``torch.float64``, or
+            ``None``), as for :func:`~mptorch.quant.qpwl`. Default: ``None``
     """
 
     _mptorch_owned = True
@@ -160,7 +260,7 @@ class QPWLActivation(nn.Module):
         self.derivative, self.carrier = derivative, carrier
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        """The table at ``input``, rounded as ``quant`` says."""
+        """Evaluate ``table`` at ``input``, rounding outputs with ``quant``."""
         return qpwl(
             input,
             self.table,
@@ -171,4 +271,5 @@ class QPWLActivation(nn.Module):
         )
 
     def extra_repr(self) -> str:
+        """Return the formatted label of the underlying piecewise-linear table."""
         return self.table.label()

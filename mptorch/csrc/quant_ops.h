@@ -56,10 +56,10 @@ at::Tensor fixedpoint_quantize_mps(at::Tensor a, int64_t wl, int64_t fl, int64_t
 
 // The in-place twins, mptorch::binaryK_quant_, mptorch::superfp_quant_ and
 // mptorch::fixedpoint_quant_: the same rounding, written over `a`. They
-// return nothing (quant_ops.cpp says why) and copy nothing, so each refuses what its out-of-place op
-// would copy (a strided tensor, and on CUDA a view that does not start on a
-// 16-byte boundary). On MPS they bind the tensor as both the Metal kernel's
-// input and its output.
+// return nothing (quant_ops.cpp says why) and copy nothing, so each refuses
+// what its out-of-place op would copy (a strided tensor, and on CUDA a view
+// that does not start on a 16-byte boundary). On MPS they bind the tensor as
+// both the Metal kernel's input and its output.
 void binaryK_quantize_cuda_(at::Tensor &a, int64_t K, int64_t P,
                             int64_t bias, int64_t prng_bits,
                             bool is_signed, int64_t round_mode,
@@ -924,8 +924,8 @@ at::Tensor fixedpoint_quantize_scaled_mps(at::Tensor a, at::Tensor scale, int64_
 
 // P3109's BlockProject: element codes under the caller's scale codes
 // (common/block_project.h). CPU in cpu/block_project.cpp, CUDA in
-// cuda/block_project.cu, MPS in mps/block_entry.cpp over
-// mps/block_project.metal.
+// cuda/block_project_entry.cpp (launching cuda/block_project.cu), MPS in
+// mps/block_entry.cpp over mps/block_project.metal.
 at::Tensor block_project_cpu(at::Tensor x, at::Tensor scales, c10::IntArrayRef fmt, double elem_max, double scale_max, double tensor_scale, int64_t round_mode);
 at::Tensor block_project_cuda(at::Tensor x, at::Tensor scales, c10::IntArrayRef fmt, double elem_max, double scale_max, double tensor_scale, int64_t round_mode);
 at::Tensor block_project_mps(at::Tensor x, at::Tensor scales, c10::IntArrayRef fmt, double elem_max, double scale_max, double tensor_scale, int64_t round_mode);

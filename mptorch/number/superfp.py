@@ -1,10 +1,9 @@
-"""Supernormal float formats, and checks that a carrier and a storage dtype can hold one.
+"""Supernormal floating-point formats and carrier/storage checks.
 
-:class:`SuperFP` describes the format. Its checks work like binaryK's and use
-the same shared code (`_carrier`, `_storage`). The part specific to superfp
-is its layout of regions: binades with a full mantissa at the top of the
-range, and below them powers of two, the supernormals
-(`_superfp_regions_error`, `_superfp_extent`).
+:class:`SuperFP` defines a supernormal format, trading mantissa precision in
+lower binades for a much wider dynamic range of power-of-two *supernormals*.
+The ``check_superfp*`` functions validate a format against its carrier and
+storage dtype.
 """
 
 import warnings
@@ -68,30 +67,27 @@ class SuperFP(FloatFormat):
     on the format.
 
     Args:
-        man_bits (int): stored mantissa bits in the normal binades.
-        exp_bits (int): width of the exponent field, at least 1.
-        normal_binades (int): number of binades at the top of the range that
-            keep a full mantissa: from 1 to ``2**exp_bits - 1``, so that some
-            codes remain for supernormals.
-        bias (int): exponent bias.
-        is_signed (bool): whether the format has a sign bit. Default: ``True``.
-        prng_bits (int): number of random bits drawn by the stochastic
-            rounding modes; ignored by the other modes. Default: 0.
-        saturation (SaturationMode): what happens on overflow. Default:
+        man_bits: Stored mantissa bits in the normal binades.
+        exp_bits: Width of the exponent field (at least 1).
+        normal_binades: Number of top binades keeping a full mantissa, in
+            ``1 .. 2**exp_bits - 1`` so that codes remain for supernormals.
+        bias: Exponent bias (required; no standard default exists).
+        is_signed: Whether the format has a sign bit. Defaults to ``True``.
+        prng_bits: Random bits drawn by stochastic rounding modes; ignored by
+            deterministic modes. Defaults to ``0``.
+        saturation: Overflow behavior and domain. Defaults to
             ``SaturationMode.SAT_NONE``.
-        domain (Domain, optional): whether the format has infinities, as for
-            :class:`BinaryK`. Default: ``None``, which follows from
-            ``saturation``.
+        domain: Whether the format has infinities, as for :class:`BinaryK`.
+            Defaults to ``None`` (inferred from ``saturation``).
 
     Raises:
-        ValueError: for ``man_bits < 0``, ``exp_bits < 1``, a
-            ``normal_binades`` outside ``1 .. 2**exp_bits - 1``, normal
-            binades that hold no finite value (their codes all go to the
-            infinity and the NaN), or the finite domain with a saturation mode
-            other than ``SAT_FINITE``; and, as for :class:`BinaryK`, for a
-            format that neither carrier can simulate. Each call checks the
-            format against its own carrier (see :class:`FormatRangeWarning`).
-        TypeError: as for :class:`BinaryK`.
+        ValueError: If ``man_bits < 0``, ``exp_bits < 1``, ``normal_binades``
+            is outside ``1 .. 2**exp_bits - 1``, no finite value fits in the
+            normal binades, ``Domain.FINITE`` is paired with a mode other than
+            ``SAT_FINITE``, or neither carrier can simulate the format. Each
+            operation checks the format against its own carrier (see
+            :class:`FormatRangeWarning`).
+        TypeError: Under the same conditions as :class:`BinaryK`.
 
     Example::
 
@@ -186,30 +182,30 @@ def check_superfp(
     order.
 
     Args:
-        man_bits (int): stored mantissa bits.
-        exp_bits (int): width of the exponent field.
-        normal_binades (int): number of binades at the top of the range that
-            keep a full mantissa; the codes of the others encode the
-            supernormal powers of two.
-        bias (int): the exponent bias.
-        is_signed (bool): whether the format has a sign bit. An unsigned
-            format spends its top code on NaN. Default: ``True``.
-        saturation (SaturationMode): overflow behaviour and domain.
-            Default: ``SaturationMode.SAT_NONE``.
-        prng_bits (int): random bits drawn for stochastic rounding. Default: 0.
-        carrier (torch.dtype): ``torch.float32`` or ``torch.float64``.
-            Default: ``torch.float32``.
-        warn (bool): whether to issue the warning. Default: ``True``.
-        stacklevel (int): passed to ``warnings.warn``, as for
-            :func:`check_binaryK`. Default: 3.
+        man_bits: Stored mantissa bits.
+        exp_bits: Width of the exponent field.
+        normal_binades: Number of top binades keeping a full mantissa; the
+            remaining codes encode supernormal powers of two.
+        bias: Exponent bias.
+        is_signed: Whether the format has a sign bit. An unsigned format
+            reserves its top code for NaN. Defaults to ``True``.
+        saturation: Overflow behavior and domain. Defaults to
+            ``SaturationMode.SAT_NONE``.
+        prng_bits: Random bits drawn for stochastic rounding. Defaults to
+            ``0``.
+        carrier: Rounding carrier, ``torch.float32`` or ``torch.float64``.
+            Defaults to ``torch.float32``.
+        warn: Whether to emit :class:`~mptorch.FormatRangeWarning`. Defaults
+            to ``True``.
+        stacklevel: Stack level passed to ``warnings.warn``, as for
+            :func:`check_binaryK`. Defaults to ``3``.
 
     Raises:
-        ValueError: as :func:`check_binaryK`, with a negative ``man_bits`` or
-            ``exp_bits`` in place of its bounds on ``P``, and also for a
-            ``normal_binades`` outside ``1 .. 2**exp_bits - 1``, which leaves
-            the format no normal binade or no supernormal codes, and for
-            normal binades whose codes all go to the infinity and the NaN.
-        TypeError: if ``is_signed`` is not a ``bool``.
+        ValueError: Under the same carrier limits as :func:`check_binaryK`,
+            or if ``man_bits < 0``, ``exp_bits < 1``, ``normal_binades`` is
+            outside ``1 .. 2**exp_bits - 1``, or no finite value fits in the
+            normal binades.
+        TypeError: If ``is_signed`` is not a ``bool``.
     """
     _check_is_signed(is_signed, "check_superfp")
     error, warning = _superfp_findings(

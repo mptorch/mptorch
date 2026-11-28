@@ -1,15 +1,18 @@
 """The low-level tier: one plain function per kernel op, every op argument spelled out.
 
-Each function here calls one ``torch.ops.mptorch`` op and carries no gradient:
-the elementwise quantizers (``binaryK_quantize`` and its counterparts), one
-wrapper per GEMM op (``binaryK_matmul`` and its variants, the cross-family
-GEMMs, and ``fixedpoint_matmul`` and ``fixedpoint_matmul_fma``), and the block
-format ops (``block_pack``, ``block_unpack``, ``block_quantize``,
-``block_project`` and ``block_matmul``). The tiers above build on these: the format objects of
+Each function here calls one ``torch.ops.mptorch`` op and carries no gradient.
+The module exposes three groups of operations: the elementwise quantizers
+(``binaryK_quantize`` and its counterparts), one wrapper per GEMM op
+(``binaryK_matmul`` and its variants, the cross-family GEMMs,
+``fixedpoint_matmul``, and ``fixedpoint_matmul_fma``), and the block format ops
+(``block_pack``, ``block_unpack``, ``block_quantize``, ``block_project``, and
+``block_matmul``).
+
+Higher tiers build on these functions: the format objects of
 :mod:`mptorch.quant.mac`, the differentiable matrix products of
 :mod:`mptorch.quant.functional.matmul`, and the layer factories of
-:mod:`mptorch.quant.factories`. Every public name is
-also importable from :mod:`mptorch.quant`.
+:mod:`mptorch.quant.factories`. Every public name is also importable from
+:mod:`mptorch.quant`.
 """
 
 # One module per format family, over the shared modules they build on:

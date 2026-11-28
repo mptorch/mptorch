@@ -1,141 +1,141 @@
 Pointwise ops and activations
 =============================
 
-The pointwise ops are not matrix products, and they do not run on the core
-routine of :doc:`index`. Each one computes with PyTorch's own arithmetic in a
-*carrier*, binary32 or binary64, and then rounds the result once with a
-quantizer. They cover the arithmetic a model writes in its own code, besides
-its layers:
+Unlike matrix products and reductions, pointwise operations and activations do
+not run on the core GEMM routine (:doc:`index`). Instead, each operation
+computes in the active IEEE 754 carrier (``binary32`` or ``binary64``) and
+rounds its result once with a quantizer.
 
-- the elementary ops :func:`~mptorch.quant.qadd`,
+MPTorch provides differentiable pointwise functions for the operations a model
+performs outside its matrix multiplications:
+
+- **Elementary arithmetic:** :func:`~mptorch.quant.qadd`,
   :func:`~mptorch.quant.qsub`, :func:`~mptorch.quant.qmul`,
   :func:`~mptorch.quant.qdiv`, :func:`~mptorch.quant.qsqrt`,
-  :func:`~mptorch.quant.qrsqrt`, :func:`~mptorch.quant.qexp` and
-  :func:`~mptorch.quant.qpow` (a number exponent). The binary ones take two
-  tensors of one float dtype, or a tensor and a Python number, broadcast as
-  PyTorch broadcasts them;
-- the activations :func:`~mptorch.quant.qgelu`,
-  :func:`~mptorch.quant.qsilu`, :func:`~mptorch.quant.qsigmoid`,
-  :func:`~mptorch.quant.qtanh`, :func:`~mptorch.quant.qhardswish`,
-  :func:`~mptorch.quant.qhardsigmoid` and :func:`~mptorch.quant.qrelu`;
-- :func:`~mptorch.quant.qembedding`, a gather whose rows are rounded.
+  :func:`~mptorch.quant.qrsqrt`, :func:`~mptorch.quant.qexp`, and
+  :func:`~mptorch.quant.qpow` (with a scalar exponent). Binary ops accept two
+  tensors of the same floating dtype, or a tensor and a Python number, with
+  standard PyTorch broadcasting.
+- **Activations:** :func:`~mptorch.quant.qgelu`, :func:`~mptorch.quant.qsilu`,
+  :func:`~mptorch.quant.qsigmoid`, :func:`~mptorch.quant.qtanh`,
+  :func:`~mptorch.quant.qhardswish`, :func:`~mptorch.quant.qhardsigmoid`, and
+  :func:`~mptorch.quant.qrelu`.
+- **Embeddings:** :func:`~mptorch.quant.qembedding`, which gathers rows and
+  rounds both the gathered output and the weight gradient.
 
-:doc:`/layers` shows the modules built on them, and :doc:`/instrument` how a
-recipe reaches a model's own arithmetic with them.
+See :doc:`/layers` for the corresponding ``nn.Module`` wrappers and
+:doc:`/instrument` for applying them automatically through a ``Recipe``.
 
 Slots
 -----
 
-What a step rounds to is its *slot*: a :class:`~mptorch.quant.Quant`, any
-other callable ``Tensor -> Tensor``, or ``None``. An elementary op has two,
-``quant`` for its result and ``grad_quant`` for the gradient of each tensor
-operand:
+Each rounding point is configured by a **slot**: a :class:`~mptorch.quant.Quant`,
+any callable ``Tensor -> Tensor``, or ``None`` (plain PyTorch).
 
-.. code-block:: python
+- **Elementary ops** take ``quant`` (forward output) and ``grad_quant``
+  (gradient for each tensor operand):
 
-    from mptorch import BinaryK
-    from mptorch.quant import Quant, qmul
+  .. code-block:: python
 
-    z = qmul(x, y, Quant(BinaryK(8, 4)), Quant(BinaryK(16, 11)))
+      from mptorch import BinaryK
+      from mptorch.quant import Quant, qmul
 
-An activation takes an :class:`~mptorch.quant.ActivationFormats`, whose
-``inner`` rounds the gate of the three gated activations (GELU's
-:math:`\operatorname{erf}(x/\sqrt 2)`, or its tanh approximation; SiLU's
-:math:`\sigma(x)`; hardswish's hardsigmoid), ``out`` the result and ``grad``
-the gradient. With a rounded gate the result is computed from it, as
-:math:`\tfrac12 x(1 + g)` or :math:`x g`. A recipe's ``elementwise`` and
-``embedding`` kinds take a :class:`~mptorch.quant.PointwiseFormats`, which
-holds an elementary op's four arguments.
+      z = qmul(x, y, Quant(BinaryK(8, 4)), Quant(BinaryK(16, 11)))
 
-A step whose slot is ``None`` is PyTorch's own computation in the tensor's
-dtype, so with every slot ``None`` an op is exactly PyTorch's function,
-forward and backward.
+  Recipes configure ``elementwise`` and ``embedding`` kinds using
+  :class:`~mptorch.quant.PointwiseFormats`, which bundles ``quant``,
+  ``grad_quant``, ``carrier``, and ``carrier_rounding``.
+- **Activations** take an :class:`~mptorch.quant.ActivationFormats` with three
+  quantizer slots: ``inner`` (the gate of gated activations: GELU's
+  :math:`\operatorname{erf}(x/\sqrt{2})` or tanh approximation, SiLU's
+  :math:`\sigma(x)`, or Hardswish's hardsigmoid), ``out`` (forward result), and
+  ``grad`` (backward gradient). When ``inner`` is set, the output is computed
+  from the rounded gate (:math:`\tfrac{1}{2}x(1 + g)` or :math:`x g`).
+  Optionally, ``table`` replaces the activation with a piecewise-linear lookup
+  table (`Lookup-table activations`_).
+
+Any step whose slot is ``None`` runs standard PyTorch arithmetic in the
+tensor's dtype. When every slot is ``None``, the op is identical to PyTorch's
+function in both passes.
 
 What the carrier rounds
 -----------------------
 
-A step with a slot computes in the carrier: binary32 for float32, float16
-and bfloat16 tensors (the narrow ones widened first), binary64 for float64
-tensors, and binary64 whatever the dtype under ``carrier=torch.float64``. The
-slot rounds the carrier's result, and the result is stored in the tensor's
-dtype: from binary32 with one conversion, from binary64 with one rounding
-(:doc:`/concepts`, "Carriers"). A Python number operand is converted to the
-carrier first, as PyTorch converts it.
+Any step with a slot runs in the active carrier: ``binary32`` for ``float32``,
+``float16``, and ``bfloat16`` (narrow tensors widen first), or ``binary64`` for
+``float64`` and ``carrier=torch.float64``. The result is rounded by the slot
+and stored back in the input dtype with a single rounding (:doc:`/concepts`,
+"Carriers"). Python scalar operands convert to the carrier first.
 
-So the carrier rounds first, to nearest, and the format second, as in a
-step of a matrix product (:doc:`arithmetic`, "What the carrier rounds"). The
-result is the format's rounding of the exact value whenever the carrier's
-result is on the exact value's side of every number the format's rounding
-compares it with. Those *boundaries* have :math:`k` significant bits:
+Just like in GEMMs (:doc:`arithmetic`, "What the carrier rounds"), computing in
+the carrier rounds to nearest before the format cast runs. Double rounding is
+avoided whenever the carrier result stays on the true side of every format
+rounding boundary. If those boundaries require :math:`k` significant bits:
 
-.. list-table::
+.. list-table:: Boundary precision :math:`k` for format precision :math:`P` and :math:`N = \mathrm{prng\_bits}`
    :header-rows: 1
 
-   * - rounding mode
-     - boundaries
+   * - Rounding mode
+     - Rounding boundaries
      - :math:`k`
    * - ``RU``, ``RD``, ``RZ``, ``RO``
-     - the format's values
+     - Format values
      - :math:`P`
    * - ``RNE``, ``RNA``
-     - the midpoints between them
+     - Midpoints between format values
      - :math:`P + 1`
-   * - ``SR`` (StochasticA)
-     - the values :math:`N` random bits below them
+   * - ``SR`` (``StochasticA``)
+     - :math:`N` random bits below format values
      - :math:`P + N`
    * - ``SR_B``, ``SR_C``
-     - one bit further
+     - One bit finer than ``SR``
      - :math:`P + N + 1`
 
-for a format of precision :math:`P` and :math:`N` = ``prng_bits``. With
-:math:`p` the operands' precision (24 for float32, 11 for float16, 8 for
-bfloat16, or less for values of a narrower format), the result is the exact
-value's rounding when:
+For operands of precision :math:`p` (24 for ``float32``, 11 for ``float16``, 8
+for ``bfloat16``, or narrower if pre-quantized), each op produces the exact
+single-rounded result when:
 
-.. list-table::
+.. list-table:: Exact single-rounding conditions
    :header-rows: 1
 
-   * - op
-     - binary32 (the default)
-     - binary64
+   * - Op
+     - ``binary32`` (default)
+     - ``binary64``
      - ``carrier_rounding=RoundMode.RO``
    * - ``qmul``
-     - :math:`2p \le 24` (the product is exact)
-     - always (exact)
-     - always (exact)
+     - :math:`2p \le 24` (exact product)
+     - Always (exact)
+     - Always (exact)
    * - ``qadd``, ``qsub``
-     - the exponents differ by at most :math:`23 - p` (the sum is exact)
-     - they differ by at most :math:`52 - p`
-     - always
+     - Exponents differ by :math:`\le 23 - p`
+     - Exponents differ by :math:`\le 52 - p`
+     - Always
    * - ``qdiv``
      - :math:`k \le 24 - p`
-     - :math:`k \le 53 - p` (29 for float32 operands)
-     - always
+     - :math:`k \le 53 - p` (29 for ``float32``)
+     - Always
    * - ``qsqrt``
      - :math:`k \le 11`
      - :math:`k \le 25`
-     - always
-   * - ``qrsqrt``, ``qexp``, ``qpow``, the activations
-     - not claimed
-     - not claimed
-     - refused
+     - Always
+   * - ``qrsqrt``, ``qexp``, ``qpow``, activations
+     - Not guaranteed
+     - Not guaranteed
+     - Refused
 
-A quotient of float32 operands is more than :math:`2^{-(24+k)}` from a
-:math:`k`-bit number in relative terms, unless it equals one, and a root more
-than :math:`2^{-(2k+1)}`, while binary64 is off by at most :math:`2^{-53}`
-(a root within an ulp, :math:`2^{-52}`, still meets the bound). The test
-suite checks the table on every pair of an 8-bit format's values, and the
-quotient's bound on the worst cases there are for it. ``qrsqrt``, ``qexp``,
-``qpow`` and the activations run PyTorch's library functions, which are not
-correctly rounded and differ between the CPU, CUDA and MPS: the format rounds
-a value that may already be off by an ulp of the carrier.
+Transcendental ops (``qrsqrt``, ``qexp``, ``qpow``, and activations) call
+PyTorch's library implementations, which are not guaranteed correctly rounded
+and can differ by ~1 carrier ulp across CPU, CUDA, and MPS. For ``qsqrt``,
+PyTorch's eager CPU square root can also be off by 1 ulp; MPTorch's fused
+one-pass op computes correctly rounded roots on both CPU and CUDA, and the
+two-pass CPU ``binary32`` fallback computes through ``float64`` so ``binary32``
+roots match across every device.
 
-Outside those conditions the carrier rounds first. The directed modes and
-stochastic rounding can then return the wrong neighbour, and so can RNE on
-operands that are not values of the format; on operands that are, RNE stays
-correct in binary32 for a format of at most 11 bits (Figueroa's bound,
-:math:`2P + 2 \le 24`). The snippet shows the default carrier's two
-roundings, and the two ways to avoid them:
+Outside the table's conditions, directed modes, stochastic rounding, and
+``RNE`` on unquantized operands can double-round (on pre-quantized operands,
+``RNE`` stays exact in ``binary32`` up to :math:`P \le 11` by Figueroa's bound,
+:math:`2P + 2 \le 24`). The snippet below illustrates double rounding and both
+ways to prevent it:
 
 .. literalinclude:: ../../snippets/pointwise_exact.py
    :language: python
@@ -145,115 +145,100 @@ roundings, and the two ways to avoid them:
    :language: text
    :caption: output
 
-PyTorch's eager square root on the CPU is not correctly rounded: it can be an
-ulp off, in float32 and in float64, where CUDA's is correctly rounded. The
-fused ops below compute every root correctly rounded, in either carrier.
-Where an op runs as two passes, a binary32 root is computed through float64
-on the CPU, whose root within an ulp narrows to the correctly rounded
-float32 one, so that the binary32 step is the same on every device.
-
 Rounding to odd
 ~~~~~~~~~~~~~~~
 
-``carrier_rounding=RoundMode.RO`` replaces the carrier's nearest step by the
-exact result rounded to odd, as the matrix products' odd ops do
-(:doc:`arithmetic`). The cast then rounds the exact value, for every format
-that the round-to-odd step's bounds admit (:math:`P \le 22` under RNE in
-binary32, :math:`P \le 51` in binary64; the matrix products' odd ops state
-the others). A number operand is first rounded to the operands' dtype, so
-that both operands have its precision. A slot that is not a ``Quant`` of a
-``BinaryK``, ``SuperFP`` or ``FixedPoint``, and ``qrsqrt``, ``qexp`` and
-``qpow``, raise.
+Passing ``carrier_rounding=RoundMode.RO`` to ``qadd``, ``qsub``, ``qmul``,
+``qdiv``, or ``qsqrt`` (or via :class:`~mptorch.quant.PointwiseFormats`) rounds
+the carrier's result to odd before the format cast, guaranteeing exact single
+rounding for every format within the round-to-odd precision bounds
+(:math:`P \le 22` under ``RNE`` in ``binary32``, :math:`P \le 51` in
+``binary64``; see :doc:`arithmetic`). Scalar operands are rounded to the
+tensor's dtype first. Non-``Quant`` slots (or ``qrsqrt``, ``qexp``, ``qpow``)
+raise ``ValueError``.
 
-On the CPU and CUDA the fused ops (below) compute the odd result in the
-carrier itself, in binary64 too and for float64 operands: the sum and the
-product by error-free transforms or directed roundings, as the matrix
-products' odd ops do, and the quotient and the root by their remainders,
-``fma(-q, b, a)`` and ``fma(-s, s, x)``, which are exact, on the host, and
-by the directed pair (rounded down, rounded up, the odd one kept) on CUDA.
-Elsewhere (MPS) the two passes compute it in float64: the product exactly,
-the sum with the error 2Sum finds, moved one step toward it when the sum's
-last bit is even, and the quotient and the root to nearest, which the bounds
-above make sufficient, then rounded to odd once more at 24 bits; float64
-operands, which MPS does not have, cannot run there.
+Each backend computes the odd carrier step in its native fast path:
+
+- **CPU (fused):** Error-free transforms for ``+``/``-``/``*`` and exact FMA
+  remainders (``fma(-q, b, a)`` and ``fma(-s, s, x)``) for ``/`` and ``sqrt``,
+  in both ``binary32`` and ``binary64``.
+- **CUDA (fused):** Hardware directed-rounding pairs (round-down and round-up,
+  keeping the odd result) for all five ops in both carriers.
+- **MPS (two-pass fallback):** Computes in ``float64``-equivalent steps and
+  rounds to odd at 24 bits (``float64`` tensors are unsupported on MPS).
 
 Gradients
 ---------
 
-Each op's backward is the derivative of the unrounded function, PyTorch's
-own formula (``derivatives.yaml``, or the activation's ``*_backward`` op),
-computed in the carrier and rounded once by the gradient slot. The forward's
-roundings pass the gradient through unchanged, as a straight-through
-estimator does. A broadcast operand's gradient is summed over the dimensions
-it was broadcast along, in the carrier, before that rounding. With no
-gradient slot the backward is PyTorch's formula in the gradient's dtype,
-which is the gradient autograd gives. Round to odd applies to the forward
-step only.
+Each pointwise op uses the exact derivative of the *unrounded* PyTorch
+operation (straight-through across forward roundings), computed in the carrier
+and rounded once by ``grad_quant`` (or ``grad``). Broadcast operand gradients
+sum over broadcast axes in the carrier before rounding. With no gradient slot,
+backward runs PyTorch's native derivative in the gradient dtype. Note that
+``carrier_rounding=RoundMode.RO`` applies to the forward step only.
 
-An embedding's weight gradient is PyTorch's (``embedding_backward``), summed
-over repeated indices in the carrier, then rounded once.
+For :func:`~mptorch.quant.qembedding`, weight gradients accumulate repeated
+indices in the carrier via ``embedding_backward`` and round once afterward.
 
 The result in place
 -------------------
 
-A fused op (below) writes its result once. In the two passes, a ``Quant``
-rounds an op's result in place, since the result is the op's own tensor, and
-out of place when it is not contiguous (it keeps its operands' layout). An op
-never writes its inputs. Each op is an autograd Function,
-hidden from torch function modes as the layers' Functions are, and compiles
-with ``fullgraph=True``. Under Inductor, PyTorch's arithmetic around the
-roundings is Inductor's, which fuses an activation's multiply-adds.
+Fused one-pass ops write directly to the output tensor. In the two-pass path,
+``Quant`` rounds the newly allocated carrier result in place when contiguous
+(never mutating inputs). Every pointwise op is an autograd ``Function`` hidden
+from ``TorchFunctionMode`` interception and compiles cleanly with
+``torch.compile(..., fullgraph=True)``.
 
 .. _pointwise-one-pass:
 
 One pass
 --------
 
-On the CPU and CUDA, ``qadd``, ``qsub``, ``qmul``, ``qdiv`` and ``qsqrt``
-with a ``Quant`` slot of a ``BinaryK``, ``SuperFP`` or ``FixedPoint``, and a
-table evaluated with such a slot (:func:`~mptorch.quant.qpwl`, an
-activation's ``table``, a norm's ``inverse``), run one op of their own: the
-carrier's step and the slot's cast for each element, in one pass over the
-operands, with broadcasting and strides read in place. The result is the
-two passes' word for word, stochastic rounding included: the same
-operations, a contiguous result, and each element's random bits taken where
-the quantizer would take them, so the generator is left as the quantizer
-leaves it. A NaN is a NaN, whatever its payload. The one difference is the
-CPU's binary64 root, which PyTorch computes within an ulp and the fused op
-correctly rounded.
+On CPU and CUDA, ``qadd``, ``qsub``, ``qmul``, ``qdiv``, ``qsqrt``, and
+``PWLTable`` evaluations (``qpwl``, activation ``table``, norm ``inverse``) run
+through dedicated **fused one-pass kernels** whenever the slot is a
+:class:`~mptorch.quant.Quant` of ``BinaryK``, ``SuperFP``, or ``FixedPoint``
+(and, for tables, ``tails`` is ``"extend"``, ``"clamp"``, or ``torch.relu``).
 
-Any other slot (a block format, a ``ScaledQuant``, a callable of your own), a
-table whose ``tails`` is a callable other than ``torch.relu``, and MPS run
-the two passes. On the CPU, an op under RNE whose format's cast takes the
-fast path runs in vector code (AVX-512, AVX2 or NEON), which gives the
-scalar loop's words; ``MPTORCH_CPU_SIMD=0`` keeps the scalar loop.
+The fused kernel reads strided/broadcast operands directly, runs the carrier
+step and format cast together, and writes a contiguous result in one memory
+pass. Outputs match the two-pass path bit for bit—including stochastic rounding
+and RNG generator state (except CPU ``binary64`` ``qsqrt``, which the fused op
+computes correctly rounded rather than within 1 ulp). On CPU, ``RNE``
+fast-path formats run vectorized (AVX-512, AVX2, NEON; disable with
+``MPTORCH_CPU_SIMD=0``). Other slots (``BlockFormat``, ``ScaledQuant``, custom
+callables) and MPS use the two-pass fallback.
 
 What it costs
 -------------
 
-An op with no slot costs what PyTorch's does. A fused op (one pass) costs
-PyTorch's op on an RTX 4060, in float32 and bfloat16, stochastic rounding and
-rounding to odd included; on a Ryzen CPU, 1.1-1.2x PyTorch's forward on
-sixteen threads and 1.2-1.3x on one under RNE (vector code), and on one
-thread the scalar cast's cost otherwise (an add under SR takes 15 ms on
-``[2048, 2048]``, against PyTorch's 1.2). Before the fused ops, the same
-float32 add took 1.7x PyTorch's on CUDA and 5.6x on one CPU thread. The two
-passes cost the op plus one pass of the quantizer; a narrow dtype adds the
-widening and the store, a rounded gate its own pass, and ``carrier=
-torch.float64`` the widened operands and the narrowing
-(``dev/benchmarks/timing/pointwise_ops.py``).
+An op with all slots ``None`` runs at native PyTorch speed. On an RTX 4060
+laptop GPU, fused one-pass ops match PyTorch's native op time in both
+``float32`` and ``bfloat16``—even with stochastic rounding or
+``carrier_rounding=RoundMode.RO`` (down from 1.7× before fusion). On a Ryzen
+CPU under ``RNE`` vector code, fused ops take 1.1–1.2× PyTorch on 16 threads
+and 1.2–1.3× on 1 thread (down from 5.6×); non-vectorized scalar modes such as
+``SR`` pay the scalar cast cost (e.g., 15 ms vs. 1.2 ms for ``[2048, 2048]``
+``qadd`` on 1 thread; ``dev/benchmarks/timing/pointwise_ops.py``). Two-pass
+fallbacks pay the PyTorch op plus one quantizer pass (plus widening/narrowing
+for narrower dtypes or ``carrier=torch.float64``).
 
 Lookup-table activations
 ------------------------
 
-A :class:`~mptorch.quant.PWLTable` is a continuous piecewise-linear function
-on uniform knots: one entry at each of the ``segments + 1`` knots of
-``[lo, hi]``. ``ActivationFormats(table=...)`` makes an activation evaluate
-the table in place of its function, and :func:`~mptorch.quant.qpwl` and
-:class:`~mptorch.quant.QPWLActivation` evaluate a table of a function of
-your own.
+Hardware accelerators frequently approximate nonlinear activations with
+piecewise-linear (PWL) lookup tables instead of evaluating exponentials or
+error functions. :class:`~mptorch.quant.PWLTable` represents a continuous
+piecewise-linear function over ``segments`` uniform intervals on ``[lo, hi]``
+(``segments + 1`` knot entries). Attach a table to any activation via
+``ActivationFormats(table=...)`` (using built-in helpers
+:func:`~mptorch.quant.silu_table` and :func:`~mptorch.quant.gelu_table`), or
+evaluate custom tables directly with :func:`~mptorch.quant.qpwl` and
+:class:`~mptorch.quant.QPWLActivation`.
 
-**Evaluation.** In the carrier, ``x`` is evaluated as
+**Evaluation:** In the carrier, each input ``x`` is interpolated explicitly
+(avoiding ``torch.lerp``, which switches formulas above :math:`f = 1/2`, so
+every backend agrees bit for bit):
 
 .. math::
 
@@ -262,69 +247,49 @@ your own.
    f = u - i, \quad
    y = e_i + f\,(e_{i+1} - e_i),
 
-each operation rounded by the carrier and written out rather than taken from
-``torch.lerp``, whose formula changes above :math:`f = 1/2`. So every device
-gives the same words. ``out`` rounds :math:`y`. Outside ``[lo, hi]``,
-``tails`` gives ``"extend"`` (the end segments' lines), ``"clamp"`` (the end
-entries), or a callable's value: ``silu_table`` and ``gelu_table`` use
-``torch.relu``, as LoFloat's ``PWLSiLU`` does.
+followed by the ``out`` quantizer. Outside ``[lo, hi]``, ``tails`` selects
+``"extend"`` (linearly extend end segments), ``"clamp"`` (clamp to end
+entries), or a callable (``silu_table`` and ``gelu_table`` use ``torch.relu``,
+matching LoFloat's ``PWLSiLU``).
 
-**The fits.** :meth:`~mptorch.quant.PWLTable.fit` places the entries in one
-of three ways.
+**Fitting strategies (:meth:`~mptorch.quant.PWLTable.fit`):**
 
-- ``"chord"``: the function at each knot.
-- ``"balanced"``: LoFloat's correction (its ``init_lut``, which it calls
-  minimax). Each entry moves by the mean of its two segments' midpoint
-  errors, halved at the ends. ``silu_table(fit="balanced")`` is LoFloat's
-  ``PWLSiLU``.
-- ``"minimax"`` (the default): the entries whose largest error over 64
-  points a segment, knots included, is the smallest any entries reach.
+- ``"chord"``: samples the exact function at each knot.
+- ``"balanced"``: LoFloat's midpoint-error shift (``silu_table(fit="balanced")``
+  reproduces LoFloat's ``PWLSiLU``).
+- ``"minimax"`` *(default)*: computes the proven optimal table minimizing peak
+  error (or relative error with ``error="relative"``, used by
+  :meth:`~mptorch.quant.PWLTable.rsqrt`) over 64 sample points per segment via
+  interval propagation and bisection to relative tolerance :math:`10^{-13}`.
 
-  - **How it is found.** For an error bound :math:`E`, each point bounds
-    its segment's two entries to a strip. The feasible values of each entry
-    form an interval, carried from knot to knot. Bisection on :math:`E`
-    finds the smallest bound that leaves every interval nonempty, and a walk
-    back from the last knot picks the entries.
-  - **What it guarantees.** The fit is the optimum on its grid, to a
-    relative 1e-13, and it is proven, not converged to.
-  - **Error measures.** ``error="relative"`` holds the relative error
-    instead, which :meth:`~mptorch.quant.PWLTable.rsqrt`'s table uses.
+Passing ``entry_quant`` quantizes the fitted table knots (note that rounding
+knots afterward breaks exact minimax optimality).
 
-``entry_quant`` rounds the fitted entries; a minimax table so rounded is no
-longer minimax. The largest errors, measured on 1,024 points a segment, are
-in the run below. Balanced and minimax come close at 64 segments, where
-LoFloat's correction is near the optimum.
+**Gradients & validation:** Backward passes use the derivative of the *smooth
+target function* computed in the carrier and rounded by ``grad`` (rather than
+the table's discontinuous piecewise-constant slope). For ``qpwl``, gradients
+use ``derivative(g, x)`` or autograd through ``table.fn``. Activations reject
+mismatched tables (such as passing a SiLU table to ``qgelu``), combining
+``table`` with ``inner``, or passing an ``rsqrt`` table (intended for
+``NormFormats.inverse``; see :doc:`reductions`).
 
-**The gradient** is the activation's own: the derivative of the function the
-table approximates, computed in the carrier and rounded by ``grad``. A
-table's own slope is piecewise constant and a poor gradient. A ``qpwl``
-table's gradient is ``derivative(g, x)``, or autograd's derivative of the
-table's ``fn``.
+.. note::
 
-An activation refuses a table of another activation (a SiLU table given to
-``qgelu``), a table together with ``inner``, and a table of 1/sqrt, which is a
-norm's ``inverse`` (:doc:`reductions`). A table of a function of your own,
-which has no ``name``, goes anywhere.
+   **Table performance:** With a ``Quant`` slot on CPU/CUDA, table evaluation
+   and rounding fuse into a single pass (:ref:`One pass <pointwise-one-pass>`):
+   0.57 ms on ``[4096, 4096]`` ``float32`` on an RTX 4060 (vs. 0.60 ms for
+   ``F.silu``) and 3.0 ms on 16 CPU threads at ``[2048, 2048]`` (vs. 0.74 ms).
+   Without fusion (e.g., ``out=None`` or custom quantizers), eager execution
+   makes ~12 PyTorch passes; use ``torch.compile`` to fuse the table lookup to
+   near-native speed (ms per call on ``[4096, 4096]`` CUDA / ``[2048, 2048]``
+   16-thread CPU vs. ``F.silu`` 0.65 / 0.78 ms):
 
-**What a table costs.** With a ``Quant`` slot on the CPU and CUDA, the
-evaluation and the rounding are one fused op (:ref:`One pass
-<pointwise-one-pass>`): 0.57 ms on ``[4096, 4096]`` float32 on an RTX 4060,
-against ``F.silu``'s 0.60, and 3.0 ms on sixteen CPU threads
-(``[2048, 2048]``), against 0.74. Otherwise a table is evaluated with
-PyTorch's own ops: the index, the fraction, two gathers, the interpolation
-and the tails, then the slot's cast. Eager, that is about a dozen passes over
-the tensor. Compile it for speed: ``torch.compile`` fuses the evaluation into
-one kernel, whose cost is PyTorch's fused activation's, and only the rounding
-stays a pass of its own. On ``[4096, 4096]`` float32, against ``F.silu``'s
-0.65 ms on CUDA (an RTX 4060 laptop GPU) and 0.78 ms on the CPU (16 threads,
-``[2048, 2048]``), in ms per call, as measured before the fused ops:
-
-====================================  ==========  =============  =========  ============
-``qsilu`` with ``silu_table()``       CUDA eager  CUDA compiled  CPU eager  CPU compiled
-====================================  ==========  =============  =========  ============
-the table                             15.8        0.71           59.1       1.09
-the table, ``out`` rounded            14.5        1.28           63.5       2.18
-====================================  ==========  =============  =========  ============
+   ====================================  ==========  =============  =========  ============
+   ``qsilu`` with ``silu_table()``       CUDA eager  CUDA compiled  CPU eager  CPU compiled
+   ====================================  ==========  =============  =========  ============
+   Table only (unfused)                  15.8        0.71           59.1       1.09
+   Table + ``out`` rounded (unfused)     14.5        1.28           63.5       2.18
+   ====================================  ==========  =============  =========  ============
 
 .. literalinclude:: ../../snippets/pointwise_tables.py
    :language: python

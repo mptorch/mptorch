@@ -1,11 +1,12 @@
-"""``nn.MultiheadAttention`` in mptorch's arithmetic: :class:`QMultiheadAttention`.
+"""``nn.MultiheadAttention`` in MPTorch arithmetic: :class:`QMultiheadAttention`.
 
-Its formats are a :class:`QAttentionFormats`: a ``QLinear``'s container for
-the in-projections and one for the output projection, and an
-:class:`~mptorch.quant.AttentionFormats` for the core. The layer is torch's
-class with that ``formats`` attribute, so its parameters and ``state_dict``
-are torch's, and :func:`~mptorch.quant.convert_` turns torch's modules into
-it.
+Its formats are held in a :class:`QAttentionFormats`: one ``QAffineFormats``
+for the in-projections, one for the output projection, and an
+:class:`~mptorch.quant.AttentionFormats` for the attention core. The layer
+subclasses PyTorch's ``nn.MultiheadAttention`` and adds a ``formats``
+attribute, preserving all parameters and ``state_dict`` keys.
+:func:`~mptorch.quant.convert_` replaces PyTorch attention modules with this
+class.
 """
 
 from dataclasses import dataclass
@@ -22,22 +23,21 @@ from .format import QAffineFormats, QMatmulFormats
 
 
 class QAttentionFormats(nn.Module):
-    """The formats of a :class:`QMultiheadAttention`: its projections' and its core's.
+    """Formats for :class:`QMultiheadAttention`: its projections and attention core.
 
-    It is a module, as :class:`~mptorch.quant.QAffineFormats` is, so that a
-    quantizer that carries state is registered in the model's
-    ``state_dict``. A part left ``None`` is PyTorch's.
+    Subclasses ``nn.Module``, like :class:`~mptorch.quant.QAffineFormats`, so
+    any stateful quantizer is registered in the parent model's ``state_dict``.
+    Any slot left ``None`` uses standard PyTorch execution.
 
     Args:
-        in_proj (QAffineFormats, optional): the in-projections' container,
-            for the packed weight or for each of the three separate ones.
-            Default: ``None``, ``F.linear``
-        out_proj (QAffineFormats, optional): the output projection's
-            container. Default: ``None``, ``F.linear``
-        attention (AttentionFormats, optional): the core's formats. The
-            container builds its own containers for the core's two products
-            from them, so no two layers share one. Default: ``None``,
-            PyTorch's core
+        in_proj: Container for the input projections (packed or separate Q/K/V
+            weights). ``None`` uses PyTorch ``F.linear``. Default: ``None``
+        out_proj: Container for the output projection. ``None`` uses PyTorch
+            ``F.linear``. Default: ``None``
+        attention: Attention core formats, accepting an
+            :class:`~mptorch.quant.AttentionFormats` or ``None``. Builds fresh
+            matmul containers for the two core products so no two layers share
+            state. ``None`` uses PyTorch's core. Default: ``None``
     """
 
     def __init__(
@@ -73,17 +73,21 @@ class QAttentionFormats(nn.Module):
 
 @dataclass(frozen=True)
 class MultiheadAttentionFormats:
-    """What a recipe gives an ``nn.MultiheadAttention``: a conversion's
-    report row holds it, and :meth:`container` builds the layer's
-    :class:`QAttentionFormats` from it.
+    """Recipe-resolved formats for an ``nn.MultiheadAttention`` layer.
+
+    Held by conversion report rows; :meth:`container` builds a fresh
+    :class:`QAttentionFormats` for a layer instance.
 
     Args:
-        in_proj (GemmFormats, optional): the ``linear`` kind's formats at the
-            module's name, for its in-projections.
-        out_proj (GemmFormats, optional): the ``linear`` kind's formats at its
-            ``out_proj``'s name.
-        attention (AttentionFormats, optional): the ``attention`` kind's
-            formats at the module's name, for its core.
+        in_proj: Formats for the input projections, accepting a
+            :class:`~mptorch.quant.GemmFormats` or ``None`` (resolved from the
+            ``linear`` kind at the module's name).
+        out_proj: Formats for the output projection, accepting a
+            :class:`~mptorch.quant.GemmFormats` or ``None`` (resolved from the
+            ``linear`` kind at ``out_proj``).
+        attention: Formats for the attention core, accepting an
+            :class:`~mptorch.quant.AttentionFormats` or ``None`` (resolved from
+            the ``attention`` kind at the module's name).
     """
 
     in_proj: Any
@@ -112,31 +116,46 @@ class MultiheadAttentionFormats:
 
 
 class QMultiheadAttention(nn.MultiheadAttention):
-    """:class:`torch.nn.MultiheadAttention` in the arithmetic of ``formats``.
+    """Quantized :class:`torch.nn.MultiheadAttention` configured by ``formats``.
 
-    It takes torch's constructor arguments and has torch's parameters, so a
-    pretrained module's ``state_dict`` loads, plus ``formats``. Its forward
-    is torch's slow path, with each projection a ``QLinear``'s product over
-    ``formats.in_proj`` or ``formats.out_proj`` and the core
-    :func:`~mptorch.quant.qattention`'s steps over ``formats.attention``,
-    with the scale ``1/sqrt(head_dim)``. A part left ``None`` is PyTorch's;
-    with ``formats=None``, or every part ``None``, the forward is torch's,
-    fast path included.
+    Forwards all positional and keyword constructor arguments to
+    :class:`torch.nn.MultiheadAttention`, preserving all parameters so a
+    pretrained ``state_dict`` loads directly. In the forward pass, each
+    projection runs via ``formats.in_proj`` or ``formats.out_proj``, and the
+    core runs the steps of :func:`~mptorch.quant.qattention` over
+    ``formats.attention`` with scale ``1 / sqrt(head_dim)``. Any unset part
+    uses standard PyTorch. When ``formats`` is ``None`` or all parts are
+    ``None``, the forward pass falls back to PyTorch's full implementation,
+    including its fast path.
 
-    With ``formats.attention`` set, two more things differ from torch's
-    ``need_weights=True`` path than the arithmetic: the scores are the
-    product times the scale, as in :func:`~mptorch.quant.qattention`, where
-    torch's path scales the query first; and a query whose every key is
-    masked attends to nothing (its output is the output projection's bias),
-    where torch's path gives NaN (its ``need_weights=False`` path, SDPA,
-    gives zeros there too).
-
-    It takes ``nn.MultiheadAttention``'s arguments, and ``formats`` as a
-    keyword.
+    With ``formats.attention`` set, two details differ from PyTorch's
+    ``need_weights=True`` path beyond arithmetic. First, scores are computed as
+    the query-key product multiplied by the scale (matching
+    :func:`~mptorch.quant.qattention`), whereas PyTorch scales queries first.
+    Second, a query whose keys are all masked outputs zeros before the output
+    projection (matching PyTorch's SDPA path), whereas PyTorch's
+    ``need_weights=True`` path yields NaN.
 
     Args:
-        formats (QAttentionFormats, optional): the formats.
-            Default: ``None``, torch's arithmetic
+        *args: Positional arguments forwarded to
+            :class:`torch.nn.MultiheadAttention`.
+        formats: Attention format container (:class:`QAttentionFormats` or
+            ``None``). ``None`` falls back to standard PyTorch. Default:
+            ``None``
+        **kwargs: Keyword arguments forwarded to
+            :class:`torch.nn.MultiheadAttention`.
+
+    Example::
+
+        >>> import torch
+        >>> from mptorch import BinaryK
+        >>> from mptorch.quant import AttentionFormats, QAttentionFormats, QMultiheadAttention
+        >>> fmts = QAttentionFormats(attention=AttentionFormats.uniform(BinaryK(16, 11)))
+        >>> attn = QMultiheadAttention(embed_dim=16, num_heads=4, batch_first=True, formats=fmts)
+        >>> x = torch.randn(2, 5, 16)
+        >>> out, weights = attn(x, x, x)
+        >>> out.shape, weights.shape
+        (torch.Size([2, 5, 16]), torch.Size([2, 5, 5]))
     """
 
     #: ``mptorch.quant.simulate`` passes through every call made inside this
@@ -192,8 +211,7 @@ class QMultiheadAttention(nn.MultiheadAttention):
         average_attn_weights: bool = True,
         is_causal: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """The attention, as ``nn.MultiheadAttention.forward`` computes it,
-        in the arithmetic of ``formats``."""
+        """Compute multi-head attention using ``formats``, or PyTorch when unset."""
         f = self.formats
         if f is None or f._plain:
             return super().forward(

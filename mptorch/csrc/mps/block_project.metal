@@ -1,7 +1,7 @@
 // block_project on an Apple GPU (common/block_project.h states the op; the
 // entry point is block_entry.cpp's block_project_mps). It runs the step the
 // CPU kernel runs (cpu/block_project.cpp), project_scale and project_code,
-// so its codes are the CPU's word for word, stochastic rounding included.
+// so its codes are bit-identical to the CPU's, stochastic rounding included.
 //
 // A kernel is compiled once per instantiation, after prelude.metal and the
 // lines block_project_mps writes: mpt_storage_t (the dtype of x),

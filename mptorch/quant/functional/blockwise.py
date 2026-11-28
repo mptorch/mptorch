@@ -1,35 +1,29 @@
-"""Operations on packed block tensors: IEEE P3109's block operations, and two of mptorch's own.
+"""Operations on packed block tensors: IEEE P3109 block ops and MPTorch reductions.
 
-IEEE P3109 (arXiv:2606.04028, section VIII) defines its block operations on
-a block given as a scale code and its elements' codes. Here a block is a
-block of a :class:`~mptorch.quant.BlockPacked`, and each operation decodes
-its operands into the carrier, computes there (rounding to nearest, as
-every operation in mptorch computes between two roundings to a format) and
-projects the result once:
+IEEE P3109 (arXiv:2606.04028, Section VIII) defines block operations on a block
+represented by a scale code and element codes. Here each block belongs to a
+:class:`~mptorch.quant.BlockPacked` tensor. Every operation decodes its operands into
+the carrier, computes there with nearest rounding, and projects the result once:
 
-* :func:`block_map` is P3109's BlockMap: a function applied to the decoded
-  values of one or more packed tensors, its result projected onto the
-  scale codes given, by :func:`~mptorch.quant.block_project`. With no scales
-  given, the format's own rule chooses them (:func:`~mptorch.quant.block_pack`),
-  which is P3109's variant that runs a scaling algorithm;
-* :func:`block_exp` is BlockExp: :func:`block_map` of the exponential;
-* :func:`block_scaled_add` is ScaledAdd: :func:`block_map` of a sum;
-* :func:`convert_to_block_max_abs_finite` is ConvertToBlockMaxAbsFinite: a
-  tensor stored with each block's scale the block's largest finite
-  magnitude, so that its largest element becomes about 1.
+* :func:`block_map` (P3109 ``BlockMap``): applies a function to decoded operands and
+  projects onto given scale codes via :func:`~mptorch.quant.block_project`. When
+  ``scales`` is omitted, the format's rule selects scales via
+  :func:`~mptorch.quant.block_pack`.
+* :func:`block_exp` (``BlockExp``): :func:`block_map` with ``torch.exp``.
+* :func:`block_scaled_add` (``ScaledAdd``): :func:`block_map` with ``torch.add``.
+* :func:`convert_to_block_max_abs_finite` (``ConvertToBlockMaxAbsFinite``): stores a
+  tensor with each block's scale set to its largest finite magnitude, scaling its
+  largest element near 1.
 
-P3109 names BlockReduceAdd and BlockDotProduct without defining them.
-mptorch defines them as a reduction to one value per block, with the
-arithmetic of a :func:`~mptorch.quant.qsum` or a
-:func:`~mptorch.quant.qbmm`:
+P3109 names ``BlockReduceAdd`` and ``BlockDotProduct`` without specifying their
+definitions. MPTorch defines both as reductions to one value per block using
+:func:`~mptorch.quant.qsum` or :func:`~mptorch.quant.qbmm`:
 
-* :func:`block_reduce_add`: each block's decoded values summed, in order;
-* :func:`block_dot`: each pair of blocks' decoded values multiplied and
-  summed, as a dot product.
+* :func:`block_reduce_add`: sums each block's decoded values in order.
+* :func:`block_dot`: computes the dot product of each paired block's decoded values.
 
-A block here is ``block_size`` consecutive elements along the packed axis,
-which in a format with ``block_rows > 1`` is one row of a tile. None of
-these functions is differentiable.
+A block consists of ``block_size`` consecutive elements along the packed axis (one
+row of a tile when ``block_rows > 1``). None of these functions is differentiable.
 """
 
 from collections.abc import Callable
@@ -108,45 +102,40 @@ def block_map(
     rounding: RoundMode = RoundMode.RNE,
     tensor_scale: float | None = None,
 ) -> BlockPacked:
-    """Apply ``fn`` to the decoded values of packed tensors and store the result: P3109's BlockMap.
+    """Apply ``fn`` to decoded packed tensors and repack the result (P3109 ``BlockMap``).
 
-    Each operand is decoded (:func:`~mptorch.quant.block_unpack`) into the
-    carrier, binary64 if any operand was packed in it and binary32
-    otherwise, which holds every decoded value exactly. ``fn`` takes the
-    decoded tensors, one per operand, and computes in that dtype. Its result
-    is then stored in ``fmt``, rounded once in the rounding mode
-    ``rounding``: under the scale codes ``scales``, by
-    :func:`~mptorch.quant.block_project`, or, with ``scales=None``, under the
-    scales the format's rule chooses for the result, by
-    :func:`~mptorch.quant.block_pack`. The result is rounded twice in all:
-    once by ``fn``'s arithmetic in the carrier, and once to the format.
+    Each operand is decoded (:func:`~mptorch.quant.block_unpack`) into the carrier
+    (binary64 if any operand used binary64, otherwise binary32), which represents
+    every decoded value exactly. ``fn`` receives the decoded tensors and computes in
+    that carrier dtype. The output is then packed into ``fmt`` using ``rounding``:
+    onto ``scales`` via :func:`~mptorch.quant.block_project`, or with fresh scales
+    chosen by :func:`~mptorch.quant.block_pack` when ``scales=None``. Overall, the
+    result rounds twice: once inside ``fn`` in the carrier and once to the target
+    block format.
 
     Args:
-        fn (Callable): takes one tensor per operand and returns a tensor of
-            their shape and the carrier's dtype.
-        *packed (BlockPacked): the operands, of one logical shape and packed
-            along one axis. Their formats may differ.
-        scales (Tensor, optional): the result's scale codes, laid out as the
-            operands' :attr:`BlockPacked.scales` are. Default: ``None``, the
-            format's rule
-        fmt (BlockFormat, optional): the result's format. Default: ``None``,
-            the first operand's
-        rounding (RoundMode): the rounding mode of the result's elements.
-            Default: ``RoundMode.RNE``
-        tensor_scale (float, optional): the result's per-tensor scale, for a
-            format that has one. ``None`` takes the first operand's when
-            ``scales`` is given and both formats have one, and otherwise
-            :func:`~mptorch.quant.block_pack`'s default. Default: ``None``
+        fn: Callable accepting one decoded tensor per operand and returning a tensor
+            with the same shape and carrier dtype.
+        *packed: One or more :class:`~mptorch.quant.BlockPacked` operands sharing one
+            logical shape and packed axis (their block formats may differ).
+        scales: Optional scale codes matching the layout of ``BlockPacked.scales``.
+            Default: ``None`` (choose scales via the format's rule).
+        fmt: Output block format. Default: ``None`` (use the first operand's format).
+        rounding: Rounding mode for output elements. Default: ``RoundMode.RNE``.
+        tensor_scale: Optional per-tensor scale for formats that use one. When
+            ``None``, inherits the first operand's tensor scale if ``scales`` is
+            given and both formats have a tensor scale; otherwise uses the default
+            from :func:`~mptorch.quant.block_pack`. Default: ``None``.
 
     Returns:
-        BlockPacked: the result, packed along the operands' axis, recorded as
-        packed from the first operand's dtype.
+        BlockPacked: Result packed along the operands' axis, tagged with the first
+        operand's original dtype.
 
     Raises:
-        TypeError: for an operand that is not a :class:`BlockPacked`, or a
-            result of ``fn`` that is not a tensor of the carrier's dtype.
-        ValueError: for operands of different shapes or axes, or a result of
-            another shape, and as :func:`~mptorch.quant.block_project` raises.
+        TypeError: If an operand is not a :class:`~mptorch.quant.BlockPacked`, or if
+            ``fn`` does not return a tensor in the carrier dtype.
+        ValueError: For mismatched operand shapes or axes, a wrong output shape from
+            ``fn``, or any validation error from :func:`~mptorch.quant.block_project`.
 
     Example::
 
@@ -201,26 +190,23 @@ def block_exp(
     rounding: RoundMode = RoundMode.RNE,
     tensor_scale: float | None = None,
 ) -> BlockPacked:
-    """The exponential of a packed tensor, stored in its format: P3109's BlockExp.
+    """Compute the exponential of a packed tensor in its format (P3109 ``BlockExp``).
 
-    It is ``block_map(torch.exp, p, scales=scales, ...)``: each block is
-    decoded, ``torch.exp`` runs in the carrier, and the result is stored
-    under the scale codes ``scales``, or under the ones the format's rule
-    chooses with ``scales=None``. P3109 requires the second spelling to give
-    what the first gives on the scales it chose, which holds here, since
-    :func:`~mptorch.quant.block_project` onto :func:`~mptorch.quant.block_pack`'s
-    scales returns its codes.
+    Equivalent to ``block_map(torch.exp, p, scales=scales, ...)``. Each block is
+    decoded, ``torch.exp`` runs in the carrier, and the result is stored under
+    ``scales`` (or fresh scales chosen by the format's rule when ``scales=None``).
+    Calling :func:`~mptorch.quant.block_project` with the scales chosen by
+    :func:`~mptorch.quant.block_pack` produces bit-identical codes, as P3109 requires.
 
     Args:
-        p (BlockPacked): the operand.
-        scales (Tensor, optional): the result's scale codes. Default: ``None``
-        rounding (RoundMode): the elements' rounding mode. Default:
-            ``RoundMode.RNE``
-        tensor_scale (float, optional): as for :func:`block_map`. Default:
-            ``None``
+        p: Input packed tensor.
+        scales: Optional output scale codes. Default: ``None``.
+        rounding: Rounding mode for output elements. Default: ``RoundMode.RNE``.
+        tensor_scale: Optional per-tensor scale, as in :func:`block_map`.
+            Default: ``None``.
 
     Returns:
-        BlockPacked: ``exp`` of ``p``, in ``p``'s format.
+        BlockPacked: ``exp(p)`` in the format of ``p``.
 
     Example::
 
@@ -243,28 +229,24 @@ def block_scaled_add(
     rounding: RoundMode = RoundMode.RNE,
     tensor_scale: float | None = None,
 ) -> BlockPacked:
-    """The sum of two packed tensors, stored in a block format: P3109's ScaledAdd.
+    """Add two packed tensors and store in a block format (P3109 ``ScaledAdd``).
 
-    P3109 defines ScaledAdd on single-element blocks: each operand decoded
-    with its scale, the two added, and the sum projected into the result's
-    format. Here the operands are packed tensors of one shape, in any block
-    formats, and this is ``block_map(torch.add, a, b, ...)``: the sum is
-    computed in the carrier and stored under ``scales``, or under the scales
-    the format's rule chooses with ``scales=None``.
+    Extends P3109's single-element ``ScaledAdd`` to full packed tensors of matching
+    shape in any block formats via ``block_map(torch.add, a, b, ...)``. The sum runs
+    in the carrier and is stored under ``scales`` (or scales chosen by the format's
+    rule when ``scales=None``).
 
     Args:
-        a, b (BlockPacked): the operands, of one shape and packed along one
-            axis.
-        scales (Tensor, optional): the result's scale codes. Default: ``None``
-        fmt (BlockFormat, optional): the result's format. Default: ``None``,
-            ``a``'s
-        rounding (RoundMode): the elements' rounding mode. Default:
-            ``RoundMode.RNE``
-        tensor_scale (float, optional): as for :func:`block_map`. Default:
-            ``None``
+        a: First packed operand.
+        b: Second packed operand, matching the logical shape and packed axis of ``a``.
+        scales: Optional output scale codes. Default: ``None``.
+        fmt: Output block format. Default: ``None`` (use the format of ``a``).
+        rounding: Rounding mode for output elements. Default: ``RoundMode.RNE``.
+        tensor_scale: Optional per-tensor scale, as in :func:`block_map`.
+            Default: ``None``.
 
     Returns:
-        BlockPacked: ``a + b``.
+        BlockPacked: Packed representation of ``a + b``.
 
     Example::
 
@@ -339,44 +321,41 @@ def convert_to_block_max_abs_finite(
     tensor_scale: float | None = None,
     carrier: torch.dtype | None = None,
 ) -> BlockPacked:
-    """Store ``x`` scaled by each block's largest finite magnitude: ConvertToBlockMaxAbsFinite.
+    """Pack ``x`` scaled by each block's max finite magnitude (``ConvertToBlockMaxAbsFinite``).
 
-    Each block's scale is the block's largest finite magnitude ``m``,
-    rounded into the scale format, so that the block's largest element is
-    stored as about ±1, where :func:`~mptorch.quant.block_pack`'s rules
-    store it near the element format's largest value. The elements are then
-    stored under those scales by :func:`~mptorch.quant.block_project`, in the
-    rounding mode ``rounding``, so an infinite element saturates to the
-    largest element value and a NaN follows :func:`~mptorch.quant.block_project`.
+    Sets each block's scale to its largest finite magnitude ``m`` rounded into the
+    scale format, placing the block's largest element near ±1 (unlike
+    :func:`~mptorch.quant.block_pack`, which maps it near the element format's
+    maximum). Elements are then projected under those scales via
+    :func:`~mptorch.quant.block_project` using ``rounding``, so infinities saturate to
+    the largest element value and NaNs follow :func:`~mptorch.quant.block_project`.
 
-    The scale is rounded to nearest. A power-of-two scale (E8M0) is the power
-    of two nearest ``m``, a tie going to the even exponent, which puts the
-    largest element in [2/3, 4/3]; a block of zeros gets the smallest scale.
-    A cast scale (NVFP4's E4M3) is ``m / tensor_scale`` rounded by the scale
-    format's cast to nearest even, at most its largest value, and the
-    default tensor scale is ``max(|x|) / scale_max`` over the finite
-    elements, so the tensor's largest block gets the largest scale. A block
-    whose ``m / tensor_scale`` rounds to zero gets the zero scale, and P3109
-    then stores every element of it as 0.
+    Scales round to nearest. Power-of-two scales (E8M0) pick the power of two nearest
+    ``m`` (ties to even exponent), placing the largest element in ``[2/3, 4/3]``, with
+    all-zero blocks receiving the smallest scale. Cast scales (such as NVFP4's E4M3)
+    round ``m / tensor_scale`` to nearest even, saturating at ``scale_max``; the
+    default ``tensor_scale`` is ``max(|x|) / scale_max`` over finite entries. Any
+    block whose ``m / tensor_scale`` rounds to zero receives the zero scale, and P3109
+    stores all its elements as 0.
 
     Args:
-        x (Tensor): float32, float64, float16 or bfloat16, of any rank.
-        fmt (BlockFormat): a format with a scale.
-        axis (int): the axis to pack along. Default: ``-1``
-        rounding (RoundMode): the elements' rounding mode. Default:
-            ``RoundMode.RNE``
-        tensor_scale (float, optional): the per-tensor scale of a format that
-            has one. Default: ``None``, ``max(|x|) / scale_max``
-        carrier (torch.dtype, optional): as for :func:`~mptorch.quant.block_pack`.
-            Default: ``None``
+        x: Input floating-point tensor (float32, float64, float16, or bfloat16) of
+            rank at least 1.
+        fmt: Target block format (must have a scale format).
+        axis: Axis along which blocks are packed. Default: ``-1``.
+        rounding: Rounding mode for packed elements. Default: ``RoundMode.RNE``.
+        tensor_scale: Optional per-tensor scale for formats that use one. Default:
+            ``None`` (``max(|x|) / scale_max``).
+        carrier: Carrier dtype, as in :func:`~mptorch.quant.block_pack`.
+            Default: ``None``.
 
     Returns:
-        BlockPacked: the codes and the scales chosen.
+        BlockPacked: Packed element codes and selected block scales.
 
     Raises:
-        TypeError: for a ``fmt`` that is not a :class:`mptorch.BlockFormat`.
-        ValueError: for a format without a scale, and as
-            :func:`~mptorch.quant.block_project` raises.
+        TypeError: If ``fmt`` is not a :class:`~mptorch.BlockFormat`.
+        ValueError: For a scaleless format, a 0D tensor, or any error from
+            :func:`~mptorch.quant.block_project`.
 
     Example::
 
@@ -442,23 +421,23 @@ def _per_block(
 
 
 def block_reduce_add(p: BlockPacked, mac: Any = None) -> torch.Tensor:
-    """Each block's sum, as mptorch defines P3109's BlockReduceAdd.
+    """Sum each block of a packed tensor (MPTorch's P3109 ``BlockReduceAdd``).
 
-    Each block's elements are decoded into the carrier and summed in order
-    by :func:`~mptorch.quant.qsum` under ``mac``, which gives the sum's
-    arithmetic: each step rounded to a format, any accumulate algorithm, any
-    rounding mode. With ``mac=None`` the sum is ``torch.sum``'s in the
-    carrier. The last block of a row whose length is not a multiple of
-    ``block_size`` is summed over the elements it has.
+    Decodes each block into the carrier and sums its elements in order via
+    :func:`~mptorch.quant.qsum` under ``mac``, supporting any format, accumulate
+    algorithm, and rounding mode. With ``mac=None``, uses ``torch.sum`` in the
+    carrier. A trailing partial block is summed over only its existing elements.
 
     Args:
-        p (BlockPacked): the packed tensor.
-        mac: as :func:`~mptorch.quant.qsum`'s. Default: ``None``
+        p: Input packed tensor.
+        mac: Accumulation specification, as accepted by :func:`~mptorch.quant.qsum`
+            (:class:`~mptorch.quant.FusedMac`, :class:`~mptorch.quant.SplitMac`,
+            :class:`~mptorch.Number`, or ``None``). Default: ``None``.
 
     Returns:
-        Tensor: ``p``'s shape with the packed axis's length replaced by its
-        number of blocks, in the carrier's dtype (float32, or float64 for a
-        tensor packed in binary64).
+        Tensor: Tensor with the shape of ``p`` except the packed axis length is
+        replaced by the number of blocks, in the carrier dtype (float32, or float64
+        for tensors packed in binary64).
 
     Example::
 
@@ -477,23 +456,27 @@ def block_reduce_add(p: BlockPacked, mac: Any = None) -> torch.Tensor:
 
 
 def block_dot(a: BlockPacked, b: BlockPacked, mac: Any = None) -> torch.Tensor:
-    """Each pair of blocks' dot product, as mptorch defines P3109's BlockDotProduct.
+    """Compute the dot product of each paired block (MPTorch's P3109 ``BlockDotProduct``).
 
-    ``a`` and ``b`` have one shape, axis and block size, so their blocks
-    pair up. Each pair is decoded into the carrier and multiplied as a dot
-    product, a ``[1, k] @ [k, 1]`` GEMM, by :func:`~mptorch.quant.qbmm` under
-    ``mac``: any mac a GEMM takes, its accumulate algorithm and rounding mode
-    included. With ``mac=None`` it is ``torch.bmm``'s in the carrier. A last
-    block shorter than the others is multiplied over the elements it has.
+    ``a`` and ``b`` must share the same shape, packed axis, and block size. Each
+    paired block is decoded into the carrier and multiplied as a ``[1, k] @ [k, 1]``
+    GEMM via :func:`~mptorch.quant.qbmm` under ``mac``. With ``mac=None``, uses
+    ``torch.bmm`` in the carrier. A trailing partial block multiplies only its
+    existing elements.
 
     Args:
-        a, b (BlockPacked): the operands.
-        mac: the dot products' arithmetic, as :func:`~mptorch.quant.qmatmul`
-            takes it. Default: ``None``
+        a: First packed operand.
+        b: Second packed operand, matching the shape, packed axis, and block size of
+            ``a``.
+        mac: Dot-product arithmetic specification, as accepted by
+            :func:`~mptorch.quant.qmatmul` (``None``, :class:`~mptorch.Number`,
+            :class:`~mptorch.quant.SplitMac`, :class:`~mptorch.quant.FusedMac`,
+            :class:`~mptorch.quant.BlockMac`, or
+            :class:`~mptorch.quant.QMatmulFormats`). Default: ``None``.
 
     Returns:
-        Tensor: the operands' shape with the packed axis's length replaced by
-        its number of blocks, in the carrier's dtype.
+        Tensor: Tensor with the operands' shape except the packed axis length is
+        replaced by the number of blocks, in the carrier dtype.
 
     Example::
 

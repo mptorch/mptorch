@@ -1,9 +1,11 @@
 #pragma once
 
-// The host-side code that the GEMM ops' entry points share, except the conv
-// ops' (gemm_conv_host.h) and the block GEMM's (gemm_block_host.h). That is
-// 32 ops (the NAIVE, *_accumulated, cross-family and round-to-odd GEMMs), each
-// with an entry point on the CPU, CUDA and MPS backends. The code here checks
+// The host-side code that the float GEMM ops' entry points share, except the
+// conv ops' (gemm_conv_host.h), the block GEMM's (gemm_block_host.h), and the
+// fixed-point GEMMs' (fixedpoint_gemm_host.h). That covers the 32 uncounted
+// float GEMMs (NAIVE, *_accumulated, cross-family, and round-to-odd) plus the
+// 4 float counted GEMMs via gemm_counted_host.h, each with an entry point on
+// the CPU, CUDA and MPS backends. The code here checks
 // the inputs, derives the output's shape, makes the operands contiguous,
 // allocates the output, returns early when the output is empty, validates a
 // palette op's precision index, tags the operands' dtype and draws the

@@ -1,4 +1,24 @@
-"""The quantized layers and their format containers, re-exported by ``mptorch.quant``."""
+"""Quantized PyTorch layers and their format containers.
+
+Every layer subclasses or wraps its ``torch.nn`` counterpart and exposes a
+``formats`` attribute. Leaving ``formats`` unset (``None`` or an empty
+container) matches standard PyTorch behavior. All public symbols are
+re-exported by :mod:`mptorch.quant`:
+
+- **Format containers**: :class:`QAffineFormats`, :class:`QMatmulFormats`,
+  :class:`QAttentionFormats`, and :class:`MultiheadAttentionFormats`.
+- **Affine and matmul layers**: :class:`QLinear`, :class:`QPackedLinear`,
+  :func:`freeze_packed_`, :class:`QMatmul`, :class:`QConv1d`, :class:`QConv2d`,
+  and :class:`QConv3d`.
+- **Straight-through quantizer**: :class:`Quantizer`.
+- **Activations**: :class:`QGELU`, :class:`QSiLU`, :class:`QSigmoid`,
+  :class:`QTanh`, :class:`QHardswish`, :class:`QHardsigmoid`, :class:`QReLU`,
+  and :class:`QPWLActivation`.
+- **Embedding, normalization, and attention**: :class:`QEmbedding`,
+  :class:`QSoftmax`, :class:`QLayerNorm`, :class:`QRMSNorm`,
+  :class:`QGroupNorm`, :class:`QBatchNorm1d`, :class:`QBatchNorm2d`,
+  :class:`QBatchNorm3d`, and :class:`QMultiheadAttention`.
+"""
 
 from .activation import (
     QGELU,

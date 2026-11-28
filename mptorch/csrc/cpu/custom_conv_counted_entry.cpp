@@ -1,8 +1,9 @@
-// The CPU entry points of the four counted conv ops (common/gemm_counted.h):
-// the single-format conv ops, counting their casts' numeric events. Each
-// packs its twin's arguments with the twin's packers and hands them to
-// run_custom_conv_counted (common/gemm_counted_host.h), which returns the
-// pass's result and the counts.
+// The CPU entry points of the six counted conv ops (common/gemm_counted.h,
+// common/fixedpoint_counted.h): the single-format float and fixed-point conv
+// ops, counting their casts' numeric events. Each packs its twin's arguments
+// and hands them to run_custom_conv_counted (common/gemm_counted_host.h) or
+// run_custom_conv_fixedpoint_counted (common/fixedpoint_counted_host.h), which
+// return the pass's result and the counts.
 
 #include "../common/fixedpoint_counted_host.h"
 #include "../common/gemm_counted_host.h"

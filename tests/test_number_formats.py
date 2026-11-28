@@ -626,9 +626,8 @@ _NUMBER_ALL = (
     "bfp",
 )
 # The names ``__all__`` gained after the split.
-_NUMBER_SINCE = ("Overflow",)
+_NUMBER_SINCE = ("Overflow", "ScaleRounding")
 _NUMBER_BESIDE_ALL = (
-    "ScaleRounding",
     "check_binaryK",
     "check_superfp",
     "check_fixedpoint",

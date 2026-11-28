@@ -55,6 +55,7 @@ from mptorch.quant import (
     Quant,
     Recipe,
     ReductionFormats,
+    Simulation,
     SoftmaxFormats,
     SplitMac,
     convert,
@@ -1354,3 +1355,23 @@ def test_hf_sdpa_is_its_eager_twin(rounding, name):
     for k in want:
         assert _same(got[k], want[k]), k
     assert "F.scaled_dot_product_attention" in {r.call for r in sim.report().simulated}
+
+
+def test_simulate_returns_simulation_class():
+    """``simulate`` is a factory returning a :class:`Simulation` instance."""
+    model = nn.Sequential(nn.Linear(8, 8), nn.ReLU(), nn.Linear(8, 2))
+    recipe = Recipe(linear=_formats(RoundMode.RNE))
+    x = torch.randn(4, 8)
+
+    sim = simulate(recipe, model)
+    assert isinstance(sim, Simulation)
+    with sim:
+        y_factory = model(x)
+
+    direct = Simulation(recipe, model)
+    with direct:
+        y_direct = model(x)
+
+    assert torch.equal(y_factory, y_direct)
+    assert len(sim.report().simulated) == 2
+    assert len(direct.report().simulated) == 2

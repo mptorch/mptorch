@@ -19,8 +19,8 @@
 //   inexact    a result other than the exact sum (rounded, saturated or
 //              wrapped)
 //   nan        a NaN sum
-// No fixed-point result is a subnormal. The copy's results are held to
-// FixedPointIntMac's, word for word, by tests/test_counted_gemm.py.
+// No fixed-point result is a subnormal. The copy's results are held
+// bit-identical to FixedPointIntMac's by tests/test_counted_gemm.py.
 //
 // Both paths accumulate through the positional contract, for gemm_counted.h's
 // reason: CUDA's NAIVE path runs the zero steps that pad the last slab.

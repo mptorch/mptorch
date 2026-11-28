@@ -25,7 +25,7 @@
 // arrays laid out by column (per-column maps) or by element (any other map),
 // which cast_binaryK_rne_fast reads from its params. The odd macs take the
 // groups. Every element's steps are the scalar loop's, in K order, whatever
-// its group or lane, so the results are the scalar loop's word for word,
+// its group or lane, so the results are bit-identical to the scalar loop's,
 // under SR too (whose streams these tiles never draw: they serve RNE). When
 // a group or the lane tile hands its K-block back (a NaN in its tile, or a
 // format the vector tile does not take), the K-block's sums are restored and

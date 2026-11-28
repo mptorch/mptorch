@@ -1,10 +1,12 @@
-// The CPU entry points of the four counted GEMM ops (common/gemm_counted.h):
-// the single-format GEMMs under every accumulate algorithm, NAIVE included,
+// The CPU entry points of the six counted GEMM ops (common/gemm_counted.h,
+// common/fixedpoint_counted.h): the single-format float GEMMs under every
+// accumulate algorithm (NAIVE included) and the two fixed-point GEMMs,
 // counting their casts' numeric events.
 //
-// Each function packs its *_accumulated twin's arguments with the twin's
-// packers and hands them to run_custom_matmul_counted
-// (common/gemm_counted_host.h), which returns the result and the counts.
+// Each function packs its twin's arguments and hands them to
+// run_custom_matmul_counted (common/gemm_counted_host.h) or
+// run_custom_matmul_fixedpoint_counted (common/fixedpoint_counted_host.h),
+// which return the result and the counts.
 
 #include "../common/fixedpoint_counted_host.h"
 #include "../common/gemm_counted_host.h"

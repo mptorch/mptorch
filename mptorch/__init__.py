@@ -1,9 +1,10 @@
 """MPTorch: mixed-precision arithmetic simulation for PyTorch.
 
-Importing the package loads the compiled extension ``mptorch._C``, which
-registers the ``torch.ops.mptorch`` operators, and re-exports the number
-formats and modes of :mod:`mptorch.number`. The quantizers, matrix products
-and layers live in :mod:`mptorch.quant`.
+Importing this package loads the compiled ``mptorch._C`` extension, registers
+the ``torch.ops.mptorch`` operators, and re-exports the number formats,
+presets, and rounding modes from :mod:`mptorch.number`. Quantizers,
+differentiable ops, layers, and model instrumentation live in
+:mod:`mptorch.quant`.
 """
 
 import os

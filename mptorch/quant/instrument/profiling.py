@@ -1,30 +1,25 @@
 """Counting a model's arithmetic by format: :func:`profile`.
 
-A mixed-precision study weighs accuracy against cost, and a model's cost is
-mostly its products: how many multiply-accumulates (MACs) each product
-does, and in which arithmetic. :func:`profile` runs one forward pass and
-records every product and every sum the model computes, each with the
-formats it computes in, and adds them up per format and against a cost per
-MAC.
+A mixed-precision study weighs accuracy against cost, and a model's cost is dominated by its
+products: how many multiply-accumulates (MACs) each product performs and in which arithmetic.
+:func:`profile` runs one forward pass and records every product and sum with its formats. It
+then aggregates MACs per format and evaluates optional per-MAC costs.
 
-It sees what :class:`~mptorch.quant.simulate` sees, under the recipe it is
-given, or under none: the model as it is, its converted layers counted from
-their own formats. That is:
+It sees everything :func:`~mptorch.quant.simulate` sees under a recipe, or counts an already
+converted model directly from its layers' formats when no recipe is given:
 
-* the products of ``F.linear``, ``torch.matmul`` and its relatives
-  (``mm``, ``bmm``, ``@``), ``torch.addmm`` (GPT-2's ``Conv1D``),
-  ``torch.baddbmm``, ``F.conv1d/2d/3d``,
-  ``F.scaled_dot_product_attention`` and ``nn.MultiheadAttention``, whether
-  a module or a function call computes them;
-* the sums of softmaxes, norms and ``torch.sum``/``torch.mean``, which
-  mptorch runs as products with a vector of ones;
-* as element counts, in a table of their own: activations, a model's
-  elementwise arithmetic, its embeddings, and the steps of its softmaxes
-  and norms.
+* products from ``F.linear``, ``torch.matmul`` and its relatives (``mm``, ``bmm``, ``@``),
+  ``torch.addmm`` (GPT-2's ``Conv1D``), ``torch.baddbmm``, ``F.conv1d/2d/3d``,
+  ``F.scaled_dot_product_attention``, and ``nn.MultiheadAttention``, whether invoked as modules
+  or functions;
+* sums from softmaxes, norms, and ``torch.sum``/``torch.mean``, which MPTorch executes as
+  products with a vector of ones;
+* element counts, recorded in a separate table, for activations, elementwise ops, embeddings,
+  and the elementwise steps of softmaxes and norms.
 
-``backward=True`` adds the products and sums of the backward pass, from the
-forward's shapes, for each operand that requires a gradient. ``run=False``
-counts without computing anything, under a fake tensor mode.
+Passing ``backward=True`` adds backward pass products and sums inferred from forward pass
+shapes for each operand that requires a gradient. Passing ``run=False`` counts shapes under a
+fake tensor mode without computing values.
 """
 
 import itertools
@@ -73,7 +68,7 @@ from ._handlers import (
 from .conversion import _REGISTRY
 from .palettes import _PaletteMap, set_palette_maps_
 from .recipe import GemmFormats, Recipe
-from .simulation import _Interceptor, _State, simulate
+from .simulation import Simulation, _Interceptor, _State
 
 __all__ = ["profile", "Profile", "ProfileRecord", "ElementRecord", "UncountedRecord"]
 
@@ -84,27 +79,25 @@ _CUSTOM = "custom"
 
 
 class ProfileRecord(NamedTuple):
-    """One product or sum of the profiled pass, as the GEMM the kernels run:
-    ``batch`` products of an ``[M, K]`` and a ``[K, N]`` matrix,
-    ``macs = batch * M * N * K``. A sum of ``K`` terms into each of ``N``
-    outputs is ``(1, 1, N, K)``.
+    """One product or sum from a profiled pass, expressed as a GEMM shape.
 
-    ``name`` is the module it ran under (``""`` for the model itself),
-    ``kind`` its kind (``linear``, ``conv``, ``matmul``, ``attention``,
-    ``softmax``, ``norm`` or ``reduction``), ``site`` what it is within its
-    call (``"matmul#0"``, attention's ``"qk"``, ``"softmax"`` and ``"pv"``, a
-    norm's ``"mean"``), ``call`` the function or the layer that computed it,
-    and ``step`` the pass: ``"fwd"``, ``"igrad"`` (the gradient of the
-    input, or of a product's left operand) or ``"wgrad"`` (of the weight,
-    the right operand, or a norm's parameters).
+    Represents ``batch`` matrix products of shape ``[M, K] @ [K, N]`` with
+    ``macs = batch * M * N * K``. A reduction summing ``K`` terms into ``N`` outputs is
+    recorded as ``(1, 1, N, K)``.
 
-    ``formats`` is what computed it (a
-    :class:`~mptorch.quant.GemmFormats`, or a softmax's, a norm's or a
-    reduction's formats; ``None`` for PyTorch's arithmetic), and ``key``
-    what the costs and :meth:`Profile.by_format` file it under: the step's
-    mac (``fwd_mac``, ``igrad_mac`` or ``wgrad_mac``; a sum's ``acc`` or
-    ``bwd_acc``), ``None`` for PyTorch's arithmetic, or ``"custom"`` for a
-    layer whose formats were built otherwise."""
+    ``name`` is the module path (``""`` for the root model), and ``kind`` is ``linear``,
+    ``conv``, ``matmul``, ``attention``, ``softmax``, ``norm``, or ``reduction``. ``site``
+    identifies sub-operations within a call (such as ``"matmul#0"``, attention ``"qk"`` /
+    ``"softmax"`` / ``"pv"``, or norm ``"mean"``). ``call`` names the function or layer, and
+    ``step`` is ``"fwd"``, ``"igrad"`` (input or left-operand gradient), or ``"wgrad"``
+    (weight, right-operand, or norm parameter gradient).
+
+    ``formats`` holds the format object that ran the call (:class:`~mptorch.quant.GemmFormats`,
+    or softmax, norm, or reduction formats, or ``None`` for PyTorch). ``key`` is used by cost
+    tables and :meth:`Profile.by_format`: the step MAC (``fwd_mac``, ``igrad_mac``,
+    ``wgrad_mac``, ``acc``, or ``bwd_acc``), ``None`` for PyTorch, or ``"custom"`` for custom
+    containers.
+    """
 
     name: str
     kind: str
@@ -121,10 +114,11 @@ class ProfileRecord(NamedTuple):
 
 
 class ElementRecord(NamedTuple):
-    """One elementwise call of the profiled pass: an activation, an
-    arithmetic op, an embedding, or a softmax's or a norm's steps, with the
-    number of elements of its result and its formats (``None`` for
-    PyTorch's)."""
+    """One elementwise call from a profiled pass with its output element count and formats.
+
+    Covers activations, pointwise arithmetic ops, embeddings, rotations, and the elementwise
+    steps of softmaxes and norms (``formats`` is ``None`` for plain PyTorch).
+    """
 
     name: str
     kind: str
@@ -134,7 +128,7 @@ class ElementRecord(NamedTuple):
 
 
 class UncountedRecord(NamedTuple):
-    """A call :func:`profile` saw and could not count, and why."""
+    """One call observed by :func:`profile` that could not be counted, with its reason."""
 
     name: str
     kind: str
@@ -144,12 +138,11 @@ class UncountedRecord(NamedTuple):
 
 @dataclass(frozen=True)
 class Profile:
-    """The records of a profiled pass, and the cost table they are weighed by.
+    """Recorded products, sums, element counts, and optional costs from a profiled pass.
 
-    ``records`` holds the products and sums, ``elements`` the elementwise
-    calls and ``uncounted`` what could not be counted, each in the order the
-    calls ran. With ``profile(..., events=True)``, ``events`` holds the pass's
-    numeric events (:class:`~mptorch.quant.EventReport`).
+    ``records`` stores products and sums, ``elements`` stores elementwise calls, and
+    ``uncounted`` lists uncounted calls in execution order. When created with
+    ``profile(..., events=True)``, ``events`` holds the :class:`~mptorch.quant.EventReport`.
     """
 
     records: tuple[ProfileRecord, ...]
@@ -161,28 +154,28 @@ class Profile:
 
     @property
     def macs(self) -> int:
-        """The MACs of every product and sum recorded."""
+        """Total MACs across all recorded products and sums."""
         return sum(r.macs for r in self.records)
 
     def by_format(self) -> dict[Any, int]:
-        """The MACs per key, in the order the keys were first met."""
+        """Return total MACs per key in order of first appearance."""
         out: dict[Any, int] = {}
         for r in self.records:
             out[r.key] = out.get(r.key, 0) + r.macs
         return out
 
     def cost_of(self, key: Any) -> float:
-        """The cost per MAC of ``key`` in the cost table: the key itself, and
-        for a mac, then its product format (a ``SplitMac``'s ``mul``, a
-        ``FusedMac``'s ``fma``, a ``BlockMac``'s ``a``), so that a table keyed
-        by formats (``{BinaryK(8, 4): 1.0, None: 4.0}``) prices macs. A
-        ``FusedMac`` with no ``fma`` computes in the carrier, and is priced
-        as PyTorch's arithmetic, the table's ``None``. A sum on a
-        ``SplitMac`` is priced by its ``mul`` too, like any product.
+        """Look up the per-MAC cost of ``key`` in the cost table.
+
+        Checks ``key`` directly first (a MAC object, format, ``None`` for PyTorch, or
+        ``"custom"``), then falls back to its product format (``mul`` for ``SplitMac``, ``fma``
+        for ``FusedMac``, ``a`` for ``BlockMac``). This allows pricing MACs with a format-keyed
+        table such as ``{BinaryK(8, 4): 1.0, None: 4.0}``. A ``FusedMac`` with ``fma=None``
+        computes in the carrier and maps to ``None``; a sum on a ``SplitMac`` maps to ``mul``.
 
         Raises:
-            ValueError: without a cost table.
-            KeyError: for a key the table does not price.
+            ValueError: If this profile has no cost table.
+            KeyError: If neither ``key`` nor its product format appears in the cost table.
         """
         if self.cost is None:
             raise ValueError("this profile has no cost table: pass cost= to profile")
@@ -193,14 +186,14 @@ class Profile:
 
     @property
     def total_cost(self) -> float:
-        """The sum over the records of ``macs * cost_of(key)``, which weighs
-        each product's and each sum's MACs by the cost table. The element
-        counts are not priced."""
+        """Sum of ``macs * cost_of(key)`` across all recorded products and sums.
+
+        Elementwise records are not included in the cost.
+        """
         return math.fsum(r.macs * self.cost_of(r.key) for r in self.records)
 
     def summary(self) -> str:
-        """The MACs per key with their share, and their cost with a cost
-        table, one line each, then the total cost."""
+        """Return a multi-line summary of MAC shares and optional costs per key."""
         total = self.macs or 1
         lines = []
         for key, macs in self.by_format().items():
@@ -213,9 +206,7 @@ class Profile:
         return "\n".join(lines)
 
     def table(self) -> str:
-        """The records as tables: one line per product or sum, then the
-        :meth:`summary`, then the element counts per module, call and
-        formats, then what was not counted."""
+        """Format records, :meth:`summary`, grouped element counts, and uncounted calls."""
         sites = any(r.site for r in self.records)
         steps = any(r.step != "fwd" for r in self.records)
         head = ["module", "kind"] + ["site"] * sites + ["step"] * steps
@@ -974,7 +965,7 @@ class _CountingInterceptor(_Interceptor):
         return out
 
 
-class _Counting(simulate):
+class _Counting(Simulation):
     _state_class = _CountingState
     _mode_class = _CountingInterceptor
 
@@ -1151,78 +1142,61 @@ def profile(
     events: bool = False,
     **kwargs: Any,
 ) -> Profile:
-    """Run one forward pass of ``model`` and count its products and sums by their formats.
+    """Run one forward pass of ``model`` and count its products and sums by format.
 
-    The pass is ``model(*inputs, **kwargs)``, under a
-    :class:`~mptorch.quant.simulate` of ``recipe`` that counts what it sees,
-    and a converted layer is counted from its own formats. Without a recipe
-    the model runs as it is. Each product is recorded as the GEMM the
-    kernels run (:class:`ProfileRecord`): ``F.linear``, ``torch.matmul`` and
-    its relatives, ``torch.addmm`` (GPT-2's ``Conv1D``), ``torch.baddbmm``,
-    ``F.conv1d/2d/3d`` (one GEMM per sample and group),
-    ``F.scaled_dot_product_attention`` and ``nn.MultiheadAttention``. Each
-    sum of a softmax, a norm or a ``torch.sum``/``torch.mean`` is recorded
-    as a GEMM with a vector of ones, and each elementwise call (an
-    activation, an arithmetic op, an embedding, a softmax's or a norm's
-    steps) as its number of elements (:class:`ElementRecord`).
+    Executes ``model(*inputs, **kwargs)`` under a counting :class:`~mptorch.quant.Simulation` of
+    ``recipe``, while reading already-converted layers from their own formats. Without a recipe,
+    the model runs as-is. Products are recorded as GEMMs (:class:`ProfileRecord`), covering
+    ``F.linear``, ``torch.matmul`` and relatives, ``torch.addmm`` (GPT-2's ``Conv1D``),
+    ``torch.baddbmm``, ``F.conv1d/2d/3d`` (one GEMM per sample and group),
+    ``F.scaled_dot_product_attention``, and ``nn.MultiheadAttention``. Softmax, norm, and
+    ``torch.sum``/``torch.mean`` reductions are recorded as GEMMs with a vector of ones.
+    Activations, elementwise ops, embeddings, and softmax/norm steps are recorded as element
+    counts (:class:`ElementRecord`).
 
-    Not counted, and listed in :attr:`Profile.uncounted`: the products
-    simulate cannot run (``einsum``, ``tensordot``, ...), and the arithmetic
-    of a module simulated whole, by a forward registered for it (its
-    elements are counted). Not seen: mptorch's own functions
-    (:func:`~mptorch.quant.qmatmul`, :func:`~mptorch.quant.qattention`, ...)
-    called in a model's code, whose bodies hide their calls.
+    Uncounted calls appear in :attr:`Profile.uncounted`. These include products unsupported by
+    :func:`~mptorch.quant.simulate` (such as ``einsum`` and ``tensordot``) and the internal
+    sums of modules registered with a custom ``forward`` (whose output elements are still
+    counted). Direct calls to MPTorch functions (:func:`~mptorch.quant.qmatmul`,
+    :func:`~mptorch.quant.qattention`, etc.) inside model code are not intercepted.
 
-    The pass leaves the model's buffers (a batch norm's running statistics)
-    and the CPU's and CUDA's random generators as it found them.
+    Model buffers (such as batch norm running statistics) and CPU/CUDA RNG states are restored
+    after the pass.
 
     Args:
-        model (nn.Module): the model.
-        *inputs: its positional inputs.
-        recipe (Recipe, optional): the formats to count it in, as
-            ``simulate(recipe, model)`` would run it. Default: ``None``,
-            the model's own
-        cost (Mapping, optional): a cost per MAC for each key (see
-            :meth:`Profile.cost_of`), such as ``{BinaryK(8, 4): 1.0, None: 4.0}``
-            for fp8 products against float32 ones. Default: ``None``
-        backward (bool): count the backward pass's products and sums too,
-            each for an operand that requires a gradient, keyed by its own
-            step's mac (a GEMM's ``igrad_mac`` and ``wgrad_mac``, a sum's
-            ``bwd_acc``). The forward then runs in grad mode. A product's
-            gradients, an attention's four and a convolution's input
-            gradient (one GEMM per residue class of the stride) are counted
-            as mptorch's kernels run them. Default: ``False``
-        run (bool): compute the pass. ``False`` runs it under a fake tensor
-            mode, which computes nothing and allocates nothing, so that a
-            model too large to run, or built on the meta device, is counted
-            from its shapes. Default: ``True``
-        palette_maps (Mapping, optional): with a ``recipe`` that has
-            palettes, the maps of its palette layers, as
-            :func:`~mptorch.quant.set_palette_maps_` takes them for a
-            ``simulate``. A palette layer's forward is counted per entry, as
-            its map divides its outputs, an unset map's all in entry 0; a
-            converted model's layers are counted by their own maps.
-            Default: ``None``
-        events (bool): also count the pass's numeric events, into
-            :attr:`Profile.events`, as ``simulate(recipe, model,
-            events=True)`` counts them; a converted layer's through a
-            counting container rebuilt from the formats it was converted
-            with, swapped in for the pass (a GEMM layer whose formats were
-            built otherwise, or hold a palette, is listed as not counted). The
-            pass is a forward one: ``backward=True`` counts the backward's
-            MACs from the forward's shapes, and runs no backward. It needs
-            ``run=True``, since a fake tensor has no values. Default:
-            ``False``
-        **kwargs: its keyword inputs.
+        model: Model to profile.
+        *inputs: Positional input arguments passed to ``model``.
+        recipe: Optional recipe specifying formats to simulate while counting. When ``None``,
+            counts the model as-is. Default: ``None``.
+        cost: Optional mapping from format or MAC keys (see :meth:`Profile.cost_of`) to per-MAC
+            costs, such as ``{BinaryK(8, 4): 1.0, None: 4.0}``. Default: ``None``.
+        backward: If ``True``, also count backward pass products and sums for operands requiring
+            gradients, keyed by their step MACs (``igrad_mac``, ``wgrad_mac``, or ``bwd_acc``).
+            Runs the forward pass in grad mode and counts matmul, attention, and strided
+            convolution gradients as MPTorch kernels execute them. Default: ``False``.
+        run: If ``True``, execute tensors normally. If ``False``, run under a fake tensor mode
+            that computes and allocates nothing, allowing shape-only profiling of meta-device or
+            oversized models. Default: ``True``.
+        palette_maps: Optional per-layer palette maps for a palette ``recipe``, in the format
+            accepted by :func:`~mptorch.quant.set_palette_maps_` for
+            :class:`~mptorch.quant.Simulation`. Palette forward passes are split per entry by
+            their map (or counted in entry 0 if unset). Converted models use their own layer
+            maps. Default: ``None``.
+        events: If ``True``, also collect forward pass numeric events into
+            :attr:`Profile.events` as ``simulate(..., events=True)`` does. Converted layers are
+            temporarily given counting containers rebuilt from their source formats; layers
+            built without :class:`GemmFormats` or holding palettes are marked uncounted.
+            Requires ``run=True`` and counts forward pass events only even when
+            ``backward=True``. Default: ``False``.
+        **kwargs: Keyword input arguments passed to ``model``.
 
     Returns:
-        Profile: the records, in the order the calls ran.
+        Profile containing recorded products, sums, element counts, and optional events.
 
     Raises:
-        RuntimeError: with ``backward=True`` under ``torch.inference_mode``,
-            which no gradient is computed in; with ``run=False``, for a
-            model whose pass reads a tensor's values, which a fake tensor
-            does not have.
+        RuntimeError: If ``backward=True`` under ``torch.inference_mode``; if ``events=True``
+            with ``run=False``; or if ``run=False`` hits a data-dependent op that reads tensor
+            values.
 
     Example::
 

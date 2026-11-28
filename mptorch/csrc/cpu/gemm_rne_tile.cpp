@@ -3,8 +3,8 @@
 //
 // Each function runs one packed tile's K-block, with loops the compiler
 // vectorizes over the shipped cast_binaryK_rne_fast: a lane computes what the
-// scalar kernel's step computes, in the same order, so the results are the
-// scalar kernel's word for word (a K-block that leaves a NaN in its tile is
+// scalar kernel's step computes, in the same order, so the results are
+// bit-identical to the scalar kernel's (a K-block that leaves a NaN in its
 // handed back to the scalar loop, for the reason cpu/gemm_rne_tile.h gives).
 // Two settings belong to this file alone:
 //
@@ -72,7 +72,7 @@ namespace mptorch::gemm_cpu
 
     // A narrow tile: each output's K steps as one chain, the chains of the
     // tile's outputs interleaved, with the expressions the passes' lanes
-    // compute (so the scalar kernel's step, word for word).
+    // compute (bit-identical to the scalar kernel's step).
     template <int KIND>
     [[gnu::always_inline]] inline float narrow_step(float a, float b, float s,
                                                     const BinaryKParams &pm,

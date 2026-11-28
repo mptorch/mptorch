@@ -1,9 +1,9 @@
-"""An embedding whose rows round to a simulated format: ``qembedding``.
+"""Quantized embedding lookup: ``qembedding``.
 
-A gather, rounded as a :class:`~mptorch.quant.PointwiseFormats` says:
-``formats.quant`` rounds the rows it gathers, in the carrier, and
-``formats.grad_quant`` the weight's gradient, after the sum over repeated
-indices, as :mod:`mptorch.quant.functional.pointwise`'s ops round theirs.
+Gathers rows and rounds according to a :class:`~mptorch.quant.PointwiseFormats`.
+``formats.quant`` rounds the gathered rows in the carrier, and ``formats.grad_quant``
+rounds the weight gradient after summing over repeated indices, matching the carrier
+and rounding behavior of :mod:`mptorch.quant.functional.pointwise`.
 """
 
 import torch
@@ -70,18 +70,45 @@ def qembedding(
     scale_grad_by_freq: bool = False,
     sparse: bool = False,
 ) -> torch.Tensor:
-    """``F.embedding``, its rows rounded by ``formats.quant`` and its weight's
-    gradient by ``formats.grad_quant``.
+    """Compute ``F.embedding``, rounding gathered rows and weight gradients.
 
-    The gather is exact, so the rows are the format's rounding of the
-    weight's. The weight's gradient is torch's (``embedding_backward``),
-    summed over repeated indices in the carrier, then rounded once. The other
-    arguments are ``F.embedding``'s.
+    Because row gathering is exact, the forward output is the direct format rounding
+    of the selected weight rows. In the backward pass, PyTorch's ``embedding_backward``
+    sums gradients over repeated indices in the carrier and rounds once with
+    ``formats.grad_quant``.
+
+    Args:
+        input: Integer index tensor of arbitrary shape.
+        weight: Floating-point embedding table of shape ``[num_embeddings, dim]``.
+        formats: Rounding configuration (:class:`~mptorch.quant.PointwiseFormats` or
+            ``None``). Default: ``None`` (native ``F.embedding``).
+        padding_idx: Index whose entries do not contribute to the gradient, as in
+            ``F.embedding``. Default: ``None``.
+        max_norm: Optional norm bound for renormalizing gathered vectors, as in
+            ``F.embedding``. Default: ``None``.
+        norm_type: Norm order used with ``max_norm``. Default: ``2.0``.
+        scale_grad_by_freq: Scale gradients by inverse index frequency, as in
+            ``F.embedding``. Default: ``False``.
+        sparse: Return a sparse weight gradient, as in ``F.embedding``.
+            Default: ``False``.
+
+    Returns:
+        Tensor: Gathered embedding rows with the dtype of ``weight``.
 
     Raises:
-        ValueError: for ``carrier_rounding=RoundMode.RO`` (a gather has no
-            carrier step to round), or a sparse gradient with
-            ``grad_quant`` set.
+        TypeError: If ``formats`` is not a ``PointwiseFormats`` or ``None``.
+        ValueError: For ``carrier_rounding=RoundMode.RO`` (a gather has no carrier
+            step to round) or ``sparse=True`` with ``grad_quant`` set.
+
+    Example::
+
+        >>> import torch
+        >>> from mptorch import BinaryK
+        >>> from mptorch.quant import PointwiseFormats, qembedding
+        >>> weight = torch.tensor([[1.1, 2.2], [3.3, 4.4]])
+        >>> qembedding(torch.tensor([0, 1]), weight, PointwiseFormats(quant=BinaryK(8, 4)))
+        tensor([[1.1250, 2.2500],
+                [3.2500, 4.5000]])
     """
     if formats is not None and not isinstance(formats, PointwiseFormats):
         raise TypeError(f"qembedding's formats is a PointwiseFormats or None, got {formats!r}")

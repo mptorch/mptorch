@@ -1,13 +1,15 @@
-"""Activations that round their results to a simulated format, as an ``ActivationFormats`` says.
+"""Activations that round their results to a simulated format via ``ActivationFormats``.
 
-``qgelu``, ``qsilu``, ``qsigmoid``, ``qtanh``, ``qhardswish``, ``qhardsigmoid``
-and ``qrelu`` compute in a carrier and round once, with the slots, carriers
-and backward of :mod:`mptorch.quant.functional.pointwise`'s ops: a slot left
-``None`` is torch's own computation, and the backward is torch's derivative of
-the unrounded activation, rounded by the gradient slot. The three gated
-activations (GELU, SiLU, hardswish) can round their gate as well. With a table
-(``ActivationFormats(table=)``) an activation evaluates a piecewise-linear
-table of ``mptorch.quant.functional.pwl`` instead of torch's function.
+``qgelu``, ``qsilu``, ``qsigmoid``, ``qtanh``, ``qhardswish``, ``qhardsigmoid``, and
+``qrelu`` compute in a carrier dtype and round once. They follow the same slot,
+carrier, and backward-pass rules as the ops in
+:mod:`mptorch.quant.functional.pointwise`: a ``None`` slot delegates to PyTorch, and
+the backward pass rounds PyTorch's derivative of the unrounded activation.
+
+The three gated activations (GELU, SiLU, and hardswish) can also round their gate.
+When ``ActivationFormats(table=...)`` is supplied, the activation evaluates a
+piecewise-linear table from :mod:`mptorch.quant.functional.pwl` instead of PyTorch's
+function.
 """
 
 import math
@@ -38,38 +40,47 @@ __all__ = [
 
 @dataclass(frozen=True, kw_only=True)
 class ActivationFormats:
-    """The formats of an activation: its gate's rounding, its result's and its gradient's.
+    """Rounding configuration for an activation's gate, output, and gradient.
 
-    It is the value of a recipe's ``activation`` kind, and of the ``formats``
-    of :class:`~mptorch.quant.QGELU` and its siblings. A slot left ``None``
-    does not round; with every slot ``None`` an activation is torch's.
+    Used for a recipe's ``activation`` kind and the ``formats`` argument of
+    :class:`~mptorch.quant.QGELU` and its sibling layers. Any slot left ``None`` skips
+    rounding; with every slot ``None``, the activation matches PyTorch.
 
     Args:
-        inner: rounds the gate of the three gated activations, computed in
-            the carrier: GELU's ``erf(x / sqrt(2))`` (or, approximated,
-            ``tanh(sqrt(2/pi) * (x + 0.044715 * x**3))``), SiLU's
-            ``sigmoid(x)`` and hardswish's ``hardsigmoid(x)``. The result is
-            then ``0.5 * x * (1 + gate)`` or ``x * gate`` in the carrier.
-            Sigmoid, tanh, hardsigmoid and ReLU have no gate and ignore it.
-            A format means ``Quant(fmt)``. Default: ``None``, torch's function
-            in the carrier
-        out: rounds the result. A format means ``Quant(fmt)``.
-            Default: ``None``
-        grad: rounds the input's gradient: torch's derivative of the
-            unrounded activation, computed in the carrier, times the incoming
-            gradient. A format means ``Quant(fmt)``. Default: ``None``
-        carrier (torch.dtype, optional): as for :class:`PointwiseFormats`.
-            Default: ``None``
-        table (PWLTable, optional): evaluate this piecewise-linear table in
-            the carrier in place of the activation's function
-            (:class:`~mptorch.quant.PWLTable`), ``out`` rounding the result.
-            The gradient stays the activation's own, the derivative of the
-            function the table approximates. Default: ``None``
+        inner: Rounds the gate of the three gated activations in the carrier:
+            ``erf(x / sqrt(2))`` (or ``tanh(sqrt(2/pi) * (x + 0.044715 * x**3))``) for
+            GELU, ``sigmoid(x)`` for SiLU, and ``hardsigmoid(x)`` for hardswish. The
+            output is then ``0.5 * x * (1 + gate)`` or ``x * gate`` in the carrier.
+            Ignored by sigmoid, tanh, hardsigmoid, and ReLU. Accepts a
+            :class:`~mptorch.quant.Quant`, a :class:`~mptorch.Number` (converted to
+            ``Quant(fmt)``), a callable, or ``None``. Default: ``None``.
+        out: Rounds the forward-pass output. Accepts a :class:`~mptorch.quant.Quant`,
+            a :class:`~mptorch.Number` (converted to ``Quant(fmt)``), a callable, or
+            ``None``. Default: ``None``.
+        grad: Rounds the input gradient (PyTorch's unrounded activation derivative
+            multiplied by the incoming gradient in the carrier). Accepts a
+            :class:`~mptorch.quant.Quant`, a :class:`~mptorch.Number` (converted to
+            ``Quant(fmt)``), a callable, or ``None``. Default: ``None``.
+        carrier: Carrier dtype used for computation and rounding, as in
+            :class:`~mptorch.quant.PointwiseFormats`. Default: ``None``.
+        table: Optional :class:`~mptorch.quant.PWLTable` evaluated in the carrier in
+            place of PyTorch's activation, with ``out`` rounding the result. The
+            backward pass still uses the analytic derivative of the approximated
+            activation. Default: ``None``.
 
     Raises:
-        TypeError, ValueError: as for :class:`PointwiseFormats`, and for a
-            ``table`` that is not a ``PWLTable``, a table of 1/sqrt, or a table
-            together with ``inner`` (a table has no gate).
+        TypeError: As in :class:`~mptorch.quant.PointwiseFormats`, or if ``table`` is
+            not a ``PWLTable`` or ``None``.
+        ValueError: As in :class:`~mptorch.quant.PointwiseFormats`, for an ``rsqrt``
+            table, or if both ``table`` and ``inner`` are set (a table has no gate).
+
+    Example::
+
+        >>> from mptorch import BinaryK
+        >>> from mptorch.quant import ActivationFormats
+        >>> af = ActivationFormats(out=BinaryK(8, 4))
+        >>> af.label()
+        'out Quant(BinaryK(K=8, P=4, bias=8), RNE)'
     """
 
     inner: Any = None
@@ -105,8 +116,13 @@ class ActivationFormats:
     def uniform(
         cls, quant: Any, *, grad: Any = _SAME, carrier: torch.dtype | None = None
     ) -> ActivationFormats:
-        """One rounding for the gate, the result and the gradient; ``grad``
-        replaces the gradient's (``None`` leaves it unrounded)."""
+        """Build an ``ActivationFormats`` using one rounding for gate, output, and gradient.
+
+        Pass ``grad`` to override the backward-pass rounding (or ``None`` to leave the
+        gradient unrounded). Both ``quant`` and ``grad`` accept a
+        :class:`~mptorch.quant.Quant`, a :class:`~mptorch.Number`, a callable, or
+        ``None``.
+        """
         return cls(inner=quant, out=quant, grad=quant if grad is _SAME else grad, carrier=carrier)
 
     @property
@@ -334,24 +350,30 @@ def _activation(
 
 _ACT_DOC = """
     Args:
-        x (Tensor): a float tensor.
-        formats (ActivationFormats, optional): the roundings: ``inner`` (the
-            gate of GELU, SiLU and hardswish), ``out`` and ``grad``.
-            Default: ``None``, torch's function
+        x: Input floating-point tensor.
+        formats: Rounding configuration specifying ``inner`` (for GELU, SiLU, and
+            hardswish), ``out``, and ``grad``. Default: ``None`` (native PyTorch).
 """
 
 
 def qgelu(
     x: torch.Tensor, formats: ActivationFormats | None = None, approximate: str = "none"
 ) -> torch.Tensor:
-    """``F.gelu(x, approximate=approximate)``, rounded as ``formats`` says.
+    """Compute ``F.gelu(x, approximate=approximate)``, rounded according to ``formats``.
 
-    Computed in the carrier: torch's ``F.gelu``, or, when ``formats.inner``
-    rounds the gate, ``0.5 * x * (1 + gate)`` over the rounded gate
-    (``erf(x / sqrt(2))``, or ``tanh(sqrt(2/pi) * (x + 0.044715 * x**3))``
-    under ``approximate="tanh"``). ``formats.out`` then rounds the result,
-    and the gradient is torch's (``gelu_backward``) in the carrier, rounded
-    by ``formats.grad``.
+    Evaluates PyTorch's ``F.gelu`` in the carrier, or ``0.5 * x * (1 + gate)`` over
+    the rounded gate when ``formats.inner`` is set. The gate is ``erf(x / sqrt(2))``
+    for ``approximate="none"`` and ``tanh(sqrt(2/pi) * (x + 0.044715 * x**3))`` for
+    ``approximate="tanh"``. ``formats.out`` rounds the forward result, and
+    ``formats.grad`` rounds PyTorch's ``gelu_backward`` in the carrier.
+
+    Example::
+
+        >>> import torch
+        >>> from mptorch import BinaryK
+        >>> from mptorch.quant import ActivationFormats, qgelu
+        >>> qgelu(torch.tensor([-1.0, 0.0, 1.0]), ActivationFormats(out=BinaryK(8, 4)))
+        tensor([-0.1562,  0.0000,  0.8125])
     """
     if approximate not in ("none", "tanh"):
         raise ValueError(f"approximate is 'none' or 'tanh', got {approximate!r}")
@@ -359,42 +381,60 @@ def qgelu(
 
 
 def qsilu(x: torch.Tensor, formats: ActivationFormats | None = None) -> torch.Tensor:
-    """``F.silu(x)``, rounded as ``formats`` says: torch's ``F.silu`` in the
-    carrier, or ``x * sigmoid(x)`` over the rounded gate when
-    ``formats.inner`` is set; the gradient is ``silu_backward``'s."""
+    """Compute ``F.silu(x)``, rounded according to ``formats``.
+
+    Evaluates PyTorch's ``F.silu`` in the carrier, or ``x * sigmoid(x)`` over the
+    rounded gate when ``formats.inner`` is set. The backward pass uses PyTorch's
+    ``silu_backward`` formula in the carrier, rounded by ``formats.grad``.
+    """
     return _activation("silu", x, formats)
 
 
 def qsigmoid(x: torch.Tensor, formats: ActivationFormats | None = None) -> torch.Tensor:
-    """``torch.sigmoid(x)``, computed in the carrier and rounded by
-    ``formats.out``; the gradient is ``sigmoid_backward``'s."""
+    """Compute ``torch.sigmoid(x)`` in the carrier and round with ``formats.out``.
+
+    The backward pass uses PyTorch's ``sigmoid_backward`` formula in the carrier,
+    rounded by ``formats.grad``.
+    """
     return _activation("sigmoid", x, formats)
 
 
 def qtanh(x: torch.Tensor, formats: ActivationFormats | None = None) -> torch.Tensor:
-    """``torch.tanh(x)``, computed in the carrier and rounded by
-    ``formats.out``; the gradient is ``tanh_backward``'s."""
+    """Compute ``torch.tanh(x)`` in the carrier and round with ``formats.out``.
+
+    The backward pass uses PyTorch's ``tanh_backward`` formula in the carrier,
+    rounded by ``formats.grad``.
+    """
     return _activation("tanh", x, formats)
 
 
 def qhardswish(x: torch.Tensor, formats: ActivationFormats | None = None) -> torch.Tensor:
-    """``F.hardswish(x)``, rounded as ``formats`` says: torch's
-    ``F.hardswish`` in the carrier, or ``x * hardsigmoid(x)`` over the
-    rounded gate when ``formats.inner`` is set; the gradient is
-    ``hardswish_backward``'s."""
+    """Compute ``F.hardswish(x)``, rounded according to ``formats``.
+
+    Evaluates PyTorch's ``F.hardswish`` in the carrier, or ``x * hardsigmoid(x)``
+    over the rounded gate when ``formats.inner`` is set. The backward pass uses
+    PyTorch's ``hardswish_backward`` formula in the carrier, rounded by
+    ``formats.grad``.
+    """
     return _activation("hardswish", x, formats)
 
 
 def qhardsigmoid(x: torch.Tensor, formats: ActivationFormats | None = None) -> torch.Tensor:
-    """``F.hardsigmoid(x)``, computed in the carrier and rounded by
-    ``formats.out``; the gradient is ``hardsigmoid_backward``'s."""
+    """Compute ``F.hardsigmoid(x)`` in the carrier and round with ``formats.out``.
+
+    The backward pass uses PyTorch's ``hardsigmoid_backward`` formula in the carrier,
+    rounded by ``formats.grad``.
+    """
     return _activation("hardsigmoid", x, formats)
 
 
 def qrelu(x: torch.Tensor, formats: ActivationFormats | None = None) -> torch.Tensor:
-    """``torch.relu(x)``, rounded by ``formats.out``. ReLU is exact, so that
-    is the format's rounding of each positive element; the gradient is
-    ``threshold_backward``'s, rounded by ``formats.grad``."""
+    """Compute ``torch.relu(x)`` and round with ``formats.out``.
+
+    Because ReLU is exact, the output is the format's direct rounding of each positive
+    element. The backward pass uses PyTorch's ``threshold_backward`` formula, rounded
+    by ``formats.grad``.
+    """
     return _activation("relu", x, formats)
 
 

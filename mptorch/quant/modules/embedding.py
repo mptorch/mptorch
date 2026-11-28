@@ -1,4 +1,4 @@
-"""An embedding whose rows and weight gradient round as a ``PointwiseFormats`` says."""
+"""Quantized embedding module backed by :func:`~mptorch.quant.qembedding`."""
 
 from typing import Any
 
@@ -9,11 +9,31 @@ from ..functional.embedding import qembedding
 
 
 class QEmbedding(nn.Embedding):
-    """:class:`torch.nn.Embedding` that rounds as ``formats`` says
-    (:func:`~mptorch.quant.qembedding`): ``formats.quant`` rounds the rows it
-    gathers, and ``formats.grad_quant`` its weight's gradient, after the sum
-    over repeated indices. ``formats=None`` is the torch module's forward. It
-    takes :class:`torch.nn.Embedding`'s arguments, and ``formats``.
+    """Quantized :class:`torch.nn.Embedding` backed by :func:`~mptorch.quant.qembedding`.
+
+    Forwards all positional and keyword constructor arguments to
+    :class:`torch.nn.Embedding`, keeping identical parameters and
+    ``state_dict`` keys. When ``formats`` is set, ``formats.quant`` rounds the
+    gathered rows in the forward pass and ``formats.grad_quant`` rounds the
+    weight gradient after summing over repeated indices in the backward pass.
+    When ``formats`` is ``None``, the forward pass falls back to PyTorch's
+    :class:`torch.nn.Embedding`.
+
+    Args:
+        *args: Positional arguments forwarded to :class:`torch.nn.Embedding`.
+        formats: Rounding configuration, accepting a
+            :class:`~mptorch.quant.PointwiseFormats` or ``None``. ``None``
+            falls back to standard PyTorch. Default: ``None``
+        **kwargs: Keyword arguments forwarded to :class:`torch.nn.Embedding`.
+
+    Example::
+
+        >>> import torch
+        >>> from mptorch import BinaryK
+        >>> from mptorch.quant import PointwiseFormats, QEmbedding
+        >>> emb = QEmbedding(16, 8, formats=PointwiseFormats(quant=BinaryK(8, 4)))
+        >>> emb(torch.tensor([0, 3, 7])).shape
+        torch.Size([3, 8])
     """
 
     _mptorch_owned = True
@@ -23,8 +43,7 @@ class QEmbedding(nn.Embedding):
         self.formats = formats
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        """The rows of ``input``'s indices, rounded as ``formats`` says
-        (torch's with ``None``)."""
+        """Gather rows for ``input``, rounded by ``formats`` or PyTorch when ``None``."""
         if self.formats is None:
             return super().forward(input)
         return qembedding(

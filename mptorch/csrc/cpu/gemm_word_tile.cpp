@@ -4,7 +4,7 @@
 // Each function runs one packed tile's K-block with loops the compiler
 // vectorizes over common/cast_binaryK_word.h's branchless casts: a lane
 // computes what the scalar kernel's step computes, in the same order, so the
-// results are the scalar kernel's word for word, and a K-block that leaves a
+// results are bit-identical to the scalar kernel's, and a K-block that leaves
 // NaN in its tile is handed back to the scalar loop. The layout is
 // cpu/gemm_rne_tile.cpp's: each K-step writes its products (or fused
 // products) row by row into a buffer, then makes one pass over the whole

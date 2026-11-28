@@ -1,14 +1,13 @@
-"""The quantized convolutions: ``CustomArithConvNd`` and ``QConv1d/2d/3d``.
+"""Quantized convolutions: ``CustomArithConvNd`` and ``QConv1d/2d/3d``.
 
-The three modules are thin ``nn.Conv1d``/``nn.Conv2d``/``nn.Conv3d`` subclasses
-whose ``forward`` calls one ``torch.autograd.Function``, which takes the
-number of spatial dimensions as an argument. The Function does the
-quantizing, once per operand and once per gradient path, exactly as
-``CustomArithLinear`` does for Linear. The quantizers in ``formats`` round
-the input, the weight and the bias before the forward convolution, and round
-the incoming gradient separately for the input-gradient and weight-gradient
-paths, and the three math hooks can replace each convolution with custom
-arithmetic. Any slot left ``None`` is plain PyTorch.
+The three modules subclass ``nn.Conv1d``, ``nn.Conv2d``, and ``nn.Conv3d``,
+dispatching their forward pass through one shared ``torch.autograd.Function``
+parameterized by spatial dimensionality. Like ``CustomArithLinear``, the
+function quantizes each operand and gradient path once. The quantizers in
+``formats`` round input, weight, and bias before the forward convolution, and
+round incoming gradients separately for input-gradient and weight-gradient
+paths. The three math hooks can replace each pass with custom arithmetic. Any
+``None`` slot uses standard PyTorch.
 """
 
 from typing import Literal
@@ -34,22 +33,22 @@ _CONV_RECOMPUTE_DEFAULT = (True, True)
 
 
 class CustomArithConvNd(torch.autograd.Function):
-    """Autograd Function for a quantized convolution, 1D, 2D or 3D.
+    """Autograd Function for a quantized 1D, 2D, or 3D convolution.
 
     ``forward(input, weight, bias, formats, stride, padding, dilation, groups,
-    nd, grad_enabled=False)`` quantizes the three operands through the
-    ``*_quant`` slots of ``formats`` and computes the output with
-    ``formats.fwd_math`` (called with the convolution parameters and ``nd`` as
-    keywords), or ``F.conv{nd}d`` without one. ``grad_enabled`` is
-    ``torch.is_grad_enabled()`` at the layer's call, which the forward, run
-    with gradients off, cannot read; with it, ``F.conv{nd}d`` on the CPU runs
-    the kernel ``nn.Conv{nd}d`` would run. ``backward`` quantizes the output
-    gradient separately for the input-gradient path (``igrad_quant``) and the
-    weight-gradient path (``wgrad_quant``), and runs ``bwd_igrad_math`` and
-    ``bwd_wgrad_math``, or PyTorch's ``conv{nd}d_input`` and
-    ``conv{nd}d_weight`` without them. For the bias, it sums the gradient
-    quantized by ``bgrad_quant`` over the batch and spatial dimensions. Only
-    the first three inputs get a gradient.
+    nd, grad_enabled=False)`` quantizes the three operands via the ``*_quant``
+    slots of ``formats``. It then computes the output using
+    ``formats.fwd_math`` (passing convolution geometry and ``nd`` as keywords)
+    or ``F.conv{nd}d`` when unset. ``grad_enabled`` records
+    ``torch.is_grad_enabled()`` at the layer call so CPU ``F.conv{nd}d`` picks
+    the same kernel as ``nn.Conv{nd}d``.
+
+    ``backward`` quantizes the incoming gradient separately for the
+    input-gradient path (``igrad_quant``) and weight-gradient path
+    (``wgrad_quant``). It runs ``bwd_igrad_math`` and ``bwd_wgrad_math``, or
+    falls back to PyTorch's ``conv{nd}d_input`` and ``conv{nd}d_weight``. The
+    bias gradient sums ``bgrad_quant(grad_output)`` over batch and spatial
+    dimensions. Only the first three inputs receive gradients.
     """
 
     @staticmethod
@@ -135,6 +134,7 @@ class CustomArithConvNd(torch.autograd.Function):
     def forward(
         ctx, input, weight, bias, formats, stride, padding, dilation, groups, nd, grad_enabled=False
     ):
+        """Quantize operands, save backward state, and run the convolution forward pass."""
         # hidden from torch function modes, as in CustomArithLinear
         with torch._C.DisableTorchFunction():
             ctx.formats = formats
@@ -226,6 +226,7 @@ class CustomArithConvNd(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, *grad_outputs):
+        """Quantize output gradients per path and compute input, weight, and bias gradients."""
         with _opaque_backward():  # as in forward, except under compile (_opaque.py)
             grad_output = grad_outputs[0]
             formats = ctx.formats
@@ -315,43 +316,39 @@ CustomArithConv2d = CustomArithConvNd
 
 
 class QConv1d(nn.Conv1d):
-    """``torch.nn.Conv1d`` with a quantizer for each tensor and custom arithmetic.
+    """``torch.nn.Conv1d`` with per-tensor quantizers and custom arithmetic.
 
-    It holds the same parameters as ``nn.Conv1d`` and computes the same
-    convolution, but through ``CustomArithConvNd``. The input, the
-    weight, the bias and each gradient can therefore be rounded by the
-    quantizers in ``formats``, and each convolution can run in custom
-    arithmetic. With ``formats`` left ``None``, or with a ``QAffineFormats``
-    whose slots are all ``None``, the layer is numerically identical to
-    ``nn.Conv1d``. A ``padding_mode`` other than ``"zeros"`` is applied with
-    ``F.pad`` before the Function, as ``nn.Conv1d`` does, so the Function
-    only ever sees zero padding. For backward the layer keeps its input and
-    weight raw and quantizes them again there when their quantizers are
-    mptorch's stateless ones, unless the ``recompute_input`` and
-    ``recompute_weight`` flags of ``formats`` say otherwise (see
-    :class:`QAffineFormats`).
+    Holds the same parameters as ``nn.Conv1d`` and computes the same
+    convolution via ``CustomArithConvNd``. Input, weight, bias, and gradients
+    can be rounded by quantizers in ``formats``, and each pass can run in
+    custom arithmetic. Leaving ``formats`` as ``None`` or passing an empty
+    ``QAffineFormats()`` matches ``nn.Conv1d`` numerically.
+
+    Any ``padding_mode`` other than ``"zeros"`` is applied via ``F.pad`` before
+    invoking the autograd function, matching ``nn.Conv1d``. For the backward
+    pass, both input and weight are kept raw and requantized when their
+    quantizers are stateless MPTorch quantizers, unless ``recompute_input`` or
+    ``recompute_weight`` overrides this (see :class:`QAffineFormats`).
 
     Args:
-        in_channels (int): channels of the input.
-        out_channels (int): channels of the output.
-        kernel_size (int or tuple): size of the convolving kernel.
-        stride (int or tuple): stride of the convolution. Default: ``1``
-        padding (int, tuple or str): padding added to both sides of the
-            input. Default: ``0``
-        dilation (int or tuple): spacing between kernel elements.
+        in_channels: Number of channels in the input.
+        out_channels: Number of channels produced by the convolution.
+        kernel_size: Size of the convolving kernel.
+        stride: Stride of the convolution. Default: ``1``
+        padding: Padding added to both sides of the input. Default: ``0``
+        dilation: Spacing between kernel elements. Default: ``1``
+        groups: Number of blocked connections from input to output channels.
             Default: ``1``
-        groups (int): the number of groups the channels are split into; each
-            group of output channels sees only its own group of input
-            channels. Default: ``1``
-        bias (bool): whether the layer learns an additive bias.
-            Default: ``True``
-        padding_mode (str): ``"zeros"``, ``"reflect"``, ``"replicate"`` or
-            ``"circular"``. Default: ``"zeros"``
-        device: as for ``nn.Conv1d``. Default: ``None``
-        dtype: as for ``nn.Conv1d``. Default: ``None``
-        formats (QAffineFormats, optional): the quantizers and math hooks;
-            :func:`mptorch.quant.conv_formats` builds hooks that run the three
-            convolutions in custom arithmetic. ``None`` builds an empty
+        bias: Whether the layer learns an additive bias. Default: ``True``
+        padding_mode: Padding mode (``"zeros"``, ``"reflect"``,
+            ``"replicate"``, or ``"circular"``). Default: ``"zeros"``
+        device: Target device (``torch.device``, string, or ``None``), as for
+            ``nn.Conv1d``. Default: ``None``
+        dtype: Parameter data type (``torch.dtype`` or ``None``), as for
+            ``nn.Conv1d``. Default: ``None``
+        formats: Quantizers and math hooks. Use
+            :func:`mptorch.quant.conv_formats` to run all three passes in
+            custom arithmetic. ``None`` constructs an empty
             ``QAffineFormats()``. Default: ``None``
 
     Shape:
@@ -409,17 +406,17 @@ class QConv1d(nn.Conv1d):
 
     @classmethod
     def from_float(cls, conv: nn.Conv1d, formats: QAffineFormats | None = None) -> QConv1d:
-        """A ``QConv1d`` over ``conv``'s own parameters, with ``formats``, as
-        :meth:`mptorch.quant.QLinear.from_float` makes a ``QLinear``.
+        """Wrap an ``nn.Conv1d`` as a ``QConv1d`` sharing its parameters.
+
+        Mirrors :meth:`mptorch.quant.QLinear.from_float`.
 
         Raises:
-            TypeError: unless ``conv`` is exactly an ``nn.Conv1d``.
+            TypeError: Unless ``conv`` is an exact ``nn.Conv1d`` instance.
         """
         return _from_float(conv, cls, nn.Conv1d, formats)
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        """Convolve ``input`` with the layer's weight, quantizing and computing as
-        ``formats`` says."""
+        """Convolve ``input`` with the layer weight using ``formats``."""
         if self.padding_mode != "zeros":
             input = F.pad(input, self._reversed_padding_repeated_twice, mode=self.padding_mode)
             padding = (0,)
@@ -441,34 +438,31 @@ class QConv1d(nn.Conv1d):
 
 
 class QConv2d(nn.Conv2d):
-    """``torch.nn.Conv2d`` with a quantizer for each tensor and custom arithmetic.
+    """``torch.nn.Conv2d`` with per-tensor quantizers and custom arithmetic.
 
-    The 2D counterpart of :class:`QConv1d`. It has the same parameters as
-    ``nn.Conv2d`` and computes the same convolution, through
-    ``CustomArithConvNd``, so the quantizers and math hooks in
-    ``formats`` apply. With empty formats it is numerically identical to
-    ``nn.Conv2d``.
+    2D counterpart of :class:`QConv1d`. Holds the same parameters as
+    ``nn.Conv2d`` and computes the convolution via ``CustomArithConvNd`` using
+    the quantizers and math hooks in ``formats``. Empty formats match
+    ``nn.Conv2d`` numerically.
 
     Args:
-        in_channels (int): channels of the input.
-        out_channels (int): channels of the output.
-        kernel_size (int or tuple): size of the convolving kernel.
-        stride (int or tuple): stride of the convolution. Default: ``1``
-        padding (int, tuple or str): padding added to all four sides of the
-            input. Default: ``0``
-        dilation (int or tuple): spacing between kernel elements.
+        in_channels: Number of channels in the input.
+        out_channels: Number of channels produced by the convolution.
+        kernel_size: Size of the convolving kernel.
+        stride: Stride of the convolution. Default: ``1``
+        padding: Padding added to all four sides of the input. Default: ``0``
+        dilation: Spacing between kernel elements. Default: ``1``
+        groups: Number of blocked connections from input to output channels.
             Default: ``1``
-        groups (int): the number of groups the channels are split into; each
-            group of output channels sees only its own group of input
-            channels. Default: ``1``
-        bias (bool): whether the layer learns an additive bias.
-            Default: ``True``
-        padding_mode (str): ``"zeros"``, ``"reflect"``, ``"replicate"`` or
-            ``"circular"``. Default: ``"zeros"``
-        device: as for ``nn.Conv2d``. Default: ``None``
-        dtype: as for ``nn.Conv2d``. Default: ``None``
-        formats (QAffineFormats, optional): the quantizers and math hooks.
-            ``None`` builds an empty ``QAffineFormats()``. Default: ``None``
+        bias: Whether the layer learns an additive bias. Default: ``True``
+        padding_mode: Padding mode (``"zeros"``, ``"reflect"``,
+            ``"replicate"``, or ``"circular"``). Default: ``"zeros"``
+        device: Target device (``torch.device``, string, or ``None``), as for
+            ``nn.Conv2d``. Default: ``None``
+        dtype: Parameter data type (``torch.dtype`` or ``None``), as for
+            ``nn.Conv2d``. Default: ``None``
+        formats: Quantizers and math hooks. ``None`` constructs an empty
+            ``QAffineFormats()``. Default: ``None``
 
     Shape:
         - Input: ``(N, C_in, H_in, W_in)`` or ``(C_in, H_in, W_in)``.
@@ -525,17 +519,17 @@ class QConv2d(nn.Conv2d):
 
     @classmethod
     def from_float(cls, conv: nn.Conv2d, formats: QAffineFormats | None = None) -> QConv2d:
-        """A ``QConv2d`` over ``conv``'s own parameters, with ``formats``, as
-        :meth:`mptorch.quant.QLinear.from_float` makes a ``QLinear``.
+        """Wrap an ``nn.Conv2d`` as a ``QConv2d`` sharing its parameters.
+
+        Mirrors :meth:`mptorch.quant.QLinear.from_float`.
 
         Raises:
-            TypeError: unless ``conv`` is exactly an ``nn.Conv2d``.
+            TypeError: Unless ``conv`` is an exact ``nn.Conv2d`` instance.
         """
         return _from_float(conv, cls, nn.Conv2d, formats)
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        """Convolve ``input`` with the layer's weight, quantizing and computing as
-        ``formats`` says."""
+        """Convolve ``input`` with the layer weight using ``formats``."""
         if self.padding_mode != "zeros":
             input = F.pad(input, self._reversed_padding_repeated_twice, mode=self.padding_mode)
             padding = (0, 0)
@@ -557,34 +551,31 @@ class QConv2d(nn.Conv2d):
 
 
 class QConv3d(nn.Conv3d):
-    """``torch.nn.Conv3d`` with a quantizer for each tensor and custom arithmetic.
+    """``torch.nn.Conv3d`` with per-tensor quantizers and custom arithmetic.
 
-    The 3D counterpart of :class:`QConv1d`. It has the same parameters as
-    ``nn.Conv3d`` and computes the same convolution, through
-    ``CustomArithConvNd``, so the quantizers and math hooks in
-    ``formats`` apply. With empty formats it is numerically identical to
-    ``nn.Conv3d``.
+    3D counterpart of :class:`QConv1d`. Holds the same parameters as
+    ``nn.Conv3d`` and computes the convolution via ``CustomArithConvNd`` using
+    the quantizers and math hooks in ``formats``. Empty formats match
+    ``nn.Conv3d`` numerically.
 
     Args:
-        in_channels (int): channels of the input.
-        out_channels (int): channels of the output.
-        kernel_size (int or tuple): size of the convolving kernel.
-        stride (int or tuple): stride of the convolution. Default: ``1``
-        padding (int, tuple or str): padding added to all six sides of the
-            input. Default: ``0``
-        dilation (int or tuple): spacing between kernel elements.
+        in_channels: Number of channels in the input.
+        out_channels: Number of channels produced by the convolution.
+        kernel_size: Size of the convolving kernel.
+        stride: Stride of the convolution. Default: ``1``
+        padding: Padding added to all six sides of the input. Default: ``0``
+        dilation: Spacing between kernel elements. Default: ``1``
+        groups: Number of blocked connections from input to output channels.
             Default: ``1``
-        groups (int): the number of groups the channels are split into; each
-            group of output channels sees only its own group of input
-            channels. Default: ``1``
-        bias (bool): whether the layer learns an additive bias.
-            Default: ``True``
-        padding_mode (str): ``"zeros"``, ``"reflect"``, ``"replicate"`` or
-            ``"circular"``. Default: ``"zeros"``
-        device: as for ``nn.Conv3d``. Default: ``None``
-        dtype: as for ``nn.Conv3d``. Default: ``None``
-        formats (QAffineFormats, optional): the quantizers and math hooks.
-            ``None`` builds an empty ``QAffineFormats()``. Default: ``None``
+        bias: Whether the layer learns an additive bias. Default: ``True``
+        padding_mode: Padding mode (``"zeros"``, ``"reflect"``,
+            ``"replicate"``, or ``"circular"``). Default: ``"zeros"``
+        device: Target device (``torch.device``, string, or ``None``), as for
+            ``nn.Conv3d``. Default: ``None``
+        dtype: Parameter data type (``torch.dtype`` or ``None``), as for
+            ``nn.Conv3d``. Default: ``None``
+        formats: Quantizers and math hooks. ``None`` constructs an empty
+            ``QAffineFormats()``. Default: ``None``
 
     Shape:
         - Input: ``(N, C_in, D_in, H_in, W_in)`` or ``(C_in, D_in, H_in, W_in)``.
@@ -641,17 +632,17 @@ class QConv3d(nn.Conv3d):
 
     @classmethod
     def from_float(cls, conv: nn.Conv3d, formats: QAffineFormats | None = None) -> QConv3d:
-        """A ``QConv3d`` over ``conv``'s own parameters, with ``formats``, as
-        :meth:`mptorch.quant.QLinear.from_float` makes a ``QLinear``.
+        """Wrap an ``nn.Conv3d`` as a ``QConv3d`` sharing its parameters.
+
+        Mirrors :meth:`mptorch.quant.QLinear.from_float`.
 
         Raises:
-            TypeError: unless ``conv`` is exactly an ``nn.Conv3d``.
+            TypeError: Unless ``conv`` is an exact ``nn.Conv3d`` instance.
         """
         return _from_float(conv, cls, nn.Conv3d, formats)
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        """Convolve ``input`` with the layer's weight, quantizing and computing as
-        ``formats`` says."""
+        """Convolve ``input`` with the layer weight using ``formats``."""
         if self.padding_mode != "zeros":
             input = F.pad(input, self._reversed_padding_repeated_twice, mode=self.padding_mode)
             padding = (0, 0, 0)

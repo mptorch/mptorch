@@ -12,13 +12,13 @@
 // step under RZ on one Ryzen thread, against 0.4 for the RNE tile). The
 // tiles run common/cast_binaryK_word.h's branchless forms of the same casts,
 // one output element per lane, every element's steps in K order, so the
-// result is the scalar kernel's word for word. The contract is
+// result is bit-identical to the scalar kernel's. The contract is
 // cpu/gemm_rne_tile.h's: a NAIVE single-format binaryK GEMM in binary32
-// whose formats the word casts admit (signed, SUBNORMALS, 1 to 22 stored mantissa bits) runs a packed
-// tile's K-block here; a K-block that leaves a NaN in its tile is handed back
-// with its sums restored (a sum of two NaNs returns one by operand order,
-// which the vectorizer does not keep); a null table entry or
-// MPTORCH_CPU_SIMD=0 keeps the scalar loop.
+// whose formats the word casts admit (signed, SUBNORMALS, 1 to 22 stored
+// mantissa bits) runs a packed tile's K-block here; a K-block that leaves a
+// NaN in its tile is handed back with its sums restored (a sum of two NaNs
+// returns one by operand order, which the vectorizer does not keep); a null
+// table entry or MPTORCH_CPU_SIMD=0 keeps the scalar loop.
 //
 // Its own trait, word_tile_kind, with its own branch in the kernel: the
 // palette ops dispatch on rne_tile_kind too, and a kind added there would

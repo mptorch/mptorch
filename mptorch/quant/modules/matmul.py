@@ -1,20 +1,17 @@
-"""The differentiable matmul: ``CustomArithMatmul`` and the ``QMatmul`` module.
+"""Differentiable quantized matrix multiplication: ``CustomArithMatmul`` and ``QMatmul``.
 
-The GEMM ops themselves have no gradient: they are plain functions over the
-kernels, and the dispatcher cannot derive a gradient for an op that
-quantizes its own arithmetic. This module gives them one, split the same way
-``QLinear`` is: a ``torch.autograd.Function`` quantizes the operands as
-``formats`` says and calls ``formats.fwd_math``, and its ``backward``
-quantizes the incoming gradient separately for each of the two gradient
-paths before calling that path's own math hook.
+The low-level GEMM ops have no autograd derivative because the dispatcher
+cannot differentiate through custom quantized arithmetic. This module provides
+differentiation following the same pattern as ``QLinear``. A
+``torch.autograd.Function`` quantizes operands and calls ``formats.fwd_math``
+in the forward pass. Its backward pass quantizes the incoming gradient
+separately for each operand before calling that path's math hook.
 
-The only differences from ``CustomArithLinear`` follow from the op being
-symmetric. Its two operands play the same role, rather than being an input
-and a weight, hence the names ``a`` and ``b``, ``a_quant`` and ``b_quant``,
-``agrad_quant`` and ``bgrad_quant``. And it follows ``torch.matmul``'s
-operand rules, so a gradient has to be summed back over the dimensions the
-forward broadcast, and the dimension added to a 1D operand has to be removed
-again.
+Because matrix multiplication is symmetric between its two operands, slots are
+named ``a`` and ``b`` (``a_quant``, ``b_quant``, ``agrad_quant``,
+``bgrad_quant``). The function follows PyTorch's ``torch.matmul`` broadcasting
+and 1D promotion rules, reducing gradients back to each operand's original
+shape.
 """
 
 import torch
@@ -73,16 +70,14 @@ _MATMUL_RECOMPUTE_DEFAULT = (False, False)
 
 
 class CustomArithMatmul(torch.autograd.Function):
-    """``a @ b`` with per-operand quantization and custom dot-product math.
+    """Autograd Function for ``a @ b`` with per-operand quantization and custom math.
 
-    It works as ``CustomArithLinear`` does. ``forward(a, b, formats)``
-    quantizes both operands and calls ``formats.fwd_math``. ``backward``
-    quantizes the incoming gradient once for each gradient that was actually
-    requested, calls that gradient's math hook, and sums each result back to
-    its operand's shape. Any hook left ``None`` falls back to
-    ``torch.matmul``, so a ``QMatmulFormats()`` with nothing set is plain
-    ``torch.matmul`` plus one extra function call. ``formats`` gets no
-    gradient.
+    Mirrors ``CustomArithLinear``. ``forward(a, b, formats)`` quantizes both
+    operands and calls ``formats.fwd_math``. ``backward`` quantizes the
+    incoming gradient separately for each requested operand gradient, runs its
+    math hook, and reduces the result back to the operand shape. Unset hooks
+    fall back to ``torch.matmul``, so an empty ``QMatmulFormats()`` matches
+    standard PyTorch ``torch.matmul``. ``formats`` receives no gradient.
     """
 
     @staticmethod
@@ -102,6 +97,7 @@ class CustomArithMatmul(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, a, b, formats):
+        """Quantize operands, save backward state, and run the matmul forward pass."""
         # hidden from torch function modes, as in CustomArithLinear
         with torch._C.DisableTorchFunction():
             ctx.formats = formats
@@ -140,6 +136,7 @@ class CustomArithMatmul(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, *grad_outputs):
+        """Quantize output gradients per path and compute gradients for ``a`` and ``b``."""
         with _opaque_backward():  # as in forward, except under compile (_opaque.py)
             formats = ctx.formats
             saved_a, saved_b = load(ctx)
@@ -185,28 +182,31 @@ class CustomArithMatmul(torch.autograd.Function):
 
 
 class QMatmul(torch.nn.Module):
-    """``torch.matmul`` with the arithmetic of one :class:`QMatmulFormats`.
+    """``torch.matmul`` wrapped as an ``nn.Module`` with one :class:`QMatmulFormats`.
 
-    This is the module form of :func:`mptorch.quant.qmatmul`. Like
-    ``QLinear``, it is a module because its formats are one: a
-    ``QMatmulFormats`` is an ``nn.Module``, so a quantizer that carries state
-    (a QAT observer) is registered in the parent model's ``state_dict`` when
-    the matmul is held as a submodule. A quantized attention block uses two
-    of them: one for ``Q @ K^T`` and one for the probabilities times ``V``.
-    For backward it keeps quantized copies of both operands, unless the
-    ``recompute_a`` or ``recompute_b`` flag of its formats says to keep an
-    operand raw and quantize it again there (worth it for the softmax
-    probabilities, which softmax keeps alive anyway).
+    Module counterpart of :func:`mptorch.quant.qmatmul`. Like ``QLinear``, it
+    is an ``nn.Module`` so stateful quantizers (such as QAT observers) held in
+    its ``QMatmulFormats`` are registered in the parent model's ``state_dict``.
+    A quantized attention block uses two instances: one for ``Q @ K^T`` and one
+    for attention probabilities multiplied by ``V``.
+
+    For the backward pass, quantized copies of both operands are saved by
+    default. Set ``recompute_a`` or ``recompute_b`` on ``formats`` to keep an
+    operand raw and requantize it during the backward pass instead (useful for
+    softmax probabilities already retained by softmax).
 
     Args:
-        formats (None, Number, SplitMac, FusedMac, BlockMac or QMatmulFormats):
-            any value :func:`mptorch.quant.qmatmul` accepts, converted once,
-            here, by :func:`mptorch.quant.functional.matmul.as_matmul_formats`.
-            Default: ``None`` (plain ``torch.matmul``)
+        formats: Matmul format specification. Accepts ``None`` (plain
+            ``torch.matmul``), a :class:`~mptorch.Number`,
+            :class:`~mptorch.quant.SplitMac`, :class:`~mptorch.quant.FusedMac`,
+            :class:`~mptorch.quant.BlockMac`, or :class:`QMatmulFormats`,
+            converted once via
+            :func:`mptorch.quant.functional.matmul.as_matmul_formats`.
+            Default: ``None``
 
     Shape:
-        - Input: ``a`` and ``b`` in any shapes ``torch.matmul`` accepts.
-        - Output: ``torch.matmul``'s output shape.
+        - Input: ``a`` and ``b`` in any shapes accepted by ``torch.matmul``.
+        - Output: Standard ``torch.matmul`` output shape.
 
     Example::
 
@@ -231,6 +231,5 @@ class QMatmul(torch.nn.Module):
         self.formats = as_matmul_formats(formats)
 
     def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        """Multiply ``a`` and ``b`` as ``torch.matmul`` does, quantizing and computing as
-        ``formats`` says."""
+        """Compute ``a @ b`` using the quantizers and math hooks in ``formats``."""
         return CustomArithMatmul.apply(a, b, self.formats)

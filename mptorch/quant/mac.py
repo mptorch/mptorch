@@ -1,46 +1,22 @@
-"""The value types that describe a quantized computation.
+"""Value types describing quantized elementwise casts and dot-product arithmetic.
 
-:class:`Quant` describes an elementwise step, :class:`SplitMac` and
-:class:`FusedMac` a reduction (a dot product), and :class:`Palette` a set of
-simulated formats from which each output element selects one.
-:class:`BlockQuant` and :class:`BlockMac` do the same for block formats.
+:class:`Quant` describes an elementwise rounding step, :class:`SplitMac` and
+:class:`FusedMac` describe dot-product multiply-accumulate (MAC) arithmetic,
+and :class:`Palette` selects among up to eight formats per output element.
+:class:`BlockQuant` and :class:`BlockMac` provide the corresponding types for
+block formats.
 
-Every step of a quantized layer is one of two kinds, and only the second
-needs a policy for its internal arithmetic:
+Every step in a quantized layer is either:
 
-* An **elementwise** step (a weight, activation or gradient quantizer)
-  rounds each value of a tensor to a simulated format, computing in the
-  carrier (the binary float the cast rounds in). It needs only a format and
-  a rounding mode, and :class:`Quant` makes it a callable.
-* A **reduction** step is the GEMM, the only place where the arithmetic
-  between roundings is simulated, so it is the only place where a
-  multiply-accumulate (mac) policy matters. :class:`SplitMac` and
-  :class:`FusedMac` are named after the two policies the kernels implement
-  (``common/gemm_policy.h``).
+* **Elementwise** (weights, activations, or gradients): rounds each tensor
+  element in the carrier using a format and rounding mode (:class:`Quant`).
+* **Reduction** (GEMMs and convolutions): simulates intermediate rounding
+  inside the dot product via a split or fused MAC policy (:class:`SplitMac`,
+  :class:`FusedMac`).
 
-The API is therefore a few value types whose number does not grow with the
-number of ops, instead of one formats class per kind of layer, each with its
-own slots and its own record of which slots are in use.
-
-Describing a reduction as a value has two consequences:
-
-* ``accumulate_quant`` and ``fma_quant`` are no longer booleans:
-  ``SplitMac(mul=f, acc=None)`` *is* the case of a sum left in the carrier,
-  so an accumulate format that is present but ignored cannot be expressed.
-* A palette is no longer a separate family of functions. Every format slot
-  takes a ``Number`` or a sequence of them, and a sequence of more than one
-  format in any slot selects a ``_mixed`` op, which needs a ``prec_idx``.
-  :func:`spec_for_mac` picks the op from the slots instead of the caller
-  picking one of the flat wrappers. A :class:`SplitMac` whose two formats are
-  of different families selects one of the cross-family ops, which take one
-  format per slot.
-
-Each mac is resolved to a ``_GemmSpec`` (the op and its arguments) once, and
-the result is cached on the mac's value: the classes are frozen dataclasses,
-so they hash by value, and :func:`spec_for_mac` caches on them. Working out a
-format's defaults and carrier checks costs 2.3 to 6.4 microseconds, more than
-the rest of the Python call path, so an object API that did it on every call
-would be slower than the flat wrappers it is built on.
+All classes here are frozen dataclasses, so they hash by value. Kernel
+resolution (:func:`spec_for_mac`) caches on the MAC object itself to avoid
+paying format-validation overhead on every call.
 """
 
 import weakref
@@ -157,15 +133,14 @@ class Palette:
     format: the fixed-point GEMM has no palette ops, so a mac refuses more.
 
     Args:
-        formats (Number or Sequence[Number] or Palette): one format, a
-            sequence of up to ``MAX_PALETTE`` formats, or another palette,
-            whose formats are copied.
+        formats: One format, a sequence of up to ``MAX_PALETTE`` formats, or
+            an existing :class:`Palette` whose entries are copied.
 
     Raises:
-        ValueError: for an empty sequence, more than eight formats, or entries
-            that disagree on a shared field.
-        TypeError: for a format family no mac slot takes (a ``BlockFormat``
-            is ``BlockMac``'s), or a mix of families.
+        ValueError: If ``formats`` is empty, exceeds eight formats, or has
+            entries that disagree on a shared field.
+        TypeError: If an entry's family is unsupported (use :class:`BlockMac`
+            for :class:`~mptorch.BlockFormat`), or if entries mix families.
 
     Example::
 
@@ -261,37 +236,30 @@ class Quant:
     cache key, like the mac objects.
 
     Args:
-        fmt (Number): the simulated format to round to: a
-            :class:`mptorch.BinaryK`, a :class:`mptorch.SuperFP`, a
-            :class:`mptorch.FixedPoint` or a :class:`mptorch.BlockFormat`. A
-            block format's blocks run along the last axis; use
-            :class:`BlockQuant` for another axis or for a fixed tensor scale.
-        rounding (RoundMode): the rounding mode. Default: ``RoundMode.RNE``
-        carrier (torch.dtype, optional): the carrier the cast rounds in, as
-            for the argument of the same name of
-            :func:`mptorch.quant.binaryK_quantize`. ``None`` uses the tensor's
-            default carrier: binary32 for float16, bfloat16 and float32
-            tensors, and binary64 for float64 ones. ``torch.float64`` rounds
-            in binary64 whatever the tensor's dtype. ``torch.float32`` rounds
-            in binary32 and refuses a float64 tensor. Default: ``None``
-        inplace (bool): round the tensor in place and return it, instead of
-            allocating a result. This calls
-            :func:`mptorch.quant.binaryK_quantize_`,
-            :func:`mptorch.quant.superfp_quantize_`,
-            :func:`mptorch.quant.fixedpoint_quantize_` or
-            :func:`mptorch.quant.block_quantize_`. Use it for a tensor the
-            caller owns, such as a weight quantized once when it is loaded.
-            Never use it in a ``*_quant`` slot of a layer's formats, because
-            a layer's input belongs to the autograd graph of whatever produced
-            it. The call refuses whatever that function refuses; for the
-            elementwise quantizers, that is a tensor that is not contiguous, a
-            CUDA view that does not start on a 16-byte boundary, and a
-            ``carrier`` wider than the tensor. Default: ``False``
+        fmt: Simulated format to round to (:class:`~mptorch.BinaryK`,
+            :class:`~mptorch.SuperFP`, :class:`~mptorch.FixedPoint`, or
+            :class:`~mptorch.BlockFormat`). Block formats quantize along the
+            last axis; use :class:`BlockQuant` for another axis or a fixed
+            tensor scale.
+        rounding: Rounding mode applied by the cast. Defaults to
+            ``RoundMode.RNE``.
+        carrier: Carrier dtype used for rounding, as in
+            :func:`mptorch.quant.binaryK_quantize`. ``None`` chooses binary32
+            for ``float16``, ``bfloat16``, and ``float32`` inputs and binary64
+            for ``float64`` inputs. ``torch.float64`` always rounds in
+            binary64; ``torch.float32`` refuses ``float64`` inputs. Defaults
+            to ``None``.
+        inplace: If ``True``, round the tensor in place via the matching
+            ``*_quantize_`` op instead of allocating a new tensor. Use only on
+            caller-owned tensors (such as weights quantized at load time) and
+            never inside a layer's ``*_quant`` slot. Enforces the same
+            contiguity, CUDA 16-byte alignment, and carrier constraints as the
+            underlying in-place op. Defaults to ``False``.
 
     Raises:
-        TypeError: for a format that has no elementwise quantizer, or a
-            ``carrier`` that is not a ``torch.dtype``.
-        ValueError: for a ``carrier`` dtype that is not a carrier.
+        TypeError: If ``fmt`` has no elementwise quantizer or ``carrier`` is
+            not a ``torch.dtype``.
+        ValueError: If ``carrier`` is not a supported carrier dtype.
 
     Example::
 
@@ -399,15 +367,14 @@ class BlockQuant:
     see, such as one made through ``.data``.
 
     Args:
-        fmt (BlockFormat): the format.
-        rounding (RoundMode): the elements' rounding mode. Default:
-            ``RoundMode.RNE``
-        axis (int): the axis the blocks run along. Default: ``-1``
-        tensor_scale (float, optional): a fixed per-tensor scale, for a
-            format that has one (NVFP4). ``None`` computes it from the tensor
-            on each call. Default: ``None``
-        carrier (torch.dtype, optional): as for
-            :func:`mptorch.quant.block_quantize`. Default: ``None``
+        fmt: Block format to quantize or pack into.
+        rounding: Element rounding mode. Defaults to ``RoundMode.RNE``.
+        axis: Axis along which blocks are formed. Defaults to ``-1``.
+        tensor_scale: Fixed per-tensor scale for cast-scale formats (such as
+            NVFP4). ``None`` computes the scale per tensor on each call.
+            Defaults to ``None``.
+        carrier: Rounding carrier, as in :func:`mptorch.quant.block_quantize`.
+            Defaults to ``None``.
 
     Example::
 
@@ -557,27 +524,30 @@ class BlockMac:
     ``BlockMac(fmt)``.
 
     Args:
-        a (BlockFormat or BlockQuant): the left operand's format.
-        b (BlockFormat or BlockQuant, optional): the right operand's format.
-            Default: ``None``, meaning ``a``'s.
-        acc (BinaryK, optional): the accumulate format. Default: ``None``
-        fused (bool): use a fused multiply-add per step. Default: ``False``
-        rounding (RoundMode): the rounding mode of the sum. Default:
-            ``RoundMode.RNE``
-        accumulate_algorithm (AccumulateAlgorithm): as for :class:`SplitMac`
-            (``TREE`` needs ``fused=False``). Default: ``AccumulateAlgorithm.NAIVE``
-        carrier (torch.dtype, optional): ``torch.float64`` packs the operands
-            and multiplies them in binary64, whatever their dtype (an operand
-            given as a ``BlockQuant`` that names a carrier of its own keeps
-            that carrier for packing). Default: ``None``, meaning the
-            operands' carrier: binary64 for float64 tensors, binary32
-            otherwise.
-        block_size (int, optional): as for :class:`SplitMac`. Default: ``None``
-        outer (BinaryK, optional): as for :class:`SplitMac`. Default: ``None``
-        tensor_scale_epilogue (bool): apply the operands' per-tensor scales
-            once, to the result, as NVIDIA's NVFP4 GEMMs do, instead of in
-            each decoded element (:func:`mptorch.quant.block_matmul`).
-            Default: ``False``
+        a: Left operand format (a :class:`~mptorch.BlockFormat` or
+            :class:`BlockQuant`).
+        b: Right operand format. Defaults to ``None`` (same as ``a``).
+        acc: Accumulate format. Defaults to ``None`` (accumulate in the
+            carrier).
+        fused: Use one fused multiply-add per step instead of separate product
+            and sum roundings. Defaults to ``False``.
+        rounding: Rounding mode applied to the running sum. Defaults to
+            ``RoundMode.RNE``.
+        accumulate_algorithm: Summation algorithm, as in :class:`SplitMac`
+            (``TREE`` requires ``fused=False``). Defaults to
+            ``AccumulateAlgorithm.NAIVE``.
+        carrier: ``torch.float64`` packs operands and runs the GEMM in
+            binary64 regardless of input dtype (operands given as a
+            ``BlockQuant`` with an explicit ``carrier`` keep their own packing
+            carrier). Defaults to ``None`` (binary64 for ``float64`` inputs,
+            binary32 otherwise).
+        block_size: Block length for ``BLOCK`` or ``TREE`` accumulation, as in
+            :class:`SplitMac`. Defaults to ``None``.
+        outer: Outer accumulate format for ``BLOCK`` or ``TREE`` accumulation,
+            as in :class:`SplitMac`. Defaults to ``None``.
+        tensor_scale_epilogue: Apply operands' per-tensor scales once to the
+            output (as NVIDIA NVFP4 GEMMs do) instead of per decoded element
+            (see :func:`mptorch.quant.block_matmul`). Defaults to ``False``.
 
     Example::
 
@@ -802,83 +772,55 @@ class SplitMac:
     says whether the sum saturates or wraps around.
 
     Args:
-        mul (Number or Sequence[Number] or Palette): the multiply format, or a
-            palette of them.
-        acc (Number or Sequence[Number] or Palette, optional): the accumulate
-            format, or a palette of them; ``None`` leaves the running sum in
-            the carrier. Default: ``None``
-        rounding (RoundMode): the rounding mode of both roundings.
-            Default: ``RoundMode.RNE``
-        accumulate_algorithm (AccumulateAlgorithm): how the products are
-            summed. ``NAIVE`` is the step above, in order. ``KAHAN`` carries a
-            correction term next to the sum, in the ``acc`` format. ``BLOCK``
-            applies the step above within each block of ``block_size``
-            products and adds each block's sum to a running total, rounding
-            the total to the ``outer`` format. ``TREE`` adds each block's
-            products in pairs, rounding every pair's sum to ``acc``, and adds
-            the block's sum to the total as ``BLOCK`` does.
-            :class:`mptorch.AccumulateAlgorithm` states each one precisely.
-            ``KAHAN``, ``BLOCK`` and ``TREE`` run in both carriers, but only
-            with one format per slot: a palette in any slot raises. Default:
-            ``AccumulateAlgorithm.NAIVE``
-        carrier (torch.dtype, optional): the carrier that both roundings and
-            all the arithmetic between them are computed in, as for the
-            argument of the same name of :func:`mptorch.quant.binaryK_matmul`.
-            ``None`` uses the operands' carrier (binary64 for float64,
-            binary32 for the other dtypes). ``torch.float64`` widens narrower
-            operands to binary64 and narrows the result back to their dtype.
-            ``torch.float32`` refuses float64 operands. Every call checks the
-            formats against its carrier. Default: ``None``
-        block_size (int, optional): the number of products per block.
-            ``BLOCK`` requires one that divides 16 or is a multiple of 16.
-            ``TREE`` takes a power of two in [2, 256] and defaults to 16.
-            ``NAIVE`` and ``KAHAN`` take none. Default: ``None``
-        outer (Number, optional): the format that ``BLOCK`` and ``TREE``
-            round the total to after each block's sum is added. It must be of
-            the accumulate format's family (the multiply format's when
-            ``acc`` is ``None``). ``None`` leaves the total in the carrier, as
-            ``acc=None`` does for the sum. When it is given, the result's
-            values are this format's. Default: ``None``
-        carrier_rounding (RoundMode): how the carrier rounds the product and
-            the sum before the formats do. ``RoundMode.RNE`` is the carrier's
-            ordinary multiply and add, rounded to nearest. ``RoundMode.RO``
-            rounds both to odd instead, so that each format rounds the exact
-            product and the exact sum (see :doc:`/kernels/arithmetic`, "What
-            the carrier rounds"). That holds only for formats narrow enough,
-            the ``outer`` format included, and a call with a wider format
-            raises. In binary32, ``P`` must be at most 22 under ``RNE`` and
-            ``RNA`` and at most 23 under the directed modes and ``RO``, and
-            ``P + prng_bits`` at most 23 under ``SR`` and 22 under ``SR_B``
-            and ``SR_C``. binary64's bounds are 29 higher.
-            ``RO`` is implemented on CPU and CUDA tensors in both carriers,
-            and on MPS tensors in binary32. It covers palettes under
-            ``NAIVE``, and every other mac under every algorithm: under
-            ``KAHAN``, ``BLOCK`` and ``TREE`` every carrier sum that a format
-            rounds next is also rounded to odd, in a build with
-            ``MPTORCH_ODD_ACCUMULATED=1`` (without it they raise). With
-            ``acc=None`` only the product is rounded to odd, since no format
-            rounds the sum afterwards. A fixed-point mac takes ``RNE`` only.
-            Default: ``RoundMode.RNE``
-        overflow (Overflow): what a fixed-point accumulate format's sum does
-            past its range: ``SATURATE`` or ``WRAP`` (around modulo
-            ``2**wl``). Every other mac takes ``SATURATE`` only. Default:
-            ``Overflow.SATURATE``
+        mul: Multiply format, or a palette of formats.
+        acc: Accumulate format, or a palette of formats. ``None`` leaves the
+            running sum in the carrier. Defaults to ``None``.
+        rounding: Rounding mode shared by multiply and accumulate casts.
+            Defaults to ``RoundMode.RNE``.
+        accumulate_algorithm: Summation order (``NAIVE``, ``KAHAN``,
+            ``BLOCK``, or ``TREE``; see :class:`mptorch.AccumulateAlgorithm`).
+            Non-``NAIVE`` algorithms run in both carriers but require a single
+            format per slot (no palettes). Defaults to
+            ``AccumulateAlgorithm.NAIVE``.
+        carrier: Carrier dtype for intermediate arithmetic and casts, as in
+            :func:`mptorch.quant.binaryK_matmul`. ``None`` uses binary64 for
+            ``float64`` inputs and binary32 otherwise. ``torch.float64``
+            widens narrower inputs and narrows the result back;
+            ``torch.float32`` rejects ``float64`` inputs. Defaults to
+            ``None``.
+        block_size: Products per block for ``BLOCK`` (must divide 16 or be a
+            multiple of 16) or ``TREE`` (power of two in ``[2, 256]``, default
+            16). Disallowed for ``NAIVE`` and ``KAHAN``. Defaults to ``None``.
+        outer: Format rounding the running total across blocks in ``BLOCK``
+            and ``TREE``. Must match the family of ``acc`` (or ``mul`` when
+            ``acc`` is ``None``). ``None`` leaves the outer total in the
+            carrier. Defaults to ``None``.
+        carrier_rounding: Rounding applied by carrier arithmetic before each
+            format cast: ``RoundMode.RNE`` (standard nearest) or
+            ``RoundMode.RO`` (round to odd, avoiding double rounding; see
+            :doc:`/kernels/arithmetic`, "What the carrier rounds"). ``RO``
+            requires narrow formats (in binary32, ``P <= 22`` under ``RNE`` /
+            ``RNA``, ``P <= 23`` under directed modes and ``RO``, and
+            ``P + prng_bits <= 23`` under ``SR`` or ``<= 22`` under
+            ``SR_B`` / ``SR_C``; binary64 adds 29 to each bound). Non-naive
+            algorithms with ``RO`` require a build with
+            ``MPTORCH_ODD_ACCUMULATED=1``. Fixed-point MACs accept ``RNE``
+            only. Defaults to ``RoundMode.RNE``.
+        overflow: Overflow policy for fixed-point accumulators (``SATURATE``
+            or ``WRAP`` modulo ``2**wl``). Floating-point MACs accept
+            ``SATURATE`` only. Defaults to ``Overflow.SATURATE``.
 
     Raises:
-        ValueError: if ``mul`` is ``None``, if both slots are palettes of
-            different lengths, if ``mul`` and ``acc`` are of different
-            families and either is a palette, if a palette is combined with
-            an algorithm other than ``NAIVE``, if ``carrier`` is not a
-            carrier, if ``block_size`` or ``outer`` does not fit the
-            algorithm, or if ``carrier_rounding`` is neither ``RNE`` nor
-            ``RO``; and for a fixed-point mac with no accumulate format, a
-            palette, an algorithm other than ``NAIVE``, or ``RO``, and for
-            ``Overflow.WRAP`` without a fixed-point accumulate format.
-        TypeError: if a slot holds a format no GEMM takes or mixes families
-            within a palette, if ``outer`` is not a single format or is of
-            another family than the accumulate format, if a fixed-point
-            format is beside another family, or if ``carrier`` or
-            ``overflow`` is not of its type.
+        ValueError: If ``mul`` is ``None``, if multiply and accumulate
+            palettes differ in length, if cross-family slots or non-``NAIVE``
+            algorithms use palettes, or if ``carrier``, ``block_size``,
+            ``outer``, or ``carrier_rounding`` is invalid. Also raised for
+            invalid fixed-point configurations (missing ``acc``, palettes,
+            non-``NAIVE``, ``RO``, or ``Overflow.WRAP`` on non-fixed-point
+            MACs).
+        TypeError: If a slot uses an unsupported format family, mixes families
+            in a palette, pairs fixed-point with another family, or passes an
+            invalid ``outer``, ``carrier``, or ``overflow`` type.
 
     Example::
 
@@ -953,34 +895,32 @@ class FusedMac:
     never selects a ``_mixed`` op.
 
     Args:
-        fma (Number or Sequence[Number] or Palette, optional): the format each
-            fused step is rounded to, a palette of them, or ``None``.
-        rounding (RoundMode): the rounding mode of the fused step.
-            Default: ``RoundMode.RNE``
-        accumulate_algorithm (AccumulateAlgorithm): as for :class:`SplitMac`,
-            with the fused step in place of the split one. ``TREE`` raises,
-            because a fused multiply-add has no product term to sum pairwise.
-            Default: ``AccumulateAlgorithm.NAIVE``
-        carrier (torch.dtype, optional): as for :class:`SplitMac`.
-            Default: ``None``
-        block_size (int, optional): as for :class:`SplitMac`. Default: ``None``
-        outer (Number, optional): as for :class:`SplitMac`. With ``fma=None``
-            it may be of either family. Default: ``None``
-        carrier_rounding (RoundMode): as for :class:`SplitMac`, for the one
-            carrier rounding of the fused step. ``RoundMode.RO`` needs a
-            format to round the step afterwards, so ``fma=None`` raises.
-            Default: ``RoundMode.RNE``
-        overflow (Overflow): as for :class:`SplitMac`, for a fixed-point
-            ``fma``, whose step ``s = round(a * b + s)`` is then exact before
-            its one rounding (:func:`mptorch.quant.fixedpoint_matmul_fma`).
-            Default: ``Overflow.SATURATE``
+        fma: Format (or palette) rounding each fused step, or ``None`` to
+            leave steps rounded only by the carrier's FMA.
+        rounding: Rounding mode of the fused step. Defaults to
+            ``RoundMode.RNE``.
+        accumulate_algorithm: Summation order, as in :class:`SplitMac`
+            (``TREE`` is disallowed because fused steps have no separate
+            product term). Defaults to ``AccumulateAlgorithm.NAIVE``.
+        carrier: Rounding carrier, as in :class:`SplitMac`. Defaults to
+            ``None``.
+        block_size: Block length for ``BLOCK`` accumulation, as in
+            :class:`SplitMac`. Defaults to ``None``.
+        outer: Outer format for ``BLOCK`` accumulation, as in
+            :class:`SplitMac`. May be either float family when ``fma`` is
+            ``None``. Defaults to ``None``.
+        carrier_rounding: Carrier rounding before the format cast, as in
+            :class:`SplitMac`. ``RoundMode.RO`` requires ``fma`` to be
+            non-``None``. Defaults to ``RoundMode.RNE``.
+        overflow: Overflow policy for a fixed-point ``fma`` (see
+            :func:`mptorch.quant.fixedpoint_matmul_fma`). Defaults to
+            ``Overflow.SATURATE``.
 
     Raises:
-        ValueError: if ``carrier`` is not a carrier, a palette is invalid,
-            ``block_size`` or ``outer`` does not fit the algorithm, or
-            ``carrier_rounding`` does not fit the mac.
-        TypeError: if ``carrier`` is not a ``torch.dtype``, or ``outer`` is of
-            another family or not a single format.
+        ValueError: If ``carrier``, a palette, ``block_size``, ``outer``, or
+            ``carrier_rounding`` is invalid for this MAC.
+        TypeError: If ``carrier`` is not a ``torch.dtype``, or ``outer`` is
+            not a single format of a matching family.
 
     Example::
 

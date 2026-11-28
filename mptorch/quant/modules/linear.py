@@ -1,17 +1,17 @@
-"""The quantized Linear layer: ``CustomArithLinear`` and the ``QLinear`` module.
+"""Quantized linear layers: ``CustomArithLinear``, ``QLinear``, and ``QPackedLinear``.
 
-``QLinear`` is a thin ``nn.Linear`` subclass whose ``forward`` calls a
-``torch.autograd.Function``. The Function does the quantizing, once per
-operand and once per gradient path. The layer's ``formats`` can therefore
-round the input, the weight and the bias before the forward GEMM, round the
-incoming gradient differently for the input-gradient and weight-gradient
-GEMMs, and replace each of the three GEMMs with custom arithmetic. Any slot
-left ``None`` is plain PyTorch, so a ``QLinear`` with empty formats is
-exactly an ``nn.Linear``.
+``QLinear`` subclasses ``nn.Linear`` and dispatches its forward pass through a
+``torch.autograd.Function``. The function quantizes each operand and gradient
+path once. Its ``formats`` container can round input, weight, and bias before
+the forward GEMM, round gradients separately for input-gradient and
+weight-gradient GEMMs, and replace each GEMM with custom arithmetic. Any
+``None`` slot uses standard PyTorch, so a ``QLinear`` with empty formats
+matches ``nn.Linear`` identically.
 
-``QPackedLinear`` is a ``QLinear`` over block formats whose weight is stored
-only as its block codes. ``freeze_packed_`` changes a layer's class to it in
-place, and ``unfreeze_packed_`` changes it back.
+``QPackedLinear`` is a block-format ``QLinear`` storing its weight solely as
+packed block codes. :func:`freeze_packed_` switches a layer's class to
+``QPackedLinear`` in place, and :meth:`QPackedLinear.unfreeze_packed_` switches
+it back.
 """
 
 import copy
@@ -48,14 +48,14 @@ _LINEAR_RECOMPUTE_DEFAULT = (False, True)
 class CustomArithLinear(torch.autograd.Function):
     """Autograd Function for a quantized linear layer.
 
-    ``forward(input, weight, bias, formats)`` quantizes the three operands
-    through the ``*_quant`` slots of ``formats`` and computes the output with
-    ``formats.fwd_math``, or ``F.linear`` without one. ``backward`` quantizes
-    the output gradient separately for the input-gradient path
-    (``igrad_quant``) and the weight-gradient path (``wgrad_quant``), then
-    runs ``bwd_igrad_math`` and ``bwd_wgrad_math``, or plain matmuls without
-    them. For the bias, it sums the gradient quantized by ``bgrad_quant`` over
-    the leading dimensions. ``formats`` gets no gradient.
+    ``forward(input, weight, bias, formats)`` quantizes the three operands via
+    the ``*_quant`` slots of ``formats`` and computes the output using
+    ``formats.fwd_math`` or ``F.linear``. ``backward`` quantizes the incoming
+    gradient separately for the input-gradient path (``igrad_quant``) and
+    weight-gradient path (``wgrad_quant``). It then runs ``bwd_igrad_math`` and
+    ``bwd_wgrad_math``, falling back to standard PyTorch matmuls when unset.
+    The bias gradient sums ``bgrad_quant(grad_output)`` across all leading
+    dimensions. ``formats`` receives no gradient.
     """
 
     @staticmethod
@@ -74,6 +74,7 @@ class CustomArithLinear(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, input, weight, bias, formats):
+        """Quantize operands, save backward state, and run the linear forward pass."""
         # Every mptorch autograd Function runs its forward and its backward
         # with torch function modes (and tensor subclasses' __torch_function__)
         # disabled. A mode that intercepts a model's calls then sees this
@@ -123,6 +124,7 @@ class CustomArithLinear(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, *grad_outputs):
+        """Quantize output gradients per path and compute input, weight, and bias gradients."""
         with _opaque_backward():  # as in forward, except under compile (_opaque.py)
             grad_output = grad_outputs[0]
             formats = ctx.formats
@@ -181,33 +183,35 @@ class CustomArithLinear(torch.autograd.Function):
 
 
 class QLinear(nn.Linear):
-    """``torch.nn.Linear`` with a quantizer for each tensor and custom arithmetic.
+    """``torch.nn.Linear`` with per-tensor quantizers and custom arithmetic.
 
-    It holds the same parameters as ``nn.Linear`` and computes the same
-    ``input @ weight.T + bias``, but through ``CustomArithLinear``. The
-    input, the weight, the bias and each gradient can therefore be rounded by
-    the quantizers in ``formats``, and each GEMM can run in custom arithmetic
-    (see :func:`mptorch.quant.binaryK_gemm_formats`). With ``formats`` left
-    ``None``, or with a ``QAffineFormats`` whose slots are all ``None``, the
-    layer is numerically identical to ``nn.Linear``. ``formats`` is a
-    submodule, so a stateful quantizer in it appears in the layer's
-    ``state_dict``. For backward the layer keeps a quantized copy of its
-    input, and keeps its weight raw and quantizes it again there when
-    ``weight_quant`` is one of mptorch's stateless quantizers, unless the
-    ``recompute_input`` and ``recompute_weight`` flags of ``formats`` say
-    otherwise (see :class:`QAffineFormats`). A layer over
-    :func:`mptorch.quant.block_gemm_formats` can replace its float weight by
-    its block codes with :meth:`freeze_packed_`.
+    Holds the same parameters as ``nn.Linear`` and computes
+    ``input @ weight.T + bias`` via ``CustomArithLinear``. The input, weight,
+    bias, and gradients can be rounded by quantizers in ``formats``, and each
+    GEMM can run in custom arithmetic (see
+    :func:`mptorch.quant.binaryK_gemm_formats`). Leaving ``formats`` as
+    ``None`` or passing an empty ``QAffineFormats()`` matches ``nn.Linear``
+    numerically.
+
+    Because ``formats`` is a submodule, any stateful quantizer it holds appears
+    in the layer's ``state_dict``. For the backward pass, the layer saves a
+    quantized copy of its input and keeps its weight raw to requantize it when
+    ``weight_quant`` is a stateless MPTorch quantizer, unless
+    ``recompute_input`` or ``recompute_weight`` overrides this (see
+    :class:`QAffineFormats`). Layers configured with
+    :func:`mptorch.quant.block_gemm_formats` can replace their float weight
+    with packed block codes via :meth:`freeze_packed_`.
 
     Args:
-        in_features (int): size of each input sample.
-        out_features (int): size of each output sample.
-        bias (bool): whether the layer learns an additive bias.
-            Default: ``True``
-        device: as for ``nn.Linear``. Default: ``None``
-        dtype: as for ``nn.Linear``. Default: ``None``
-        formats (QAffineFormats, optional): the quantizers and math hooks.
-            ``None`` builds an empty ``QAffineFormats()``. Default: ``None``
+        in_features: Size of each input sample.
+        out_features: Size of each output sample.
+        bias: Whether the layer learns an additive bias. Default: ``True``
+        device: Target device (``torch.device``, string, or ``None``), as for
+            ``nn.Linear``. Default: ``None``
+        dtype: Parameter data type (``torch.dtype`` or ``None``), as for
+            ``nn.Linear``. Default: ``None``
+        formats: Quantizers and math hooks. ``None`` constructs an empty
+            ``QAffineFormats()``. Default: ``None``
 
     Shape:
         - Input: ``(*, in_features)``, any number of leading dimensions.
@@ -251,66 +255,61 @@ class QLinear(nn.Linear):
 
     @classmethod
     def from_float(cls, linear: nn.Linear, formats: QAffineFormats | None = None) -> QLinear:
-        """A ``QLinear`` over ``linear``'s own parameters, with ``formats``.
+        """Wrap an ``nn.Linear`` as a ``QLinear`` sharing its parameters.
 
-        The new layer holds the same ``weight`` and ``bias`` Parameters (no
-        copy and no initialization), so training either one trains both;
-        ``linear`` itself is left as it is, and the two do not share hooks
-        registered afterwards. :func:`mptorch.quant.convert_` turns a model's
-        layers into ``QLinear`` s in place instead.
+        The new layer shares the original ``weight`` and ``bias`` parameters
+        without copying or reinitializing them, so training either updates
+        both. ``linear`` itself is unchanged, and hooks registered afterward are
+        not shared. Use :func:`mptorch.quant.convert_` to convert a model's
+        layers in place instead.
 
         Raises:
-            TypeError: unless ``linear`` is exactly an ``nn.Linear``: a
-                subclass would lose what it adds.
+            TypeError: Unless ``linear`` is an exact ``nn.Linear`` instance (a
+                subclass would lose its custom behavior).
         """
         return _from_float(linear, cls, nn.Linear, formats)
 
     def freeze_packed_(self, *, pack: bool = True) -> QPackedLinear:
-        """Replace the float weight by its block codes, in place.
+        """Replace the float weight with its packed block codes in place.
 
-        The layer becomes a :class:`QPackedLinear`: its ``weight`` is
-        ``None``, and two ``uint8`` buffers, ``weight_codes`` and
-        ``weight_scales``, hold the weight packed along its input features.
-        The codes are exactly what the layer's forward pass multiplies, so the
-        frozen layer returns what it returned before. Which codes are stored
-        depends on ``formats.weight_quant``:
+        The layer becomes a :class:`QPackedLinear` with ``weight`` set to
+        ``None`` and two ``uint8`` buffers (``weight_codes`` and
+        ``weight_scales``) holding the weight packed along input features. The
+        stored codes match what the forward pass multiplies, so outputs remain
+        unchanged. Stored codes depend on ``formats.weight_quant``:
 
-        - unset: the weight packed in the weight format of
-          :func:`mptorch.quant.block_gemm_formats`;
-        - ``BlockQuant(fmt, axis=1).pack``: that quantizer's packing, which is
-          the cached one from the last forward pass if the weight has not
-          changed since (its stochastic rounding draws included). The cache is
-          then cleared, since it would keep the codes alive;
-        - any other quantizer: the packing of its result in the weight format.
+        - Unset: the weight packed in the weight format of
+          :func:`mptorch.quant.block_gemm_formats`.
+        - ``BlockQuant(fmt, axis=1).pack``: that quantizer's packing, reusing
+          the cached result from the last forward pass if the weight has not
+          changed (including stochastic rounding draws). The cache is then
+          cleared so it does not retain extra memory.
+        - Any other quantizer: the packing of its output in the weight format.
 
-        Nothing of the float weight is kept, so its memory is freed once
-        nothing else refers to it: freeze before building an optimizer or any
-        copy of the parameters. A weight with square tiles still serves the
-        input gradient, so the layers before a frozen one can still train. The
-        frozen layer has no weight gradient, and its bias stays a float
-        parameter.
+        No float weight is retained, freeing its memory once unreferenced;
+        freeze before creating an optimizer or parameter copies. A
+        square-tiled weight still computes input gradients so upstream layers
+        can train. Frozen layers have no weight gradient, while bias stays a
+        float parameter.
 
         Args:
-            pack (bool): pack the weight. ``False`` instead allocates buffers
-                of the right shapes, filled with zeros, on the weight's device,
-                for :meth:`~torch.nn.Module.load_state_dict` to fill from a
-                frozen checkpoint; on the meta device it allocates nothing.
+            pack: Whether to pack the weight immediately. ``False`` allocates
+                zero-filled buffers of the expected shapes on the weight device
+                for :meth:`~torch.nn.Module.load_state_dict` to populate from a
+                frozen checkpoint (allocating nothing on the meta device).
                 Default: ``True``
 
         Returns:
-            QPackedLinear: this layer.
+            This layer, now an instance of :class:`QPackedLinear`.
 
         Raises:
-            ValueError: for formats that do not come from
-                :func:`mptorch.quant.block_gemm_formats`; for ``pack=True``
-                on a weight on the meta device, which has no values; and for a
-                ``weight_quant`` whose result the block hooks cannot multiply
-                (not a tensor or a packing, or a packing of the wrong shape or
-                along the wrong axis).
-            TypeError: for a layer that is frozen already (quantizing its
-                codes a second time does not always return them unchanged), or
-                for a subclass of ``QLinear``, whose own class the switch
-                would drop.
+            ValueError: If formats do not come from
+                :func:`mptorch.quant.block_gemm_formats`, if ``pack=True`` on a
+                meta-device weight, or if ``weight_quant`` produces a value the
+                block hooks cannot multiply (wrong type, shape, or axis).
+            TypeError: If the layer is already frozen (re-quantizing codes is
+                not always idempotent) or is a ``QLinear`` subclass whose class
+                would be dropped.
 
         Example::
 
@@ -475,30 +474,29 @@ def _rotation_state(rotation: Hadamard | None) -> dict[str, Any] | None:
 
 
 class QPackedLinear(QLinear):
-    """A :class:`QLinear` whose weight is stored only as its block codes.
+    """A :class:`QLinear` whose weight is stored solely as packed block codes.
 
     :meth:`QLinear.freeze_packed_` and :func:`mptorch.quant.freeze_packed_`
-    turn a ``QLinear`` over :func:`mptorch.quant.block_gemm_formats` into
-    one, in place; the class is not constructed directly. It is still a
-    ``QLinear`` (``isinstance`` holds), and it returns what the layer
-    returned before the freeze, using a fraction of the memory. The weight's
-    codes and scales are two ``uint8`` buffers, ``weight_codes`` and
-    ``weight_scales``, which move with ``.to()`` and stay ``uint8`` under
-    ``.half()``, and ``weight`` is ``None``. The packing's format, shape,
-    tensor scale, dtype and carrier are saved as plain values in the
-    ``state_dict``'s ``_extra_state``.
+    convert a ``QLinear`` using :func:`mptorch.quant.block_gemm_formats` into
+    this class in place; it is not constructed directly. It remains a
+    ``QLinear`` (``isinstance`` holds) and matches the unfrozen forward pass
+    output at a fraction of the memory. Codes and scales live in two ``uint8``
+    buffers (``weight_codes`` and ``weight_scales``) that follow ``.to()`` and
+    stay ``uint8`` under ``.half()``, while ``weight`` is ``None``. Format,
+    shape, tensor scale, dtype, and carrier metadata are stored in
+    ``state_dict`` under ``_extra_state``.
 
-    The block format itself is not saved: like every hook of the layer's
-    formats, it is rebuilt by the code that builds the model. To load a
-    frozen checkpoint, build the model as it was built, freeze it with
-    ``pack=False``, which allocates zeroed codes and packs nothing, and load
-    the ``state_dict``. A model built on the meta device and frozen that way
-    allocates its codes only when the state is loaded with ``assign=True``,
-    so the float model never exists. Loading a checkpoint frozen in another
-    format or shape raises, naming both.
+    The block format itself is reconstructed by model-building code rather than
+    serialized. To load a frozen checkpoint, build the model with the same
+    formats, call ``freeze_packed_(..., pack=False)`` to allocate zeroed
+    buffers without packing, and load the ``state_dict``. Building on the meta
+    device and loading with ``assign=True`` avoids ever allocating float
+    weights. Loading a checkpoint with a mismatched format or shape raises an
+    error naming both.
 
-    :attr:`packed_weight` is the codes as a :class:`mptorch.quant.BlockPacked`,
-    and :meth:`unfreeze_packed_` turns the layer back into a ``QLinear``.
+    :attr:`packed_weight` exposes the buffers as a
+    :class:`mptorch.quant.BlockPacked`, and :meth:`unfreeze_packed_` restores a
+    ``QLinear`` in place.
     """
 
     weight_codes: torch.Tensor
@@ -513,30 +511,34 @@ class QPackedLinear(QLinear):
 
     @property
     def packed_weight(self) -> BlockPacked:
-        """The weight as a :class:`mptorch.quant.BlockPacked` over the two
-        buffers. It is built on each access, so that it always refers to the
-        buffers as they are after any ``.to()``."""
+        """Return the packed weight as a :class:`mptorch.quant.BlockPacked`.
+
+        Rebuilt on each access so it always wraps the current ``weight_codes``
+        and ``weight_scales`` buffers after any ``.to()`` call.
+        """
         fmt, shape, tensor_scale, dtype, carrier = self._packing
         return BlockPacked(
             self.weight_codes, self.weight_scales, fmt, shape, 1, tensor_scale, dtype, carrier
         )
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        """Apply the layer to ``input`` with its packed weight, quantizing and computing as
-        ``formats`` says."""
+        """Apply the layer to ``input`` using its packed weight and ``formats``."""
         return CustomArithLinear.apply(input, self.packed_weight, self.bias, self.formats)
 
     def reset_parameters(self) -> None:
+        """Raise ``RuntimeError`` because a frozen layer has no float weight to initialize."""
         raise RuntimeError(
             "a frozen layer has no float weight to initialize: unfreeze_packed_() it first"
         )
 
     def extra_repr(self) -> str:
+        """Return a string summary including the block format label and packed byte size."""
         fmt = self._packing[0]
         nbytes = self.weight_codes.numel() + self.weight_scales.numel()
         return f"{super().extra_repr()}, weight={_block_label(fmt)}, packed_bytes={nbytes}"
 
     def get_extra_state(self) -> dict[str, Any]:
+        """Serialize packing metadata (layout, format, shape, scales, rotation) for checkpoints."""
         fmt, shape, tensor_scale, dtype, carrier = self._packing
         state = {
             "layout": _PACKED_LAYOUT,
@@ -556,6 +558,7 @@ class QPackedLinear(QLinear):
         return state
 
     def set_extra_state(self, state: Any) -> None:
+        """Validate checkpoint packing metadata against this layer and restore runtime state."""
         fmt, shape, _, _, _ = self._packing
         layout = state.get("layout") if isinstance(state, dict) else None
         if layout not in (_PACKED_LAYOUT, _PACKED_LAYOUT_ROTATED):
@@ -580,15 +583,15 @@ class QPackedLinear(QLinear):
         self._packing = (fmt, shape, float(state["tensor_scale"]), dtype, carrier)
 
     def unfreeze_packed_(self) -> QLinear:
-        """Turn the layer back into a ``QLinear``, in place.
+        """Convert this layer back into a ``QLinear`` in place.
 
-        Its float weight is the decoded codes (:func:`mptorch.quant.block_unpack`),
-        in the dtype they were packed from: the quantized weight, not the one
-        the layer was frozen from. Use it to fine-tune from a frozen
-        checkpoint, or to export to tools that read a plain ``nn.Linear``.
-        A layer whose formats rotate its weight (``GemmFormats.rotation``)
-        holds the codes of the rotated weight, and its float weight is
-        rotated back."""
+        Decodes the packed codes via :func:`mptorch.quant.block_unpack` into a
+        float ``nn.Parameter`` in the original packed dtype (reflecting the
+        quantized weight, not the pre-freeze float values). Useful for
+        fine-tuning from a frozen checkpoint or exporting to tools expecting
+        ``nn.Linear``. If the layer uses a weight rotation
+        (``GemmFormats.rotation``), the decoded weight is inverse-rotated back.
+        """
         weight = block_unpack(self.packed_weight).contiguous()
         rotation = self.formats._rotation
         if rotation is not None:
@@ -602,23 +605,22 @@ class QPackedLinear(QLinear):
 
 
 def freeze_packed_(model: nn.Module, *, pack: bool = True) -> int:
-    """:meth:`QLinear.freeze_packed_` on every ``QLinear`` of ``model`` whose
-    formats come from :func:`mptorch.quant.block_gemm_formats`.
+    """Freeze every block-format ``QLinear`` in ``model`` in place.
 
-    The layers are frozen one at a time, so beyond the model itself the
-    freeze needs memory for only one layer's codes at a time. A model that
-    does not fit on its device in float can be frozen on the CPU and then
-    moved. Every other module, including a ``QLinear`` over other formats, is
-    left as it is.
+    Calls :meth:`QLinear.freeze_packed_` on each ``QLinear`` whose formats come
+    from :func:`mptorch.quant.block_gemm_formats`. Layers are frozen one at a
+    time, requiring transient memory for only one layer's codes at once. A
+    model too large for its target device in float can be frozen on CPU and
+    moved afterward. All other modules are left unchanged.
 
     Args:
-        model (nn.Module): the model, or one layer.
-        pack (bool): as for :meth:`QLinear.freeze_packed_`: ``False``
-            allocates zeroed codes for a frozen checkpoint to fill instead.
-            Default: ``True``
+        model: Model or single layer to freeze in place.
+        pack: Whether to pack weights immediately, as for
+            :meth:`QLinear.freeze_packed_`. ``False`` allocates zeroed buffers
+            for loading a frozen checkpoint. Default: ``True``
 
     Returns:
-        int: how many layers were frozen.
+        Number of layers frozen.
 
     Example::
 

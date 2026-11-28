@@ -46,84 +46,70 @@ class ScaledQuant:
     scale is computed from each tensor, as a *current* scaling recipe does),
     so a layer may run it again in backward instead of keeping its result.
 
-    Every step runs in the *carrier*, the binary float the cast rounds in: a
-    float32, float16 or bfloat16 tensor is copied to float32 (a float64 one,
-    or any tensor under ``carrier=torch.float64``, to float64), then the
-    scale is computed, the copy is multiplied by it, rounded to ``fmt`` and
-    divided by it, each operation rounded to the carrier's nearest value, and
-    the result is converted back to ``x``'s dtype with a single rounding. A
-    float16 tensor is therefore not limited by float16's range while it is
-    scaled (a scale of ``5.7e7``, E5M2's 57344 over a gradient of size
-    ``1e-3``, overflows float16), and its values are not rounded to float16
-    between the multiplication and the format. ``x`` itself is never written.
-    On a CPU, CUDA or MPS tensor, with one scale for the tensor or the
-    scaled axis last, a call reads the tensor twice: once for the largest
-    magnitudes, and once in a fused op (``binaryK_quant_scaled`` and its two
-    siblings) that multiplies, rounds, divides and stores. Any other axis
-    takes the same steps as separate operations: four passes, the product
-    going straight into a carrier tensor and the quotient straight into the
-    result, and six for a narrower tensor on the CPU or MPS, which is
-    converted in passes of its own. The two give the same bits, stochastic
-    rounding included, except on MPS, where PyTorch's own arithmetic in the
-    separate operations flushes binary32 subnormals and the fused kernel
-    does not.
+    Every step runs in the *carrier* (binary32 for ``float32``, ``float16``,
+    and ``bfloat16`` inputs; binary64 for ``float64`` inputs or when
+    ``carrier=torch.float64``). Computing the scale, multiplying, rounding to
+    ``fmt``, and dividing back out all happen in the carrier before converting
+    once back to ``x.dtype``. This prevents intermediate overflow in narrower
+    dtypes like ``float16`` (for example, scaling a ``1e-3`` gradient up to
+    E5M2's 57344) and avoids double rounding. ``x`` is never modified in
+    place.
 
-    A tensor (or a row or block, see ``granularity``) whose largest magnitude
-    is zero, infinite or NaN is scaled by 1, and so is one whose scale would
-    overflow or underflow the carrier. The scale is chosen on the tensor's
-    device, so a call never waits for it, and it compiles. A NaN or an
-    infinity then goes through the format as its saturation mode says: under
-    ``SaturationMode.SAT_FINITE`` an infinity becomes the largest finite
-    value, which hides an overflow from a loss scaler.
+    On CPU, CUDA, and MPS, tensor-wide scaling and last-axis row/block scaling
+    use a two-pass fused kernel (one pass for max-abs, one pass to scale,
+    round, unscale, and store). Other axes run unfused passes producing
+    identical results, except on MPS where PyTorch's unfused ops flush
+    binary32 subnormals while the fused kernel does not.
 
-    Scaling suits a format with a saturating mode: with
-    ``SaturationMode.SAT_FINITE`` the largest magnitude rounds onto ``target``
-    under every rounding mode, where under ``SAT_NONE`` a directed or
-    stochastic rounding may carry it to infinity. The format is used as it is
-    given.
+    Slices whose max magnitude is zero, infinite, or NaN—or whose computed
+    scale would overflow or underflow the carrier—fall back to a scale of 1.
+    Scales are computed on-device without host synchronization and compile
+    cleanly with ``torch.compile``. NaNs and infinities then follow the
+    format's saturation mode (note that ``SaturationMode.SAT_FINITE`` clamps
+    infinities to the maximum finite value, which can mask overflow from a
+    loss scaler).
+
+    Scaling pairs naturally with saturating formats: under
+    ``SaturationMode.SAT_FINITE``, the largest element lands on ``target`` in
+    every rounding mode, whereas ``SAT_NONE`` can carry it to infinity under
+    directed or stochastic rounding.
 
     Args:
-        fmt (Number): the format: a :class:`mptorch.BinaryK`, a
-            :class:`mptorch.SuperFP` or a :class:`mptorch.FixedPoint`. A
-            :class:`mptorch.BlockFormat` scales each block itself, so it is
-            refused here: use :class:`Quant` or :class:`BlockQuant`.
-        rounding (RoundMode): the rounding mode of the format.
-            Default: ``RoundMode.RNE``
-        target (float, optional): where the largest magnitude is scaled to.
-            Default: ``None``, the format's largest finite value
-            (``max_finite``, or ``max_value`` for a fixed-point format). OCP's
-            E4M3 and E5M2 stop at 448 and 57344, below the largest values of
-            the binaryK layouts, which count code points as P3109 does; pass
-            those to simulate OCP's formats.
-        margin (int): scale to ``target / 2**margin`` instead, leaving
-            ``margin`` binades of headroom. Default: ``0``
-        granularity (str): what one scale covers: ``"tensor"``, the whole
-            tensor; ``"row"``, each slice along ``axis`` (one scale per
-            output channel of a weight, or per token of an activation); or
-            ``"block"``, each block of ``block_size`` consecutive elements
-            along ``axis``, the last of which may be shorter.
-            Default: ``"tensor"``
-        axis (int): the axis that ``"row"`` reduces along and that
-            ``"block"`` cuts into blocks. Default: ``-1``
-        block_size (int, optional): the block length, which ``"block"``
-            needs and the other granularities refuse. Default: ``None``
-        pow2 (bool): round each scale down to a power of two, so that
-            multiplying and dividing by it are exact (barring overflow and
-            underflow): the only rounding left is the format's.
-            Default: ``False``
-        carrier (torch.dtype, optional): ``torch.float64`` runs every step in
-            binary64 whatever ``x``'s dtype; ``torch.float32`` names binary32,
-            which a float64 tensor refuses. Default: ``None``, ``x``'s own
-            carrier.
-        eps (float): the smallest magnitude the scale is computed from, which
-            bounds the scale of a nearly zero tensor. Default: ``1e-30``
+        fmt: Target format (:class:`~mptorch.BinaryK`,
+            :class:`~mptorch.SuperFP`, or :class:`~mptorch.FixedPoint`). Block
+            formats manage their own scales and are rejected here (use
+            :class:`Quant` or :class:`BlockQuant`).
+        rounding: Rounding mode for the format cast. Defaults to
+            ``RoundMode.RNE``.
+        target: Magnitude to map ``max|x|`` onto. Defaults to ``None``
+            (``fmt.max_finite`` for float formats, ``fmt.max_value`` for fixed
+            point). Pass ``448.0`` or ``57344.0`` to match OCP E4M3 and E5M2
+            maxima.
+        margin: Scale to ``target / 2**margin`` to reserve ``margin`` binades
+            of headroom. Defaults to ``0``.
+        granularity: Scope of each scale factor: ``"tensor"`` (whole tensor),
+            ``"row"`` (each slice along ``axis``), or ``"block"`` (blocks of
+            ``block_size`` elements along ``axis``; the final block may be
+            shorter). Defaults to ``"tensor"``.
+        axis: Dimension reduced by ``"row"`` or partitioned by ``"block"``.
+            Defaults to ``-1``.
+        block_size: Block length required when ``granularity="block"`` and
+            disallowed otherwise. Defaults to ``None``.
+        pow2: Round each scale down to a power of two so scaling and unscaling
+            are exact (barring overflow or underflow), leaving only the format
+            cast's rounding. Defaults to ``False``.
+        carrier: Carrier dtype. ``torch.float64`` computes every step in
+            binary64; ``torch.float32`` uses binary32 and rejects ``float64``
+            inputs. Defaults to ``None`` (the input's default carrier).
+        eps: Lower floor on ``max|x|`` when computing the scale, bounding the
+            scale of near-zero tensors. Defaults to ``1e-30``.
 
     Raises:
-        TypeError: for a format that is not a ``BinaryK``, ``SuperFP`` or
-            ``FixedPoint``, or a ``carrier`` that is not a ``torch.dtype``.
-        ValueError: for a ``target`` or ``eps`` that is not positive and
-            finite, an unknown ``granularity``, a ``block_size`` that does not
-            fit the granularity, or a ``carrier`` dtype that is not a carrier.
+        TypeError: If ``fmt`` is not a ``BinaryK``, ``SuperFP``, or
+            ``FixedPoint``, or if ``carrier`` is not a ``torch.dtype``.
+        ValueError: If ``target`` or ``eps`` is not positive and finite,
+            ``granularity`` is unknown, ``block_size`` disagrees with
+            ``granularity``, or ``carrier`` is not a valid carrier dtype.
 
     Example::
 

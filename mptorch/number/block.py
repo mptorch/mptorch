@@ -84,7 +84,7 @@ class ScaleRounding(Enum):
     <https://arxiv.org/abs/2512.02010>`__) look at the block's elements, not
     only at ``amax``. A block has two candidate scales:
 
-    * :attr:`NEAREST`'s scale, under which the block's largest element lands
+    * the :attr:`NEAREST` scale, under which the block's largest element lands
       near ``elem_max`` (6 for E2M1);
     * the scale nearest to ``r * elem_max / 2**emax``, under which it lands
       near ``2**emax`` (4 for E2M1).
@@ -134,12 +134,11 @@ class ScaleRounding(Enum):
     #: the rest of the block. The rule that NVIDIA's MXFP8 pretraining recipe
     #: uses for E8M0 (arXiv 2506.08027).
     UP = 2
-    #: :attr:`NEAREST`'s scale, or the next scale up if under it the block's
-    #: largest element would land above ``T``: the only case in which the
-    #: clamp at ``elem_max`` moves the element further than rounding to
-    #: nearest would. With a power-of-two scale this is the smallest scale
-    #: with ``amax / scale <= T``. The default for a :class:`SuperFP` scale,
-    #: whose values below its normal binades are powers of two.
+    #: The :attr:`NEAREST` scale, or the next scale up if the block's largest
+    #: element would otherwise land above ``T`` (the point where clamping at
+    #: ``elem_max`` introduces more error than rounding to nearest). For a
+    #: power-of-two scale, this is the smallest scale with
+    #: ``amax / scale <= T``. Default for a :class:`SuperFP` scale.
     SELECTIVE = 3
     #: Four Over Six, comparing the sums of squared errors; the paper finds it
     #: best for post-training quantization.
@@ -252,78 +251,67 @@ class BlockFormat(Number):
     only with float64 tensors or ``carrier=torch.float64``.
 
     Args:
-        elem (BinaryK, SuperFP or FixedPoint): the element format: at most 16
-            bits, and one that binary64 holds entirely (and binary32 too, for
-            a call that rounds in binary32). A ``FixedPoint`` element must be
-            signed and symmetric.
-        scale (BinaryK or SuperFP, optional): the scale format, at most one
-            byte. It is E8M0 (``BinaryK(8, 1, bias=127, is_signed=False,
-            subnormals=SubnormalsMode.EXTENDED_NORMALS)``) or another unsigned
-            binaryK with ``P = 1``, a binaryK with a mantissa such as E4M3, or
-            a superfp. The last two add a per-tensor scale. ``None`` stores
-            the element codes unscaled.
-        block_size (int): elements per block along the packed axis: a power
-            of two in [2, 128], with ``elem_bits * block_size`` a multiple of
-            8, so that a block fills whole bytes.
-        block_rows (int): rows per scale tile: a power of two in [1, 128],
-            with ``block_rows * block_size <= 16384``; it must be 1 without a
-            scale. Default: ``1``.
-        elem_max (float, optional): the largest magnitude an element may
-            take; it must be a value of ``elem``. Default: ``None``, meaning
-            ``elem``'s largest finite value under ``SAT_FINITE``.
-        nan_code (int, optional): the magnitude code (sign bit clear) that
-            the element format uses for NaN; it must be above ``elem_max``'s
-            code. Default: ``None``.
-        inf_code (int, optional): the magnitude code it uses for infinity,
-            also above ``elem_max``'s code. It is decoded but never produced.
-            Default: ``None``.
-        scale_rounding (ScaleRounding, optional): how each block's scale is
-            chosen. ``OCP`` needs a power-of-two scale, and a
-            ``FOUR_OVER_SIX`` rule needs a cast scale. Default: ``None``,
-            meaning the scale's own default rule: ``OCP`` for a power-of-two
-            scale, ``NEAREST`` for a binaryK with a mantissa, ``SELECTIVE``
-            for a superfp. The default is resolved against the scale each
-            time the format is built, so
-            ``dataclasses.replace(NVFP4, scale=SuperFP(...))`` gets the
-            superfp's rule.
+        elem: Element format (:class:`BinaryK`, :class:`SuperFP`, or
+            :class:`FixedPoint`). Must be at most 16 bits and fit entirely in
+            binary64 (and binary32 for calls rounding in binary32). A
+            :class:`FixedPoint` element must be signed and symmetric.
+        scale: Scale format (:class:`BinaryK`, :class:`SuperFP`, or ``None``),
+            at most 8 bits. Accepts E8M0 or another unsigned ``BinaryK`` with
+            ``P = 1`` (power-of-two scale), a ``BinaryK`` with a mantissa
+            such as E4M3, or a ``SuperFP``. The latter two enable a per-tensor
+            scale; ``None`` stores element codes unscaled.
+        block_size: Elements per block along the packed axis. Must be a power
+            of two in ``[2, 128]`` with ``elem_bits * block_size`` divisible by
+            8 so each block fills whole bytes.
+        block_rows: Rows per scale tile. Must be a power of two in
+            ``[1, 128]`` with ``block_rows * block_size <= 16384``, and must
+            be ``1`` when ``scale`` is ``None``. Defaults to ``1``.
+        elem_max: Maximum element magnitude; must be an exact value of
+            ``elem``. Defaults to ``None`` (the largest finite value of
+            ``elem`` under ``SAT_FINITE``).
+        nan_code: Magnitude code (with sign bit clear) representing NaN; must
+            lie strictly above the code for ``elem_max``. Defaults to
+            ``None``.
+        inf_code: Magnitude code representing infinity; must also lie strictly
+            above ``elem_max``. Decoded on unpack, never produced on encode.
+            Defaults to ``None``.
+        scale_rounding: Rule choosing each block's scale. ``OCP`` requires a
+            power-of-two scale; ``FOUR_OVER_SIX_*`` rules require a cast
+            scale. Defaults to ``None`` (resolved from ``scale``: ``OCP`` for
+            power-of-two scales, ``NEAREST`` for mantissa ``BinaryK`` scales,
+            ``SELECTIVE`` for ``SuperFP`` scales). Re-resolved on
+            ``dataclasses.replace``.
 
-    These attributes are derived when the format is built and are read-only:
+    These attributes are derived on construction and are read-only:
 
-    - ``scale_rule``: the :class:`ScaleRounding` in effect (``None`` without
-      a scale). Formats compare by it rather than by ``scale_rounding``, so
-      leaving ``scale_rounding`` at its default and passing that default
-      explicitly give equal formats.
-    - ``elem_bits``: the bits per element code, including the sign bit
-      (``elem.K`` for a binaryK, ``elem.wl`` for a fixed point).
+    - ``scale_rule``: Effective :class:`ScaleRounding` (``None`` without a
+      scale). Equality compares ``scale_rule`` rather than ``scale_rounding``.
+    - ``elem_bits``: Bits per element code, including the sign bit
+      (``elem.K`` for ``BinaryK``, ``elem.wl`` for ``FixedPoint``).
     - ``emax``: ``floor(log2(elem_max))``.
-    - ``scale_max``: the largest scale, the value of the code below the
-      scale's NaN (448 for E4M3, ``2**127`` for E8M0, 0 without a scale).
-    - ``top_scale``: the scale that the default tensor scale gives the
-      tensor's largest block. It is ``scale_max``, except under a
-      ``FOUR_OVER_SIX`` rule, where it is the largest scale ``v`` for which
-      ``v * elem_max / 2**emax`` is also a scale (256 for E4M3, since
-      256 x 1.5 = 384 is an E4M3 value).
-    - ``has_tensor_scale``: whether the format has a per-tensor scale, which
-      is the case for a cast scale (any scale but a power-of-two one).
-    - ``bytes_per_block``: the bytes of element codes in one row of a block.
-    - ``is_square``: ``block_rows == block_size``.
+    - ``scale_max``: Largest finite scale value (448 for E4M3, ``2**127`` for
+      E8M0, 0 without a scale).
+    - ``top_scale``: Scale assigned to the largest block by the default tensor
+      scale. Equals ``scale_max``, except under ``FOUR_OVER_SIX`` rules where
+      it is the largest scale ``v`` such that ``v * elem_max / 2**emax`` is
+      also a valid scale (256 for E4M3).
+    - ``has_tensor_scale``: ``True`` for cast scales, ``False`` otherwise.
+    - ``bytes_per_block``: Bytes of element codes in one row of a block.
+    - ``is_square``: ``True`` when ``block_rows == block_size``.
 
     Raises:
-        ValueError: for any of the following: sizes outside the ranges above;
-            an element over 16 bits or a scale over 8; an element format or
-            cast scale format that binary64 does not hold entirely; a
-            ``FixedPoint`` element that is not signed and symmetric, or that
-            is given a ``nan_code`` or ``inf_code``; an ``elem_max`` that is
-            not a value of ``elem``; a ``nan_code`` or ``inf_code`` at or
-            below ``elem_max``'s code, or the two equal; a power-of-two scale
-            that is signed or reaches beyond ``2**-1023`` or ``2**1023`` (the
-            pack multiplies by its reciprocal); a cast scale with no positive
-            value below its NaN; ``scale_rounding=OCP`` on a cast scale; a
-            ``FOUR_OVER_SIX`` rule on a power-of-two scale; or any
-            ``scale_rounding`` without a scale.
-        TypeError: if ``elem`` is not a ``BinaryK``, ``SuperFP`` or
-            ``FixedPoint``, ``scale`` is not a ``BinaryK``, ``SuperFP`` or
-            ``None``, or ``scale_rounding`` is not a ``ScaleRounding`` or
+        ValueError: If block or tile dimensions are invalid, element codes
+            exceed 16 bits, or scale codes exceed 8 bits. Also raised if
+            ``elem`` or a cast ``scale`` does not fit entirely in binary64, if
+            a ``FixedPoint`` element is not signed and symmetric or specifies
+            ``nan_code`` / ``inf_code``, or if ``elem_max``, ``nan_code``, or
+            ``inf_code`` is out of range. Power-of-two scales must be unsigned
+            within ``[2**-1023, 2**1023]``, cast scales must have a positive
+            value below NaN, and ``scale_rounding`` must be compatible with
+            ``scale``.
+        TypeError: If ``elem`` is not a ``BinaryK``, ``SuperFP``, or
+            ``FixedPoint``; ``scale`` is not a ``BinaryK``, ``SuperFP``, or
+            ``None``; or ``scale_rounding`` is not a ``ScaleRounding`` or
             ``None``.
 
     Example::

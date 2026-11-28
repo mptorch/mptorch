@@ -1,20 +1,18 @@
-"""Sums and means whose every step rounds to a simulated format: ``qsum`` and ``qmean``.
+"""Quantized sums and means: ``qsum`` and ``qmean``.
 
-A rounded sum runs on the GEMM kernels, as a product with a ones vector
-(``docs/source/kernels/reductions.rst`` is the user's account).
-``FusedMac(F)`` over ``ones · x`` takes ``fma(1, x_k, s)`` at each step, which
-rounds ``s + x_k`` once in the carrier, and ``F`` then rounds that, in the
-order of the ``x_k``; a ``SplitMac(M, F)`` first rounds each ``x_k`` to
-``M``. So a sum has what a GEMM has: every accumulate algorithm (TREE for a
-``SplitMac`` only), every rounding mode, round to odd (``carrier_rounding``),
-both carriers, every backend, and ``torch.compile``.
+A rounded sum executes on the GEMM kernels as an inner product with a ones vector
+(see :doc:`/kernels/reductions`). Under ``FusedMac(F)``, each step evaluates
+``fma(1, x_k, s)``, rounding ``s + x_k`` once in the carrier and then to ``F`` in
+element order. Under ``SplitMac(M, F)``, each ``x_k`` is first rounded to ``M``
+before accumulation. Reductions therefore inherit every GEMM feature: accumulate
+algorithms (``TREE`` for ``SplitMac`` only), rounding modes, ``carrier_rounding``,
+both carriers, all backends, and ``torch.compile``.
 
-The sum reads ``x`` where it lies whenever the reduced dimensions are
-adjacent: the last ones as rows (``ones[1, K] @ x[R, K].mT``, which the CPU's
-vector tile runs across 32 rows at a time), any others through a batch
-(``ones[1, K] @ x[A, K, B]``, the ones matrix shared across the batch).
-Dimensions that are not adjacent are moved next to each other first, which
-copies, and summed in row-major order over them.
+When reduced dimensions are adjacent, the sum reads ``x`` in place: trailing
+dimensions run as rows (``ones[1, K] @ x[R, K].mT``, using the CPU's 32-row vector
+tile), and interior dimensions run as a batch (``ones[1, K] @ x[A, K, B]``).
+Non-adjacent dimensions are permuted together first (copying) and summed in row-major
+order.
 """
 
 from collections.abc import Sequence
@@ -272,37 +270,35 @@ def qsum(
     keepdim: bool = False,
     grad_quant: Any = None,
 ) -> torch.Tensor:
-    """``torch.sum(x, dim, keepdim)``, each step of the sum rounded as ``mac`` says.
+    """Compute ``torch.sum(x, dim, keepdim)`` with each step rounded by ``mac``.
 
-    The sum runs on the GEMM kernels as ``ones · x``, in the order of the
-    summed elements (row-major over the summed dimensions): under a
-    ``FusedMac(F)`` each step rounds ``s + x_k`` once in the carrier and then
-    to ``F``; a ``SplitMac(M, A)`` rounds each ``x_k`` to ``M`` first and each
-    sum to ``A``. The mac's accumulate algorithm (KAHAN, BLOCK, TREE), its
-    rounding mode, its carrier and its ``carrier_rounding`` apply as in a
-    GEMM. The gradient is the incoming gradient broadcast back over the summed
-    dimensions, rounded by ``grad_quant``. With both slots ``None`` this is
-    ``torch.sum``.
+    Runs on the GEMM kernels as ``ones · x`` in row-major order over the reduced
+    dimensions. Under ``FusedMac(F)``, each step rounds ``s + x_k`` once in the
+    carrier and then to ``F``. Under ``SplitMac(M, A)``, each ``x_k`` is rounded to
+    ``M`` first and each partial sum to ``A``. The mac's accumulate algorithm
+    (``KAHAN``, ``BLOCK``, ``TREE``), rounding mode, carrier, and
+    ``carrier_rounding`` apply just as in a GEMM. The backward pass broadcasts the
+    incoming gradient over the summed dimensions and rounds with ``grad_quant``.
+    With both ``mac`` and ``grad_quant`` set to ``None``, this calls ``torch.sum``.
 
     Args:
-        x (Tensor): a float tensor.
-        dim (int or Sequence[int], optional): the dimensions to sum; ``None``
-            (or an empty sequence) sums every element. Default: ``None``
-        mac: a :class:`~mptorch.quant.FusedMac` or a
-            :class:`~mptorch.quant.SplitMac` of one format per slot, or a
-            format, which means ``FusedMac(fmt)``. Default: ``None``, torch's
-            sum
-        keepdim (bool): keep the summed dimensions, of size 1.
-            Default: ``False``
-        grad_quant: rounds the gradient: a :class:`~mptorch.quant.Quant`
-            (its own ``carrier`` unset, or the mac's) or another callable.
-            Default: ``None``
+        x: Input floating-point tensor.
+        dim: Dimension or sequence of dimensions to sum. ``None`` (or an empty
+            sequence) sums all elements. Default: ``None``.
+        mac: Accumulation specification: a :class:`~mptorch.quant.FusedMac` or
+            :class:`~mptorch.quant.SplitMac` with one format per slot, a
+            :class:`~mptorch.Number` (converted to ``FusedMac(fmt)``), or ``None``.
+            Default: ``None`` (native PyTorch sum).
+        keepdim: Keep reduced dimensions with size 1. Default: ``False``.
+        grad_quant: Rounds the backward-pass gradient. Accepts a
+            :class:`~mptorch.quant.Quant` (with its carrier unset or matching
+            ``mac.carrier``), another callable, or ``None``. Default: ``None``.
 
     Raises:
-        TypeError: for a tensor that is not a float one under a mac, a block
-            format, or a slot that is neither a ``Quant`` nor a callable (a
-            bare format included: pass ``Quant(fmt)``).
-        ValueError: for a mac that holds a palette.
+        TypeError: For a non-float tensor under a mac, a block format, or a
+            ``grad_quant`` slot that is neither a ``Quant`` nor a callable (pass
+            ``Quant(fmt)`` rather than a bare format).
+        ValueError: If ``mac`` contains a palette.
 
     Example::
 
@@ -332,26 +328,33 @@ def qmean(
     quant: Any = None,
     grad_quant: Any = None,
 ) -> torch.Tensor:
-    """``torch.mean(x, dim, keepdim)``: :func:`qsum`'s sum, then one division by the count.
+    """Compute ``torch.mean(x, dim, keepdim)`` as a quantized sum divided by the count.
 
-    The division is computed in the carrier and rounded by ``quant``: a
-    single rounding, where multiplying by ``1 / n`` would round ``1 / n``
-    first. The gradient is the incoming gradient divided by the count and
-    broadcast back, rounded once by ``grad_quant``. With every slot ``None``
-    this is ``torch.mean``.
+    Sums elements as in :func:`qsum`, then divides once by the element count in the
+    carrier and rounds with ``quant``. Computing a single division avoids rounding
+    ``1 / n`` first. In the backward pass, the incoming gradient is divided by the
+    count, broadcast back, and rounded once with ``grad_quant``. With all slots
+    ``None``, this calls ``torch.mean``.
 
     Args:
-        x (Tensor): a float tensor.
-        dim (int or Sequence[int], optional): as for :func:`qsum`.
-            Default: ``None``
-        mac: the sum's, as for :func:`qsum`. Default: ``None``
-        keepdim (bool): as for :func:`qsum`. Default: ``False``
-        quant: rounds the quotient. Default: ``None``, torch's division in
-            ``x``'s dtype
-        grad_quant: rounds the gradient. Default: ``None``
+        x: Input floating-point tensor.
+        dim: Dimension or sequence of dimensions to average, as in :func:`qsum`.
+            Default: ``None``.
+        mac: Sum accumulation specification, as in :func:`qsum`
+            (:class:`~mptorch.quant.FusedMac`, :class:`~mptorch.quant.SplitMac`,
+            :class:`~mptorch.Number`, or ``None``). Default: ``None``.
+        keepdim: Keep reduced dimensions with size 1, as in :func:`qsum`.
+            Default: ``False``.
+        quant: Rounds the mean quotient. Accepts a :class:`~mptorch.quant.Quant`,
+            another callable, or ``None``. Default: ``None`` (PyTorch division in the
+            dtype of ``x``).
+        grad_quant: Rounds the backward-pass gradient. Accepts a
+            :class:`~mptorch.quant.Quant`, another callable, or ``None``.
+            Default: ``None``.
 
     Raises:
-        TypeError, ValueError: as for :func:`qsum`.
+        TypeError: As in :func:`qsum`.
+        ValueError: As in :func:`qsum`.
     """
     with torch._C.DisableTorchFunction():
         mac = _checked_mac(mac, "mac")
@@ -370,27 +373,30 @@ def qmean(
 
 @dataclass(frozen=True, kw_only=True)
 class ReductionFormats:
-    """The formats of a sum and a mean: the sum's mac, the mean's division, the gradient.
+    """Rounding configuration for sums and means: accumulation, division, and gradient.
 
-    It is the value of a recipe's ``reduction`` kind, which
-    :class:`~mptorch.quant.simulate` gives a model's ``torch.sum`` and
-    ``torch.mean`` calls (:func:`qsum`, :func:`qmean`). A slot left ``None``
-    does not round; with every slot ``None`` they are torch's.
+    Used for a recipe's ``reduction`` kind, which :func:`~mptorch.quant.simulate`
+    applies to ``torch.sum`` and ``torch.mean`` calls (:func:`qsum`, :func:`qmean`).
+    Any slot left ``None`` skips rounding; with every slot ``None``, reductions match
+    PyTorch.
 
     Args:
-        mac: each step of the sum: a :class:`~mptorch.quant.FusedMac`, a
-            :class:`~mptorch.quant.SplitMac`, or a format, which means
-            ``FusedMac(fmt)``. Its carrier is the reduction's. Default: ``None``
-        div: rounds a mean's quotient. A format means ``Quant(fmt)``.
-            Default: ``None``
-        grad: rounds the gradient. A format means ``Quant(fmt)``.
-            Default: ``None``
+        mac: Accumulation specification for each step of the sum. Accepts a
+            :class:`~mptorch.quant.FusedMac`, a :class:`~mptorch.quant.SplitMac`, a
+            :class:`~mptorch.Number` (converted to ``FusedMac(fmt)``), or ``None``.
+            Its carrier determines the reduction carrier. Default: ``None``.
+        div: Rounds a mean's quotient. Accepts a :class:`~mptorch.quant.Quant`, a
+            :class:`~mptorch.Number` (converted to ``Quant(fmt)``), a callable, or
+            ``None``. Default: ``None``.
+        grad: Rounds the backward-pass gradient. Accepts a
+            :class:`~mptorch.quant.Quant`, a :class:`~mptorch.Number` (converted to
+            ``Quant(fmt)``), a callable, or ``None``. Default: ``None``.
 
     Raises:
-        TypeError: for a block format, a module in a slot, or a slot that is
-            not callable.
-        ValueError: for a palette, or a ``Quant`` whose own carrier is set
-            and differs from the mac's.
+        TypeError: For a block format, an ``nn.Module`` in a slot, or a non-callable
+            slot value.
+        ValueError: For a palette, or a ``Quant`` whose carrier is set and differs
+            from ``mac.carrier``.
     """
 
     mac: Any = None
@@ -409,9 +415,11 @@ class ReductionFormats:
 
     @classmethod
     def uniform(cls, mac: Any, quant: Any, *, grad: Any = _SAME) -> ReductionFormats:
-        """One mac for the sum, and one rounding for the quotient and the
-        gradient; ``grad`` replaces the gradient's (``None`` leaves it
-        unrounded)."""
+        """Build a ``ReductionFormats`` with one mac for sums and one rounding for division.
+
+        Pass ``grad`` to override the backward-pass rounding (or ``None`` to leave
+        gradients unrounded).
+        """
         return cls(mac=mac, div=quant, grad=quant if grad is _SAME else grad)
 
     @property

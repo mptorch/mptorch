@@ -1,11 +1,18 @@
-"""Quantizers, quantized GEMMs and convolutions, and the layers built on them.
+"""Quantizers, quantized GEMMs, convolutions, differentiable ops, and layers.
 
-The names below are grouped as the documentation groups them: elementwise
-quantizers, the low-level GEMM functions (one per kernel op), the format
-objects that describe a dot product's arithmetic, block formats, the
-differentiable matmul functions, the layers with the factories that
-configure them, and the conversion of a whole model from a recipe
-(``presets`` holds ready-made recipes).
+Exports are grouped into seven layers of abstraction:
+
+* Elementwise quantizers (:class:`Quant`, :class:`ScaledQuant`,
+  :class:`Quantizer`, and low-level ``*_quantize`` ops).
+* Low-level GEMM functions (one per kernel op, with explicit integer arguments).
+* Format value types describing dot-product arithmetic (:class:`SplitMac`,
+  :class:`FusedMac`, :class:`Palette`, :class:`BlockQuant`, :class:`BlockMac`).
+* Block-format packing, GEMMs, and blockwise operations.
+* Differentiable functional ops (``qmm``, ``qmatmul``, pointwise, activations,
+  PWL tables, reductions, norms, attention, and Hadamard rotations).
+* Drop-in ``torch.nn.Module`` layers and their format factories.
+* Whole-model conversion, simulation, profiling, event counting, and
+  ready-made recipes in :mod:`mptorch.quant.presets`.
 """
 
 from . import presets
@@ -78,7 +85,13 @@ from .instrument.conversion import (
 from .instrument.palettes import palette_maps, set_palette_maps_
 from .instrument.profiling import ElementRecord, Profile, ProfileRecord, UncountedRecord, profile
 from .instrument.recipe import GemmFormats, Recipe, Rule
-from .instrument.simulation import SimulatedModule, SimulateReport, SimulateRow, simulate
+from .instrument.simulation import (
+    SimulatedModule,
+    SimulateReport,
+    SimulateRow,
+    Simulation,
+    simulate,
+)
 from .mac import BlockMac, BlockQuant, FusedMac, Palette, Quant, SplitMac
 from .modules import (
     QGELU,
@@ -282,6 +295,7 @@ __all__ = [
     "ConvertReport",
     "ConvertRow",
     "simulate",
+    "Simulation",
     "EVENTS",
     "ROLES",
     "EventCounts",

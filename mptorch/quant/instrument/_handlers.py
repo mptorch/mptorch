@@ -1,4 +1,4 @@
-"""The calls a :class:`~mptorch.quant.simulate` intercepts, and what it does with each.
+"""The calls a :class:`~mptorch.quant.Simulation` intercepts, and what it does with each.
 
 ``_HANDLERS`` maps each torch function of the GEMM kinds (``F.linear``,
 ``torch.matmul`` and its relatives, ``addmm`` and ``baddbmm``, the

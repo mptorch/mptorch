@@ -1,23 +1,22 @@
-"""Softmax and the norms, each step rounded as their formats say.
+"""Quantized softmax and normalization ops with per-step rounding.
 
-``qsoftmax``, ``qlayernorm``, ``qrmsnorm``, ``qgroupnorm`` and ``qbatchnorm``
-compute in a carrier, as ``functional/pointwise.py``'s ops do: binary32 for
-float32, float16 and bfloat16 tensors, which are widened first, and binary64
-for float64 ones or under ``carrier=torch.float64``. Each step whose slot is
-set is rounded once there; the others are the carrier's own. Their sums are
-:func:`~mptorch.quant.qsum`'s, on the GEMM kernels, with the ``acc`` slot's
-mac. When every slot before the result's is ``None``, the op is torch's own
-function in the carrier, and its result is rounded once. With every slot
-``None`` it is torch's function.
+``qsoftmax``, ``qlayernorm``, ``qrmsnorm``, ``qgroupnorm``, and ``qbatchnorm``
+compute in a carrier dtype following :mod:`mptorch.quant.functional.pointwise`:
+binary32 for float32, float16, and bfloat16 tensors (widened first), and binary64
+for float64 tensors or under ``carrier=torch.float64``. Each step whose slot is set
+rounds once in the carrier, while unset steps use native carrier arithmetic. Sums
+run on the GEMM kernels via :func:`~mptorch.quant.qsum` using the ``acc`` mac. When
+all intermediate slots are ``None``, the op runs PyTorch's function in the carrier
+and rounds only the final output; when every slot is ``None``, it calls PyTorch
+directly.
 
-The backward is the derivative of the unrounded function at the input, the
-forward's roundings passing the gradient through. With a backward slot set it
-is the closed form, in the carrier, each of its steps rounded as the
-``bwd_*`` slots say. With none, it is torch's own gradient of its function,
-which autograd computes from a forward of torch's function, so it equals
-autograd's word for word.
+The backward pass differentiates the unrounded function at the input, passing
+gradients straight through forward-pass roundings. When any ``bwd_*`` slot is set,
+it evaluates the closed-form derivative in the carrier with per-step rounding. When
+no backward slot is set, it delegates to PyTorch autograd on the unrounded forward
+pass, producing results bit-identical to PyTorch autograd.
 
-``docs/source/kernels/reductions.rst`` is the user's account.
+See :doc:`/kernels/reductions` for the user guide.
 """
 
 import math
@@ -129,37 +128,48 @@ _SOFTMAX_QUANTS = ("sub", "exp", "div", "bwd_mul", "bwd_sub", "bwd_out")
 
 @dataclass(frozen=True, kw_only=True)
 class SoftmaxFormats:
-    """The formats of a softmax: each step's rounding, forward and backward.
+    """Per-step rounding configuration for softmax forward and backward passes.
 
-    The forward computes ``y = e / sum(e)`` with ``e = exp(x - max(x))``, the
-    maximum exact; the backward ``y * (g - sum(g * y))``, with ``y`` the
-    unrounded function's. It is the value of a recipe's ``softmax`` kind, and
-    of :class:`~mptorch.quant.QSoftmax`'s ``formats``. A slot left ``None``
-    does not round; with every slot ``None`` this is torch's softmax.
+    The forward pass computes ``y = e / sum(e)`` with ``e = exp(x - max(x))`` (the
+    maximum is exact). The backward pass computes ``y * (g - sum(g * y))`` using the
+    unrounded ``y``. Used for a recipe's ``softmax`` kind and the ``formats`` argument
+    of :class:`~mptorch.quant.QSoftmax`. Any slot left ``None`` skips rounding; with
+    all slots ``None``, this matches PyTorch's softmax.
+
+    Quantizer slots (``sub``, ``exp``, ``div``, ``bwd_mul``, ``bwd_sub``, ``bwd_out``)
+    accept a :class:`~mptorch.quant.Quant`, a :class:`~mptorch.Number` (converted to
+    ``Quant(fmt)``), a callable, or ``None``. Accumulation slots (``acc``, ``bwd_acc``)
+    accept a :class:`~mptorch.quant.FusedMac`, a :class:`~mptorch.quant.SplitMac`, a
+    :class:`~mptorch.Number` (converted to ``FusedMac(fmt)``), or ``None``.
 
     Args:
-        sub: rounds ``x - max(x)``. A format means ``Quant(fmt)``.
-            Default: ``None``
-        exp: rounds ``e``. Default: ``None``
-        acc: each step of the sum of ``e``: a :class:`~mptorch.quant.FusedMac`,
-            a :class:`~mptorch.quant.SplitMac`, or a format, which means
-            ``FusedMac(fmt)`` (:func:`~mptorch.quant.qsum`). Default: ``None``,
-            torch's sum in the carrier
-        div: rounds the quotient, the result. Default: ``None``
-        bwd_mul: rounds ``g * y``. Default: ``None``
-        bwd_acc: each step of the sum of ``g * y``, as ``acc``.
-            Default: ``None``
-        bwd_sub: rounds ``g - sum(g * y)``. Default: ``None``
-        bwd_out: rounds the input's gradient. Default: ``None``
-        carrier (torch.dtype, optional): ``None`` for the tensor's own carrier
-            (binary32, or binary64 for float64), ``torch.float64`` for binary64
-            whatever its dtype. Default: ``None``
+        sub: Rounds ``x - max(x)``. Default: ``None``.
+        exp: Rounds ``e = exp(x - max(x))``. Default: ``None``.
+        acc: Accumulation mac for ``sum(e)`` (:func:`~mptorch.quant.qsum`).
+            Default: ``None`` (PyTorch sum in the carrier).
+        div: Rounds the quotient ``e / sum(e)`` (the forward output). Default: ``None``.
+        bwd_mul: Rounds ``g * y`` in the backward pass. Default: ``None``.
+        bwd_acc: Accumulation mac for ``sum(g * y)`` in the backward pass.
+            Default: ``None``.
+        bwd_sub: Rounds ``g - sum(g * y)`` in the backward pass. Default: ``None``.
+        bwd_out: Rounds the backward-pass input gradient. Default: ``None``.
+        carrier: Carrier dtype: ``None`` uses the tensor's default carrier (binary32,
+            or binary64 for float64), while ``torch.float64`` forces binary64 for all
+            dtypes. Default: ``None``.
 
     Raises:
-        TypeError: for a module in a slot, a slot that is not callable, or a
-            block format in a mac slot.
-        ValueError: for a ``Quant`` or a mac whose own carrier is set and
-            differs, a palette, or an unknown carrier.
+        TypeError: For an ``nn.Module`` in a slot, a non-callable quantizer slot, or a
+            block format in an accumulation slot.
+        ValueError: For a ``Quant`` or mac with a conflicting carrier, a palette, or an
+            unsupported carrier dtype.
+
+    Example::
+
+        >>> from mptorch import BinaryK
+        >>> from mptorch.quant import FusedMac, SoftmaxFormats
+        >>> sf = SoftmaxFormats.uniform(FusedMac(BinaryK(16, 11)), BinaryK(8, 4))
+        >>> sf.label()
+        'mac FusedMac(BinaryK(K=16, P=11, bias=16)), quant Quant(BinaryK(K=8, P=4, bias=8), RNE)'
     """
 
     sub: Any = None
@@ -193,9 +203,11 @@ class SoftmaxFormats:
     def uniform(
         cls, mac: Any, quant: Any, *, grad: Any = _SAME, carrier: torch.dtype | None = None
     ) -> SoftmaxFormats:
-        """``mac`` for both sums and ``quant`` for every other step; ``grad``
-        replaces the backward's roundings (``None`` leaves the backward
-        unrounded, its sum included)."""
+        """Build a ``SoftmaxFormats`` using ``mac`` for sums and ``quant`` for all other steps.
+
+        Pass ``grad`` to override the backward-pass roundings; ``grad=None`` leaves
+        the entire backward pass (including its sum) unrounded.
+        """
         g = quant if grad is _SAME else grad
         return cls(
             sub=quant,
@@ -236,62 +248,69 @@ _L1_KAPPA = math.sqrt(2.0 / math.pi)
 
 @dataclass(frozen=True, kw_only=True)
 class NormFormats:
-    """The formats of a norm: each step's rounding, forward and backward.
+    """Per-step rounding configuration for normalization forward and backward passes.
 
-    A norm computes ``x_hat = (x - mean) / sqrt(var + eps)`` over its
-    statistics' elements (a layer norm's last dimensions, a group's channels
-    and positions, a batch norm's batch and positions for each channel; an
-    RMS norm has no mean), then ``x_hat * weight + bias``. It is the value of
-    a recipe's ``norm`` kind, and of the ``formats`` of
-    :class:`~mptorch.quant.QLayerNorm` and its siblings. A slot left ``None``
-    does not round; with every slot ``None`` a norm is torch's.
+    Computes ``x_hat = (x - mean) / sqrt(var + eps)`` over the layer's normalized
+    dimensions (skipping ``mean`` for RMSNorm), followed by ``x_hat * weight + bias``.
+    Used for a recipe's ``norm`` kind and the ``formats`` argument of
+    :class:`~mptorch.quant.QLayerNorm` and its sibling layers. Any slot left ``None``
+    skips rounding; with all slots ``None``, the op matches PyTorch.
+
+    Quantizer slots (``div``, ``sub``, ``sq``, ``rsqrt``, ``norm``, ``mul``, ``add``,
+    ``out``, ``bwd_mul``, ``bwd_out``) accept a :class:`~mptorch.quant.Quant`, a
+    :class:`~mptorch.Number` (converted to ``Quant(fmt)``), a callable, or ``None``.
+    Accumulation slots (``acc``, ``bwd_acc``) accept a :class:`~mptorch.quant.FusedMac`,
+    a :class:`~mptorch.quant.SplitMac`, a :class:`~mptorch.Number` (converted to
+    ``FusedMac(fmt)``), or ``None``.
 
     Args:
-        acc: each step of the statistics' sums (of ``x``, and of the squares):
-            a :class:`~mptorch.quant.FusedMac`, a
-            :class:`~mptorch.quant.SplitMac`, or a format, which means
-            ``FusedMac(fmt)`` (:func:`~mptorch.quant.qsum`). Default: ``None``,
-            torch's sum in the carrier
-        div: rounds each statistic, a sum divided by the count: the mean and
-            the variance. A format means ``Quant(fmt)``. Default: ``None``
-        sub: rounds ``x - mean``. Default: ``None``
-        sq: rounds the squares the variance sums (``(x - mean) ** 2``, or
-            ``x ** 2`` for an RMS norm), each the carrier's product.
-            Default: ``None``, the carrier's product
-        rsqrt: rounds ``1 / sqrt(var + eps)``, the sum ``var + eps`` the
-            carrier's. Default: ``None``
-        norm: rounds ``x_hat``. Default: ``None``
-        mul: rounds ``x_hat * weight``. Default: ``None``
-        add: rounds ``... + bias``. Default: ``None``
-        out: rounds the result. Default: ``None``
-        bwd_acc: each step of the backward's sums (the means of
-            ``g * weight`` and of ``g * weight * x_hat``, and the weight's and
-            the bias's gradients over the batch), as ``acc``. Default: ``None``
-        bwd_mul: rounds the backward's products (``g * weight``, its product
-            with ``x_hat``, and ``g * x_hat``). Default: ``None``
-        bwd_out: rounds each gradient: the input's, the weight's and the
-            bias's. Default: ``None``
-        carrier (torch.dtype, optional): as for :class:`SoftmaxFormats`.
-            Default: ``None``
-        deviation (str): the statistic ``x`` is divided by: ``"std"``, the
-            standard deviation; ``"l1"``, the mean absolute deviation ``d``,
-            ``x_hat = c * sqrt(2/pi) / (d + eps)`` with ``c = x - mean`` (``x``
-            for an RMS norm), which matches the standard deviation on Gaussian
-            data; ``"linf"``, the largest absolute deviation, ``x_hat = c /
-            (d + eps)``. The ``rsqrt`` slot rounds the inverse either way, and
-            ``sq`` does not apply. Layer, RMS and group norms only: a batch
-            norm's running variance keeps torch's meaning. Default: ``"std"``
-        inverse: how ``1 / sqrt(var + eps)`` is computed under ``"std"``:
-            ``None``, the carrier's; a :class:`~mptorch.quant.FISR`, the fast
-            inverse square root, each Newton step rounded by ``rsqrt``; or a
+        acc: Accumulation mac for the statistics sums (mean and variance) via
+            :func:`~mptorch.quant.qsum`. Default: ``None`` (PyTorch sum in the carrier).
+        div: Rounds each statistic quotient (mean and variance). Default: ``None``.
+        sub: Rounds ``x - mean``. Default: ``None``.
+        sq: Rounds the squared terms summed for variance (``(x - mean) ** 2``, or
+            ``x ** 2`` for RMSNorm). Default: ``None`` (carrier product).
+        rsqrt: Rounds ``1 / sqrt(var + eps)`` (or the inverse deviation under ``"l1"``
+            or ``"linf"``). Default: ``None``.
+        norm: Rounds ``x_hat``. Default: ``None``.
+        mul: Rounds ``x_hat * weight``. Default: ``None``.
+        add: Rounds ``x_hat * weight + bias``. Default: ``None``.
+        out: Rounds the final forward-pass output. Default: ``None``.
+        bwd_acc: Accumulation mac for backward-pass sums (means of ``g * weight`` and
+            ``g * weight * x_hat``, plus batch reductions for weight and bias
+            gradients). Default: ``None``.
+        bwd_mul: Rounds backward-pass products (``g * weight``, its product with
+            ``x_hat``, and ``g * x_hat``). Default: ``None``.
+        bwd_out: Rounds each backward-pass gradient (input, weight, and bias).
+            Default: ``None``.
+        carrier: Carrier dtype, as in :class:`SoftmaxFormats`. Default: ``None``.
+        deviation: Dispersion statistic dividing the centered tensor: ``"std"``
+            (standard deviation), ``"l1"`` (mean absolute deviation ``d`` with
+            ``x_hat = c * sqrt(2/pi) / (d + eps)``), or ``"linf"`` (max absolute
+            deviation with ``x_hat = c / (d + eps)``). Supported for LayerNorm,
+            RMSNorm, and GroupNorm only; ``sq`` is unused under ``"l1"`` and
+            ``"linf"``. Default: ``"std"``.
+        inverse: Approximate inverse square-root method used under ``deviation="std"``.
+            Accepts ``None`` (carrier ``torch.rsqrt``), a :class:`~mptorch.quant.FISR`
+            (each Newton step rounded by ``rsqrt``), or a
             :class:`~mptorch.quant.PWLTable` from
-            :meth:`~mptorch.quant.PWLTable.rsqrt`, rounded by ``rsqrt``. The
-            gradient is the exact one's, straight through. Default: ``None``
+            :meth:`~mptorch.quant.PWLTable.rsqrt` (rounded by ``rsqrt``). Backward
+            passes use the exact derivative straight through. Default: ``None``.
 
     Raises:
-        TypeError, ValueError: as for :class:`SoftmaxFormats`, and for a
-            ``deviation`` or an ``inverse`` that is not one of the above, or an
-            ``inverse`` with a deviation other than ``"std"``.
+        TypeError: As in :class:`SoftmaxFormats`, or if ``inverse`` is not ``None``,
+            ``FISR``, or a ``PWLTable``.
+        ValueError: As in :class:`SoftmaxFormats`, for an unknown ``deviation``, a
+            non-``rsqrt`` table in ``inverse``, or setting ``inverse`` with a
+            ``deviation`` other than ``"std"``.
+
+    Example::
+
+        >>> from mptorch import BinaryK
+        >>> from mptorch.quant import FusedMac, NormFormats
+        >>> nf = NormFormats(acc=FusedMac(BinaryK(16, 11)), out=BinaryK(8, 4))
+        >>> nf.label()
+        'acc FusedMac(BinaryK(K=16, P=11, bias=16)), out Quant(BinaryK(K=8, P=4, bias=8), RNE)'
     """
 
     acc: Any = None
@@ -351,9 +370,11 @@ class NormFormats:
     def uniform(
         cls, mac: Any, quant: Any, *, grad: Any = _SAME, carrier: torch.dtype | None = None
     ) -> NormFormats:
-        """``mac`` for every sum and ``quant`` for every other step; ``grad``
-        replaces the backward's roundings (``None`` leaves the backward
-        unrounded, its sums included)."""
+        """Build a ``NormFormats`` using ``mac`` for sums and ``quant`` for all other steps.
+
+        Pass ``grad`` to override the backward-pass roundings; ``grad=None`` leaves
+        the entire backward pass (including its sums) unrounded.
+        """
         g = quant if grad is _SAME else grad
         return cls(
             acc=mac,
@@ -868,22 +889,30 @@ def qsoftmax(
     *,
     dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """``F.softmax(x, dim, dtype=dtype)``, each step rounded as ``formats`` says.
+    """Compute ``F.softmax(x, dim, dtype=dtype)`` with per-step rounding.
 
-    ``dtype`` converts ``x`` first, as ``F.softmax`` does. The maximum is
-    exact; ``x - max(x)``, its exponential, their sum (on the GEMM kernels,
-    with ``formats.acc``'s mac) and the quotient are the carrier's, each
-    rounded by its slot. With ``sub``, ``exp`` and ``acc`` all ``None`` this is
-    torch's softmax in the carrier, its result rounded by ``div``.
+    Converts ``x`` to ``dtype`` first when provided, matching ``F.softmax``. The
+    maximum is exact; ``x - max(x)``, its exponential, their sum (on the GEMM kernels
+    via ``formats.acc``), and the final quotient run in the carrier and round at each
+    configured slot. When ``sub``, ``exp``, and ``acc`` are all ``None``, PyTorch's
+    softmax runs in the carrier and ``div`` rounds the result.
 
     Args:
-        x (Tensor): a float tensor.
-        dim (int): the dimension to normalize over. ``None`` chooses it as
-            ``F.softmax`` does, with its warning. Default: ``None``
-        formats (SoftmaxFormats, optional): the roundings.
-            Default: ``None``, torch's softmax
-        dtype (torch.dtype, optional): the dtype to convert ``x`` to first.
-            Default: ``None``
+        x: Input floating-point tensor.
+        dim: Dimension to normalize over. ``None`` selects a dimension using the
+            deprecated ``F.softmax`` rule and emits its warning. Default: ``None``.
+        formats: Per-step rounding configuration. Default: ``None`` (native PyTorch).
+        dtype: Optional dtype to cast ``x`` to before computing softmax.
+            Default: ``None``.
+
+    Example::
+
+        >>> import torch
+        >>> from mptorch import BinaryK
+        >>> from mptorch.quant import SoftmaxFormats, qsoftmax
+        >>> sf = SoftmaxFormats(div=BinaryK(8, 4))
+        >>> qsoftmax(torch.tensor([0.0, 1.0, 2.0]), dim=-1, formats=sf)
+        tensor([0.0938, 0.2500, 0.6875])
     """
     with torch._C.DisableTorchFunction():  # the op, not the calls it makes
         f = _checked_formats(formats, SoftmaxFormats, "qsoftmax")
@@ -905,13 +934,21 @@ def qlayernorm(
     eps: float = 1e-5,
     formats: NormFormats | None = None,
 ) -> torch.Tensor:
-    """``F.layer_norm``, each step rounded as ``formats`` says.
+    """Compute ``F.layer_norm`` with per-step rounding according to ``formats``.
 
-    The statistics are over the last ``len(normalized_shape)`` dimensions:
-    the mean, ``x - mean``, the variance (the sum of the squares over the
-    count), ``1 / sqrt(var + eps)``, ``x_hat`` and the affine part, each the
-    carrier's and rounded by its slot (:class:`NormFormats`). The arguments
-    before ``formats`` are ``F.layer_norm``'s.
+    Computes statistics over the trailing ``len(normalized_shape)`` dimensions: the
+    mean, ``x - mean``, variance, ``1 / sqrt(var + eps)``, ``x_hat``, and the affine
+    transform each run in the carrier and round at their configured slots in
+    :class:`NormFormats`. Parameters before ``formats`` match ``F.layer_norm``.
+
+    Example::
+
+        >>> import torch
+        >>> from mptorch import BinaryK
+        >>> from mptorch.quant import NormFormats, qlayernorm
+        >>> x = torch.tensor([[1.0, 2.0, 3.0, 4.0]])
+        >>> qlayernorm(x, (4,), formats=NormFormats(out=BinaryK(8, 4)))
+        tensor([[-1.3750, -0.4375,  0.4375,  1.3750]])
     """
     with torch._C.DisableTorchFunction():
         f = _checked_formats(formats, NormFormats, "qlayernorm")
@@ -938,11 +975,11 @@ def qrmsnorm(
     eps: float | None = None,
     formats: NormFormats | None = None,
 ) -> torch.Tensor:
-    """``F.rms_norm``, each step rounded as ``formats`` says.
+    """Compute ``F.rms_norm`` with per-step rounding according to ``formats``.
 
-    As :func:`qlayernorm`, with no mean: the variance is the mean of the
-    squares of ``x``. ``eps=None`` is ``torch.finfo(x.dtype).eps``, as for
-    ``F.rms_norm``. The arguments before ``formats`` are ``F.rms_norm``'s.
+    Matches :func:`qlayernorm` without mean subtraction: the variance is the mean of
+    ``x ** 2``. ``eps=None`` defaults to ``torch.finfo(x.dtype).eps``, matching
+    ``F.rms_norm``. Parameters before ``formats`` match ``F.rms_norm``.
     """
     with torch._C.DisableTorchFunction():
         f = _checked_formats(formats, NormFormats, "qrmsnorm")
@@ -971,11 +1008,11 @@ def qgroupnorm(
     eps: float = 1e-5,
     formats: NormFormats | None = None,
 ) -> torch.Tensor:
-    """``F.group_norm``, each step rounded as ``formats`` says.
+    """Compute ``F.group_norm`` with per-step rounding according to ``formats``.
 
-    The statistics of each sample's group are over its channels and their
-    positions, and the affine part is per channel. The arguments before
-    ``formats`` are ``F.group_norm``'s.
+    Statistics are computed per sample and channel group across spatial positions,
+    while the affine transform applies per channel. Parameters before ``formats``
+    match ``F.group_norm``.
     """
     with torch._C.DisableTorchFunction():
         f = _checked_formats(formats, NormFormats, "qgroupnorm")
@@ -1010,13 +1047,13 @@ def qbatchnorm(
     eps: float = 1e-5,
     formats: NormFormats | None = None,
 ) -> torch.Tensor:
-    """``F.batch_norm``, each step rounded as ``formats`` says.
+    """Compute ``F.batch_norm`` with per-step rounding according to ``formats``.
 
-    In training the statistics of each channel are over the batch and its
-    positions, and the running statistics are updated from the rounded mean
-    and variance (the variance made unbiased) by torch's formula, in their
-    own dtype. In eval the running statistics are used. The arguments before
-    ``formats`` are ``F.batch_norm``'s.
+    In training mode, per-channel statistics are computed across the batch and
+    spatial positions. Running statistics are updated from the rounded mean and
+    unbiased variance using PyTorch's formula in the buffers' dtype. In evaluation
+    mode, the running statistics are used directly. Parameters before ``formats``
+    match ``F.batch_norm``.
     """
     with torch._C.DisableTorchFunction():
         f = _checked_formats(formats, NormFormats, "qbatchnorm")

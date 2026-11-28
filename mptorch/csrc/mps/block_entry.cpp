@@ -57,7 +57,7 @@ namespace
   // The Metal definition of `mpt_block_cast()`: block_decode.h's
   // make_block_cast, with each cast built on the device by the same
   // function the host builds it with, from the descriptor's widths, and the
-  // scale rule's three constants copied from the host's, word for word.
+  // scale rule's three constants copied bit-for-bit from the host's.
   std::string block_cast_source(const Fmt &f, double elem_max)
   {
     static_assert(sizeof(BlockCastT<float>) == 324, "write every BlockCastT field in block_cast_source");

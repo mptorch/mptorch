@@ -3,41 +3,38 @@
 API reference
 =============
 
-This page lists MPTorch's public classes and functions, grouped as the
-guides are: formats, quantizers, kernels and layers. The formats and the
-modes are importable from ``mptorch``, and the quantizers, kernels and
-layers from ``mptorch.quant``. There are two exceptions: the format checks
-are importable from ``mptorch.number``, and
-:func:`~mptorch.quant.functional.matmul.as_matmul_formats` from
+This page lists MPTorch's public classes and functions, grouped to mirror the
+user guides: formats, quantizers, kernels, layers, and model instrumentation.
+Formats and mode enums are importable from ``mptorch``; quantizers, kernels,
+layers, and instrumentation tools are importable from ``mptorch.quant``. There
+are two exceptions: format-check functions live in ``mptorch.number``, and
+:func:`~mptorch.quant.functional.matmul.as_matmul_formats` lives in
 ``mptorch.quant.functional.matmul``.
 
 Number formats and modes
 ------------------------
 
-See :doc:`concepts`. Each format is a frozen value: it cannot be modified,
-and it is compared and hashed by value. The format classes are:
+See :doc:`concepts`. Every format object is immutable (frozen), hashable, and
+compared by value:
 
-- :class:`~mptorch.BinaryK` and :class:`~mptorch.SuperFP`, the two
+- :class:`~mptorch.BinaryK` and :class:`~mptorch.SuperFP`: binary
   floating-point families;
-- :class:`~mptorch.FixedPoint`, integers times a fixed step;
-- :class:`~mptorch.BlockFormat`, narrow elements that share a scale per
-  block.
+- :class:`~mptorch.FixedPoint`: uniformly spaced fixed-point numbers;
+- :class:`~mptorch.BlockFormat`: narrow element codes sharing a scale per block
+  or 2D tile.
 
-The presets are importable from ``mptorch``: the element and scale formats
-``E8M0``, ``E4M3``, ``E5M2``, ``E2M1``, ``E2M3`` and ``E3M2`` (each a
-:class:`~mptorch.BinaryK`), and the block formats ``MXFP8_E4M3``,
-``MXFP8_E5M2``, ``MXFP6_E2M3``, ``MXFP6_E3M2``, ``MXFP4_E2M1`` and ``NVFP4``
-(each a :class:`~mptorch.BlockFormat`). :func:`~mptorch.bfp` builds a block
-floating-point format.
+Named presets importable directly from ``mptorch`` include element/scale
+formats (``E8M0``, ``E4M3``, ``E5M2``, ``E2M1``, ``E2M3``, ``E3M2``, each a
+:class:`~mptorch.BinaryK`) and block formats (``MXFP8_E4M3``, ``MXFP8_E5M2``,
+``MXFP6_E2M3``, ``MXFP6_E3M2``, ``MXFP4_E2M1``, ``NVFP4``, each a
+:class:`~mptorch.BlockFormat`). :func:`~mptorch.bfp` builds block
+floating-point formats.
 
 The enums :class:`~mptorch.RoundMode`, :class:`~mptorch.SaturationMode`,
-:class:`~mptorch.SubnormalsMode` and :class:`~mptorch.AccumulateAlgorithm`
-have the same names and integer values as the C++ enums in
-``mptorch/csrc/common/modes.h``, because the kernels receive their
-``.value``. :class:`~mptorch.Domain` exists only in Python: a format records
-its domain in its saturation mode, which is all the kernels see. So does
-:class:`~mptorch.Overflow`, which the fixed-point operators receive as a
-flag.
+:class:`~mptorch.SubnormalsMode`, and :class:`~mptorch.AccumulateAlgorithm`
+mirror the C++ enums in ``mptorch/csrc/common/modes.h`` by name and integer
+value. :class:`~mptorch.Domain` and :class:`~mptorch.Overflow` are Python-only
+enums folded into kernel arguments during format resolution.
 
 .. module:: mptorch
 
@@ -177,7 +174,7 @@ Block quantizers
 Block operations
 ~~~~~~~~~~~~~~~~
 
-IEEE P3109's block operations on packed tensors, and mptorch's two
+IEEE P3109 block operations on packed tensors, plus MPTorch's two block
 reductions (:doc:`kernels/block`, "IEEE P3109's block operations").
 
 .. autofunction:: block_map
@@ -200,14 +197,13 @@ See :doc:`kernels/index`.
 The arithmetic of a dot product
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-A *mac* describes the arithmetic of one multiply-accumulate step of a dot
-product. :class:`~mptorch.quant.SplitMac` rounds the product and the sum
-separately, and :class:`~mptorch.quant.FusedMac` rounds one fused
-multiply-add. A :class:`~mptorch.quant.Palette` in a mac's format slot holds
-several formats, from which each output element selects one.
-:class:`~mptorch.quant.BlockMac` describes the product of two tensors in
-block formats. Each is a frozen value, so a mac is resolved to its kernel
-call once, and the result is cached on the mac's value.
+A *mac* specifies one multiply-accumulate step of a dot product:
+:class:`~mptorch.quant.SplitMac` rounds products and partial sums separately,
+:class:`~mptorch.quant.FusedMac` rounds a single fused multiply-add, and
+:class:`~mptorch.quant.BlockMac` multiplies packed block-format operands.
+Placing a :class:`~mptorch.quant.Palette` in a mac's format slot lets each
+output element pick from up to eight formats. All four classes are frozen and
+hashable so kernel resolution is cached by value.
 
 .. autoclass:: SplitMac
 
@@ -473,7 +469,9 @@ See :doc:`instrument`.
 
 .. autofunction:: unconvert_
 
-.. autoclass:: simulate
+.. autofunction:: simulate
+
+.. autoclass:: Simulation
    :members: report, events, wrap
 
 .. autoclass:: SimulateReport
@@ -519,9 +517,9 @@ See :doc:`instrument`.
 
 .. autofunction:: palette_maps
 
-A :class:`~mptorch.quant.GemmFormats`' ``rotation`` rotates its product's
-operands along K before they are quantized (:doc:`kernels/block`,
-"Rotating before block quantization"):
+Setting ``rotation`` on :class:`~mptorch.quant.GemmFormats` rotates a product's
+operands along :math:`K` before quantization (:doc:`kernels/block`, "Rotating
+before block quantization"):
 
 .. autoclass:: Hadamard
    :members: block, label

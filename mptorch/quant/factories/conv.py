@@ -1,30 +1,27 @@
 """Convolutions in quantized arithmetic: :func:`conv_formats`.
 
-Each of a convolution's three passes (the forward pass and the two
-gradients) is a GEMM whose operands are gathered from the convolution's
-tensors. The ``custom_conv_*`` ops (twenty of them: single-format, palette
-and cross-family, each with an odd twin for ``carrier_rounding=RoundMode.RO``)
-run each pass in the arithmetic of the GEMM op they are named after, and
-gather the operands while loading the kernel's tiles
-(``mptorch/csrc/common/gemm_gather.h``). No ``unfold`` buffer is ever built,
-which matters: the one for the forward pass of a 3x3 convolution would be
-nine times the size of its input. Every simulated format, accumulate
-algorithm and rounding mode that the GEMM supports works here too.
+Each of a convolution's three passes (the forward pass and both gradients) is a
+GEMM whose operands are gathered from the convolution tensors. The 22
+``custom_conv_*`` ops (single-format, palette, and cross-family ops, each with
+an odd twin for ``carrier_rounding=RoundMode.RO``, plus two fixed-point ops)
+run each pass in the arithmetic of the GEMM op they are named after. They
+gather operands while loading kernel tiles (``mptorch/csrc/common/gemm_gather.h``).
+No ``unfold`` buffer is ever built, which saves substantial memory (for example,
+9x the input size for a 3x3 forward pass). Every simulated format, accumulate
+algorithm, and rounding mode supported by the GEMM kernels works here too.
 
-The forward pass and the weight gradient are bit for bit the GEMM over the
-operands ``unfold`` would have built, zeros included, summed in the same
-order. The input gradient is one GEMM per residue class of the stride, over
-only the kernel taps that reach that class's positions, which leaves out the
-zeros a transposed convolution inserts. ``tests/test_qconv_gemm.py`` checks
-all three passes against references built that way, and
-``docs/source/kernels/convolutions.rst`` states the sums.
+The forward pass and weight gradient are bit-identical to the GEMM over the
+operands ``F.unfold`` would build, including zeros, summed in the same order.
+The input gradient runs one GEMM per stride residue class over only the kernel
+taps reaching that class, omitting the zeros inserted by a transposed
+convolution. ``tests/test_qconv_gemm.py`` checks all three passes against
+reference implementations, and :doc:`/kernels/convolutions` states the sums.
 
-``conv_formats(mac)`` resolves a mac once, as ``matmul_formats`` does, and
-returns a ``QAffineFormats`` whose three math hooks are the three passes,
-with the keyword signatures ``CustomArithConvNd`` calls them with, so
-``QConv1d``, ``QConv2d`` and ``QConv3d`` run them unchanged. Which conv op
-runs a pass, and the call itself, are in ``mptorch.quant.ops._conv``; this
-module turns a layer's call into the op's arguments.
+:func:`conv_formats` resolves a mac once, like :func:`matmul_formats`, and
+returns a :class:`~mptorch.quant.QAffineFormats` with three math hooks. Those
+hooks match the keyword signatures ``CustomArithConvNd`` expects, so
+``QConv1d``, ``QConv2d``, and ``QConv3d`` run them unchanged. Op dispatch lives
+in ``mptorch.quant.ops._conv``; this module adapts layer calls to op arguments.
 """
 
 from collections.abc import Callable
@@ -252,86 +249,82 @@ def conv_formats(
     igrad_prec_idx: torch.Tensor | None = None,
     wgrad_prec_idx: torch.Tensor | None = None,
 ) -> QAffineFormats:
-    """Build a ``QAffineFormats`` whose three convolution passes run in ``mac``'s arithmetic.
+    """Build a ``QAffineFormats`` whose three convolution passes run in ``mac`` arithmetic.
 
-    The forward pass, the input gradient and the weight gradient of a
-    ``QConv1d``, ``QConv2d`` or ``QConv3d`` each run in ``mac``'s arithmetic:
-    every product and every addition of every dot product is rounded as a
-    GEMM with that mac rounds it. The operands are gathered from the
-    convolution's tensors inside the kernel instead of being unfolded, so no
-    pass allocates more than its result.
+    The forward pass, input gradient, and weight gradient of ``QConv1d``,
+    ``QConv2d``, or ``QConv3d`` each run in ``mac`` arithmetic. Every product
+    and addition of every dot product rounds identically to a GEMM with that
+    mac. Operands are gathered from the convolution tensors inside the kernel
+    rather than unfolded, so no pass allocates more than its output.
 
-    The forward pass and the weight gradient are each one GEMM, bit-identical
-    to the GEMM with the same mac over ``F.unfold``'s operands.
+    The forward pass and weight gradient each run as one GEMM, bit-identical to
+    the GEMM with the same mac over ``F.unfold`` operands.
 
-    The input gradient is one GEMM per residue class of the stride, each over
-    only the kernel taps that reach that class's positions. A strided
-    convolution's input gradient therefore costs what its forward pass costs,
-    where a transposed convolution would cost ``stride**nd`` times more,
-    because it also sums the zeros it inserts. Under ``NAIVE`` summation and
-    a deterministic rounding mode the two give bit-identical results, because
-    adding a zero then changes nothing. :doc:`/kernels/convolutions` has the
-    equations and says what differs in the other cases.
+    The input gradient runs one GEMM per stride residue class, summing only
+    over kernel taps that reach that class. A strided convolution's input
+    gradient therefore costs the same as its forward pass, whereas a transposed
+    convolution costs ``stride**nd`` times more because it also sums inserted
+    zeros. Under ``NAIVE`` summation and deterministic rounding, both match
+    bit-identically because adding zeros changes nothing. See
+    :doc:`/kernels/convolutions` for the equations and behavior in other modes.
 
-    Any stride, padding, dilation and ``groups`` work. Padding may be
-    ``"valid"``, or ``"same"`` for a convolution without stride. All groups
+    Any stride, padding, dilation, and ``groups`` are supported. Padding may be
+    ``"valid"``, or ``"same"`` when the convolution is unstrided. All groups
     run in one kernel launch. A depthwise convolution (one channel per group)
-    is a GEMM with one row (``M = 1``), so it fills only one row of the
-    kernel's 16 x 16 tile, which is correct but not fast.
+    runs as a GEMM with one row (``M = 1``), filling only one row of the
+    16 x 16 tile, which is exact but not fast.
 
-    Like :func:`matmul_formats`, this sets only the math hooks. The caller
-    sets the operand quantizers (``weight_quant``, ``input_quant`` and the
-    other ``*_quant`` slots) separately.
+    Like :func:`matmul_formats`, this sets only the math hooks. The caller sets
+    the operand quantizers (``weight_quant``, ``input_quant``, and the other
+    ``*_quant`` slots) separately.
 
-    The carrier is chosen as for a GEMM: float64 tensors round in binary64,
-    and float32, float16 and bfloat16 tensors in binary32, unless the mac
-    names ``carrier=torch.float64``. In that case narrower operands are
-    widened, each pass runs the binary64 kernels, and its result is narrowed
-    back to the operands' dtype, bit-identical to the pass on the widened
-    operands. On MPS, which has no float64, binary32 is the only carrier.
+    Carrier selection matches GEMMs: float64 tensors round in binary64, and
+    float32, float16, and bfloat16 tensors round in binary32 unless ``mac``
+    sets ``carrier=torch.float64``. With ``carrier=torch.float64``, narrower
+    operands are widened, run on binary64 kernels, and narrowed back to the
+    input dtype. On MPS, which lacks float64, binary32 is the only carrier.
 
     Args:
-        mac (SplitMac or FusedMac or Number): the dot-product arithmetic,
-            resolved once through ``mptorch.quant.mac.spec_for_mac``. A
-            bare ``Number`` means ``SplitMac(fmt, fmt)``. Every
-            ``accumulate_algorithm`` applies, and a ``SplitMac`` may round
-            its products and its sums to formats of two different families,
-            as for a GEMM. A palette selects the ops with a format per output
-            element, which need a map for each pass. A mac with
-            ``carrier_rounding=RoundMode.RO`` runs the odd conv ops in every
-            pass, under every algorithm its GEMM takes (``KAHAN``, ``BLOCK``
-            and ``TREE`` need a build with ``MPTORCH_ODD_ACCUMULATED=1``).
-        prec_idx (Tensor, optional): the forward pass's palette map, indexed
-            like the output with its spatial dimensions flattened:
-            ``[Cout, OUT]`` with ``OUT`` the number of output positions,
-            ``[Cout, 1]`` (one format per output channel) or ``[1, OUT]``,
-            optionally with a leading batch dimension. A palette ``mac``
-            requires it, and any other ``mac`` refuses it. Default: ``None``
-        igrad_prec_idx (Tensor, optional): the input gradient's map, shaped
-            the same way over ``[Cin, IN]``, with ``IN`` the number of input
-            positions. Each residue-class GEMM of a strided input gradient
-            reads the map at its own input positions. Default: ``None``
-        wgrad_prec_idx (Tensor, optional): the weight gradient's map, over the
-            weight as ``[Cout, Cin/groups * prod(kernel)]``, or ``[Cout, 1]``.
+        mac: Dot-product arithmetic (``SplitMac``, ``FusedMac``, or
+            ``Number``), resolved once via ``mptorch.quant.mac.spec_for_mac``.
+            A bare ``Number`` means ``SplitMac(fmt, fmt)``. Every
+            ``accumulate_algorithm`` applies, and ``SplitMac`` supports
+            cross-family product and sum formats. A palette selects per-output
+            formats and requires maps for each pass. With
+            ``carrier_rounding=RoundMode.RO``, odd conv ops run in every pass
+            (``KAHAN``, ``BLOCK``, and ``TREE`` require a build with
+            ``MPTORCH_ODD_ACCUMULATED=1``).
+        prec_idx: Forward pass palette map, indexed like the spatially
+            flattened output: ``[Cout, OUT]`` (with ``OUT`` output positions),
+            ``[Cout, 1]`` (one format per output channel), or ``[1, OUT]``,
+            optionally with a leading batch dimension. Required for a palette
+            ``mac`` and rejected otherwise. Default: ``None``
+        igrad_prec_idx: Input gradient palette map, shaped similarly over
+            ``[Cin, IN]``, with ``IN`` input positions. Each residue-class GEMM
+            of a strided input gradient reads the map at its own input
+            positions. Default: ``None``
+        wgrad_prec_idx: Weight gradient palette map, shaped over the weight as
+            ``[Cout, Cin/groups * prod(kernel)]`` or ``[Cout, 1]``.
             Default: ``None``
 
     Returns:
-        QAffineFormats: with ``fwd_math``, ``bwd_igrad_math`` and
-        ``bwd_wgrad_math`` set and every ``*_quant`` slot left ``None``.
+        A :class:`~mptorch.quant.QAffineFormats` with ``fwd_math``,
+        ``bwd_igrad_math``, and ``bwd_wgrad_math`` set and every ``*_quant``
+        slot left ``None``.
 
     Raises:
-        ValueError: for a palette ``mac`` without ``prec_idx``, or a map given
-            for a ``mac`` without a palette. A palette ``mac`` without
-            ``igrad_prec_idx`` or ``wgrad_prec_idx`` raises when that
-            gradient is computed.
-        TypeError: if ``mac`` is not a ``SplitMac``, a ``FusedMac`` or a
+        ValueError: For a palette ``mac`` without ``prec_idx``, or for a map
+            given with a non-palette ``mac``. A palette ``mac`` missing
+            ``igrad_prec_idx`` or ``wgrad_prec_idx`` raises when that gradient
+            pass runs.
+        TypeError: If ``mac`` is not a ``SplitMac``, ``FusedMac``, or
             ``Number``.
 
     Example:
 
-        Binary8p4 products summed in Binary12p7, with the operands also
-        rounded to Binary8p4, for a strided layer. The backward pass computes
-        both gradients in the same arithmetic::
+        Binary8p4 products summed in Binary12p7, with operands also rounded to
+        Binary8p4, for a strided layer. The backward pass computes both
+        gradients in the same arithmetic::
 
             >>> import torch
             >>> from mptorch import AccumulateAlgorithm, BinaryK, RoundMode
@@ -346,8 +339,8 @@ def conv_formats(
             >>> x.grad.shape, conv.weight.grad.shape
             (torch.Size([2, 3, 16, 16]), torch.Size([8, 3, 3, 3]))
 
-        Any mac: a fused multiply-add with Kahan summation under stochastic
-        rounding, on a grouped, dilated 1D convolution::
+        Any mac works, such as a fused multiply-add with Kahan summation under
+        stochastic rounding on a grouped, dilated 1D convolution::
 
             >>> fma = FusedMac(BinaryK(12, 7, prng_bits=8), rounding=RoundMode.SR,
             ...                accumulate_algorithm=AccumulateAlgorithm.KAHAN)
@@ -355,9 +348,9 @@ def conv_formats(
             >>> conv1d(torch.randn(1, 4, 20)).shape
             torch.Size([1, 8, 16])
 
-        A palette, here with one format per output channel of the forward
-        pass (a ``[Cout, 1]`` map), and a map for each gradient (here all
-        zeros, so every element uses entry 0)::
+        A palette with one format per output channel in the forward pass (a
+        ``[Cout, 1]`` map), and all-zero maps for both gradients so every
+        gradient element uses entry 0::
 
             >>> pal = SplitMac([binary8p4, BinaryK(8, 5)], BinaryK(12, 7))
             >>> per_channel = conv_formats(

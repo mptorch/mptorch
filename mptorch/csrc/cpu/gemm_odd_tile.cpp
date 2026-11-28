@@ -10,14 +10,14 @@
 // ahead of every include (so that the cast and the odd primitives are
 // compiled under it), and the same choice of instruction set, made once when
 // the extension loads. Every lane computes what the scalar kernel's step
-// computes, in the same order, so the results are the scalar kernel's word
-// for word.
+// computes, in the same order, so the results are bit-identical to the scalar
+// kernel's.
 //
 // The odd primitives are computed as the CUDA kernels compute them
 // (common/carrier_odd.h): the operation is rounded down and rounded up, and
 // whichever result has an odd word is kept. Round to odd is that one of the
 // two directed roundings, and when the operation is exact both are the exact
-// value; the CPU and CUDA odd ops agree on this word for word in the tests.
+// value; the CPU and CUDA odd ops are bit-identical in the tests.
 // A NaN is handed back to the scalar loop either way, and infinite operands
 // give IEEE's result. Each primitive here gives the same value as the scalar
 // one for every input (dev/benchmarks/sweeps/cpu_odd_tile_sweep.cpp). There

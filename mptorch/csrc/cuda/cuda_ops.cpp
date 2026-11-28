@@ -3,9 +3,9 @@
 // declared in ../quant_ops.h and defined in this directory: the three
 // elementwise quantizers and their in-place twins in binaryK_kernel.cu,
 // superfp_kernel.cu and fixedpoint_kernel.cu, the scaled quantizers in the
-// *_scaled_kernel.cu files, and every other op (the
-// narrowing op, the GEMM, conv and block ops, and the test-only ops) in the
-// *_entry.cpp files.
+// *_scaled_kernel.cu files, and every other op (the narrowing op, the GEMM,
+// conv, block, fused pointwise/PWL, and test-only ops) in the *_entry.cpp
+// files.
 //
 // Every op is registered through OnOperandDevice (cuda/device_guard.h), which
 // runs it on the device of its first CUDA tensor: register a new op with

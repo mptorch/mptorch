@@ -1,3 +1,8 @@
+// CUDA elementwise binaryK quantizers (binaryK_quantize_cuda and its in-place
+// twin binaryK_quantize_cuda_): dispatches over storage dtype and rounding
+// mode using common/cast_binaryK.h, 16-byte vectorized loads (vector_load.h),
+// and per-element Philox streams under stochastic rounding.
+
 #include "../common/cast_binaryK.h"
 #include "../common/stochastic_host.h"
 #include "../common/dispatch.h"

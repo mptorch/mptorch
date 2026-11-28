@@ -1,5 +1,14 @@
 #pragma once
 
+// Foundational bit-manipulation, rounding, underflow, saturation, and carrier
+// trait helpers shared across CPU, CUDA, and Metal kernels:
+//   - Portability macros (CUDA_HOST_DEVICE_INLINE, MPTORCH_THREAD/CONSTANT)
+//     and the MPTORCH_FAST_CAST contraction/precision contract.
+//   - FloatTraits<float/double> and CarrierOfWord bit-level views.
+//   - Precomputed format parameter structs (RoundParamsT, SubnormalRangeParams,
+//     NormalRangeParamsT) and Apple GPU subnormal-FTZ workarounds.
+//   - UnderflowMode and shared directed/nearest/odd/stochastic rounding logic.
+
 #include "modes.h"
 #if !defined(__METAL_VERSION__)
 #include <cmath>

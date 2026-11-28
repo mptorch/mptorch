@@ -1,10 +1,10 @@
-"""binaryK's flat functions: the elementwise quantizers and one wrapper per GEMM op.
+"""Flat functions for binaryK: elementwise quantizers and one wrapper per GEMM op.
 
 Each GEMM wrapper resolves its formats with a spec builder
-(`_binaryK_spec` and its variants), which `mptorch.quant.mac` and
-`mptorch.quant.factories` call too, so that a format object, a layer factory and a
-flat call resolve to the same `_GemmSpec`. The builders of the
-`*_accumulated` and round-to-odd variants follow, at the end.
+(``_binaryK_spec`` and its variants). :mod:`mptorch.quant.mac` and
+:mod:`mptorch.quant.factories` call the same builders, so a format object, a
+layer factory, and a flat call all resolve to the same ``_GemmSpec``. Builders
+for the ``*_accumulated`` and round-to-odd variants follow at the end.
 """
 
 from collections.abc import Sequence
@@ -75,88 +75,78 @@ def binaryK_quantize(
 
     binaryK is the parameterized family of IEEE P3109, the draft Standard for
     Arithmetic Formats for Machine Learning (see :class:`mptorch.BinaryK`). A
-    format has ``K`` bits in total. ``P`` of them are precision (``P - 1``
-    stored mantissa bits plus the implicit one), and ``K - P`` are exponent
-    bits (``K - P + 1`` when ``is_signed`` is false, because there is no sign
-    bit). Pass ``bias`` explicitly for a format outside P3109. The layouts of
-    the OCP 8-bit formats are ``K=8, P=4, bias=7`` (E4M3) and
-    ``K=8, P=3, bias=15`` (E5M2).
+    format has ``K`` bits in total: ``P`` bits of precision (``P - 1`` stored
+    mantissa bits plus the implicit leading bit) and ``K - P`` exponent bits
+    (``K - P + 1`` when unsigned). Pass ``bias`` explicitly for formats outside
+    P3109, such as OCP E4M3 (``K=8, P=4, bias=7``) and E5M2
+    (``K=8, P=3, bias=15``).
 
-    The rounding happens in a *carrier*, the binary floating-point type the
-    arithmetic runs in. It is binary64 for a float64 ``x``. For float32,
-    float16 and bfloat16 it is binary32, applied to their float32 value. Every
-    call checks the format against what its carrier can hold: at most 24 bits
-    of precision and seven exponent bits in binary32, and 53 and ten in
-    binary64 (see :doc:`/concepts`). The random bits of stochastic rounding are
-    drawn in the carrier too, so ``P - 1 + prng_bits`` is limited to its 23 or
-    52 mantissa bits.
+    Rounding runs in a *carrier*, the binary floating-point type used by the
+    arithmetic. The carrier is binary64 for float64 inputs, and binary32 for
+    float32, float16, and bfloat16 inputs. Every call checks the format against
+    its carrier: at most 24 precision bits and 7 exponent bits in binary32, or
+    53 and 10 in binary64 (see :doc:`/concepts`). Stochastic rounding draws its
+    random bits in the carrier too, limiting ``P - 1 + prng_bits`` to 23 bits
+    in binary32 or 52 in binary64.
 
     When ``x`` is narrower than its carrier (float16 or bfloat16, or float32
-    under binary64), the result is rounded a second time when it is stored in
-    ``x``'s dtype, the *storage dtype*, so the format is also checked against
-    that dtype. The inputs are already values of the storage dtype, so only a
-    result at an edge of the format's range can fail to be one, and that case
-    warns.
+    under binary64), storing the result in ``x``'s *storage dtype* rounds it a
+    second time. The format is therefore also checked against the storage
+    dtype. Because inputs are already representable in the storage dtype, only
+    a value at an edge of the format's range can fail to fit, which emits a
+    warning.
 
-    NaN inputs pass through. So do infinities, except under
-    ``SaturationMode.SAT_FINITE`` and ``SAT_FINITE_EXTENDED`` (P3109's
+    NaN inputs pass through unchanged. Infinities pass through as well, except
+    under ``SaturationMode.SAT_FINITE`` and ``SAT_FINITE_EXTENDED`` (P3109's
     ``SatFinite`` in its two domains), which clamp them to the largest finite
     value.
 
-    The function is not differentiable: rounding to a coarse grid has a zero
-    derivative almost everywhere. On a tensor that requires grad, under grad
-    mode, it raises and points to :class:`mptorch.quant.Quantizer`, the
+    This function is not differentiable because rounding to a coarse grid has
+    zero derivative almost everywhere. On a tensor requiring grad under grad
+    mode, it raises and points to :class:`mptorch.quant.Quantizer` for a
     straight-through estimator. :class:`mptorch.quant.Quant` makes the same
     call from a format object.
 
     Args:
-        x (Tensor): the tensor to round; float32, float64, float16 or
-            bfloat16.
-        K (int): the format's width in bits.
-        P (int): the format's precision: ``P - 1`` stored mantissa bits plus
-            the implicit leading bit.
-        bias (int, optional): the exponent bias. Default: ``None``, which is
-            P3109's ``2**(K - P - 1)`` if signed and ``2**(K - P)`` if
-            unsigned, one more than the IEEE 754 bias for the same exponent
-            width.
-        prng_bits (int): the number of random bits the stochastic rounding
-            modes (``RoundMode.SR``, ``SR_B``, ``SR_C``) draw below the
-            format's last mantissa bit; ignored by the other modes.
-            Default: ``0``
-        is_signed (bool): whether the format has a sign bit. Default: ``True``
-        rounding_mode (RoundMode): how a value that falls between two of the
-            format's values is rounded. Default: ``RoundMode.RNE``
-        saturation_mode (SaturationMode): what happens to a value beyond the
-            largest finite value. Default: ``SaturationMode.SAT_NONE``
-        subnormals_mode (SubnormalsMode): what the format has below its
-            smallest normal number. Default: ``SubnormalsMode.SUBNORMALS``
-        carrier (torch.dtype, optional): ``torch.float64`` rounds any ``x`` in
-            binary64: a narrower ``x`` is widened first, and the result is
-            narrowed back to its dtype with a single rounding.
-            ``torch.float32`` names binary32, which a float64 ``x`` refuses,
-            because the carrier is never narrower than the tensor. Default:
-            ``None``, ``x``'s own carrier.
+        x: Tensor to round; float32, float64, float16, or bfloat16.
+        K: Format width in bits.
+        P: Format precision (``P - 1`` stored mantissa bits plus the implicit
+            leading bit).
+        bias: Exponent bias. Default: ``None`` (P3109 bias: ``2**(K - P - 1)``
+            if signed, ``2**(K - P)`` if unsigned, one more than the IEEE 754
+            bias for the same exponent width).
+        prng_bits: Number of random bits drawn below the format's last mantissa
+            bit by stochastic rounding modes (``RoundMode.SR``, ``SR_B``,
+            ``SR_C``); ignored by other modes. Default: ``0``.
+        is_signed: Whether the format has a sign bit. Default: ``True``.
+        rounding_mode: How a value between two representable values is rounded.
+            Default: ``RoundMode.RNE``.
+        saturation_mode: Behavior for values beyond the largest finite value.
+            Default: ``SaturationMode.SAT_NONE``.
+        subnormals_mode: Handling of values below the smallest normal number.
+            Default: ``SubnormalsMode.SUBNORMALS``.
+        carrier: Carrier dtype for rounding. ``torch.float64`` widens narrower
+            inputs to binary64 and narrows the result back with a single
+            rounding. ``torch.float32`` names binary32 and is refused for
+            float64 inputs. Default: ``None`` (uses ``x``'s own carrier).
 
     Returns:
-        Tensor: a new tensor of ``x``'s shape and dtype holding the rounded
-        values.
+        A new tensor of ``x``'s shape and dtype holding the rounded values.
 
     Raises:
-        ValueError: if the carrier cannot hold the format (more precision than
-            the carrier has, ``P - 1 + prng_bits`` above its mantissa bits, an
-            exponent field wider than 30 bits, a bias that puts ``1 - bias``
-            or ``2**exp_bits - 1 - bias`` outside -2^30 to 2^30, no finite
-            normal value in its normal range), if the storage dtype can store
-            none of the format's nonzero values, or if ``carrier`` is a dtype
-            that names no carrier or is narrower than ``x``.
-        TypeError: if ``carrier`` is neither a ``torch.dtype`` nor ``None``.
-        RuntimeError: if ``x`` requires grad under grad mode.
+        ValueError: If the carrier cannot hold the format (excess precision,
+            ``P - 1 + prng_bits`` past the carrier mantissa, exponent width
+            over 30 bits, out-of-range bias, or no finite normal values). Also
+            raised if the storage dtype holds no nonzero format values, or if
+            ``carrier`` is invalid or narrower than ``x``.
+        TypeError: If ``carrier`` is neither a ``torch.dtype`` nor ``None``.
+        RuntimeError: If ``x`` requires grad under grad mode.
 
     Warns:
-        FormatRangeWarning: if the format's range exceeds the carrier's, or a
-            result at an edge of the format's range is not a value of a
-            narrower storage dtype. The format still quantizes correctly over
-            the part that fits.
+        FormatRangeWarning: If the format's range exceeds the carrier's, or if
+            a result at an edge of the range is not representable in a narrower
+            storage dtype. The format still quantizes accurately over the
+            subrange that fits.
 
     Example::
 
@@ -214,47 +204,56 @@ def binaryK_quantize_(
 ) -> torch.Tensor:
     """Round every element of ``x`` to a binaryK format, in place.
 
-    This is the in-place version of :func:`binaryK_quantize`. It takes the
-    same arguments, makes the same per-call format checks, and gives the same
-    result element for element, written over ``x``. That includes stochastic
-    rounding with the same seed, because each element's random bits are
-    selected by its index. No output is allocated, so peak memory is one
-    tensor instead of two. The time is the same, because the kernel reads and
-    writes the same bytes either way. Use it when the caller owns ``x``: a
-    weight quantized once at load time, or an activation that nothing else
-    will read.
+    This is the in-place version of :func:`binaryK_quantize`. It takes the same
+    arguments, runs the same per-call format checks, and writes bit-identical
+    results over ``x``. That includes stochastic rounding with the same seed,
+    because each element's random bits depend only on its index. No output
+    tensor is allocated, halving peak memory while taking the same time. Use it
+    when the caller owns ``x``, such as weights quantized once at load time or
+    unshared activations.
 
-    :func:`binaryK_quantize` handles some inputs by copying them. This
-    function refuses those inputs, because the kernel would write the copy
-    and leave ``x`` unchanged:
+    Inputs that :func:`binaryK_quantize` handles by copying are refused here,
+    because writing a copy would leave ``x`` unchanged:
 
-    * a tensor that is not contiguous;
-    * on CUDA, a view that does not start on a 16-byte boundary (``x[1:]``),
-      which the kernel's vector loads cannot address;
-    * ``carrier=torch.float64`` on a float32, float16 or bfloat16 tensor,
-      which rounds a float64 copy and narrows the result. A float64 tensor
-      does round in place in binary64, which is its own carrier.
+    * Non-contiguous tensors.
+    * On CUDA, views that do not start on a 16-byte boundary (such as
+      ``x[1:]``), which vector loads cannot address.
+    * ``carrier=torch.float64`` on float32, float16, or bfloat16 tensors, which
+      would require rounding a float64 copy. A float64 tensor rounds in place
+      in binary64, its own carrier.
 
     Args:
-        x (Tensor): the tensor to round and overwrite; float32, float64,
-            float16 or bfloat16, contiguous. The format and mode arguments
-            between it and ``carrier`` are :func:`binaryK_quantize`'s.
-        carrier (torch.dtype, optional): ``None`` or the carrier ``x`` already
-            has (``torch.float32`` for float32, float16 and bfloat16,
-            ``torch.float64`` for float64). Default: ``None``
+        x: Contiguous tensor to round and overwrite; float32, float64, float16,
+            or bfloat16.
+        K: Format width in bits (see :func:`binaryK_quantize`).
+        P: Format precision in bits (see :func:`binaryK_quantize`).
+        bias: Exponent bias (see :func:`binaryK_quantize`). Default: ``None``.
+        prng_bits: Random bits for stochastic rounding (see
+            :func:`binaryK_quantize`). Default: ``0``.
+        is_signed: Whether the format has a sign bit (see
+            :func:`binaryK_quantize`). Default: ``True``.
+        rounding_mode: Rounding mode (see :func:`binaryK_quantize`).
+            Default: ``RoundMode.RNE``.
+        saturation_mode: Overflow behavior (see :func:`binaryK_quantize`).
+            Default: ``SaturationMode.SAT_NONE``.
+        subnormals_mode: Subnormal handling (see :func:`binaryK_quantize`).
+            Default: ``SubnormalsMode.SUBNORMALS``.
+        carrier: ``None`` or the carrier ``x`` already uses (``torch.float32``
+            for float32, float16, and bfloat16; ``torch.float64`` for float64).
+            Default: ``None``.
 
     Returns:
-        Tensor: ``x`` itself, holding the rounded values.
+        ``x`` itself, overwritten with the rounded values.
 
     Raises:
-        ValueError: as for :func:`binaryK_quantize`, and if ``carrier`` is
+        ValueError: As for :func:`binaryK_quantize`, and if ``carrier`` is
             wider than ``x``.
-        TypeError: if ``carrier`` is neither a ``torch.dtype`` nor ``None``.
-        RuntimeError: if ``x`` requires grad under grad mode, is not
+        TypeError: If ``carrier`` is neither a ``torch.dtype`` nor ``None``.
+        RuntimeError: If ``x`` requires grad under grad mode, is not
             contiguous, or is a CUDA view off a 16-byte boundary.
 
     Warns:
-        FormatRangeWarning: as for :func:`binaryK_quantize`.
+        FormatRangeWarning: As for :func:`binaryK_quantize`.
 
     Example::
 
@@ -462,169 +461,149 @@ def binaryK_matmul(
     """Quantized GEMM with a split multiply-accumulate in binaryK formats.
 
     Computes ``op(a) @ op(b)``, where ``op(x) = x.T`` when the corresponding
-    ``trans_*`` flag is set, and ``op(x) = x`` otherwise. This is not the
-    same as quantizing ``a`` and ``b`` and then calling ``torch.matmul``. It
-    quantizes the *arithmetic* of each dot product. Every partial product is
-    rounded to the binaryK format given by ``mul_K``/``mul_P``. When
-    ``accumulate_quant`` is true, the running sum is rounded to the format
-    given by ``acc_K``/``acc_P`` after every accumulation step. With
-    ``accumulate_quant=False`` the running sum stays at the carrier's
-    precision and only the multiply is quantized.
+    ``trans_*`` flag is set and ``op(x) = x`` otherwise. Unlike quantizing
+    ``a`` and ``b`` before calling ``torch.matmul``, this quantizes the
+    *arithmetic* of each dot product. Every partial product rounds to
+    ``mul_K``/``mul_P``. When ``accumulate_quant`` is true, the running sum
+    rounds to ``acc_K``/``acc_P`` after every step; otherwise, the sum stays at
+    carrier precision.
 
-    Everything the formats do not round (a product or a sum before its
-    rounding) is computed in a *carrier*, the binary floating-point type the
-    kernel computes in, and so are the roundings. The carrier is binary64 for
-    float64 operands and binary32 for float32, float16 and bfloat16, unless
-    ``carrier`` names one. Every call checks both formats against that
-    carrier. The result holds the accumulate format's values, so that format
-    is also checked against the *storage dtype*, the operands' dtype, when it
-    is narrower than the carrier. Unlike for :func:`binaryK_quantize`, every
-    value of the accumulate format must then be a value of the storage dtype,
-    since a sum can take any of them.
+    Products and sums prior to format rounding—and the format roundings
+    themselves—run in a *carrier*. Unless ``carrier`` is specified, it is
+    binary64 for float64 operands and binary32 for float32, float16, and
+    bfloat16 operands. Every call checks both formats against the carrier. When
+    the operands' *storage dtype* is narrower than the carrier, the accumulate
+    format is checked against it too; unlike :func:`binaryK_quantize`, every
+    value of the accumulate format must fit the storage dtype, since a sum can
+    produce any value.
 
-    ``a`` and ``b`` follow ``torch.matmul``'s operand rules: 1D operands are
-    promoted (and their dimension is dropped from the result), leading
-    dimensions broadcast against each other, and ``trans_a``/``trans_b``
-    apply to the last two dimensions. Three cases need no copy:
+    Operands follow ``torch.matmul`` broadcasting and promotion rules: 1D
+    operands are promoted (and their added dimension removed from the output),
+    leading dimensions broadcast, and ``trans_a``/``trans_b`` apply to the last
+    two dimensions. Three common cases avoid copying:
 
-    * An operand shared across the batch is read at stride 0 instead of being
+    * An operand shared across the batch is read at stride 0 rather than
       expanded.
-    * An operand that is the transpose of a contiguous tensor flips the
-      kernel's transpose flag instead of being copied.
-    * ``[..., M, K] @ [K, N]`` folds its batch into ``M`` as a view.
+    * The transpose of a contiguous tensor flips the kernel transpose flag
+      rather than copying.
+    * ``[..., M, K] @ [K, N]`` folds leading dimensions into ``M`` as a view.
 
-    These cover the two shapes that a quantized attention block uses. Under
-    stochastic rounding each output element's random stream is selected by
-    its index into the ``[batch, M, N]`` result, so the folded and the
-    batched forms give bit-identical results.
+    These cover the shapes used in quantized attention blocks. Under stochastic
+    rounding, each output element's random stream is keyed by its index in the
+    ``[batch, M, N]`` output, so folded and batched calls are bit-identical.
 
-    This function resolves the format on every call. A caller that keeps one
-    format across many calls should use the factories of
-    `mptorch.quant.factories`, which resolve it once per layer.
-    :func:`mptorch.quant.qmatmul` is the differentiable entry point.
+    This function resolves formats on every call. Callers reusing one format
+    across many calls should prefer :mod:`mptorch.quant.factories`, which
+    resolves it once per layer. Use :func:`mptorch.quant.qmatmul` for
+    differentiable matrix multiplication.
 
     Args:
-        a (Tensor): the left operand; float32, float64, float16 or bfloat16.
-        b (Tensor): the right operand, of ``a``'s dtype and device.
-        trans_a (bool): read ``a`` transposed in its last two dimensions.
-            Default: ``False``
-        trans_b (bool): read ``b`` transposed in its last two dimensions.
-            Default: ``False``
-        mul_K (int): width in bits of the multiply format.
-        mul_P (int): precision of the multiply format.
-        mul_bias (int, optional): exponent bias of the multiply format.
-            Default: ``None``, P3109's ``2**(K - P - 1)`` if signed and
-            ``2**(K - P)`` if unsigned.
-        mul_is_signed (bool): whether the multiply format has a sign bit.
-            Default: ``True``
-        mul_prng_bits (int): random bits the stochastic rounding modes draw
-            for the multiply rounding, as :func:`binaryK_quantize`'s
-            ``prng_bits``. Default: ``0``
-        accumulate_quant (bool): whether the running sum is rounded to the
-            accumulate format after every step. Default: ``True``
-        acc_K (int, optional): width of the accumulate format. Default:
-            ``None``, ``mul_K``.
-        acc_P (int, optional): precision of the accumulate format. Default:
-            ``None``, ``mul_P``.
-        acc_bias (int, optional): exponent bias of the accumulate format.
-            Default: ``None``, P3109's for ``acc_K``/``acc_P``.
-        acc_is_signed (bool, optional): whether the accumulate format has a
-            sign bit. Default: ``None``, ``mul_is_signed``.
-        acc_prng_bits (int): random bits the stochastic rounding modes draw
-            for the accumulate rounding. Default: ``0``
-        accumulate_algorithm (AccumulateAlgorithm): how the products are
-            summed. ``NAIVE`` is the step above, in order. ``KAHAN`` carries a
-            compensation term next to the sum, rounded to the accumulate
-            format. ``BLOCK`` runs the step above over blocks of
-            ``block_size`` products and adds each block's sum to a total,
-            which the outer format rounds. ``TREE`` sums each block's
-            products pairwise, rounding every pair's sum to the accumulate
-            format, and adds the block's sum to the total in the same way.
-            :class:`mptorch.AccumulateAlgorithm` states each precisely.
-            Default: ``AccumulateAlgorithm.NAIVE``
-        rounding_mode (RoundMode): the rounding mode of both formats. One
-            mode applies to the whole op, because the kernel is compiled for
-            it. Default: ``RoundMode.RNE``
-        saturation_mode (SaturationMode): the multiply format's overflow
-            behavior. Default: ``SaturationMode.SAT_NONE``
-        subnormals_mode (SubnormalsMode): what the multiply format has below
-            its smallest normal number. Default: ``SubnormalsMode.SUBNORMALS``
-        acc_saturation_mode (SaturationMode, optional): the accumulate
-            format's overflow behavior. Default: ``None``, ``saturation_mode``.
-        acc_subnormals_mode (SubnormalsMode, optional): what the accumulate
-            format has below its smallest normal number. Default: ``None``,
-            ``subnormals_mode``.
-        block_size (int, optional): products per block. ``BLOCK`` requires
-            one, which must divide 16 or be a multiple of 16 (the kernels
-            work in slabs of 16 steps). ``TREE`` takes a power of two in
-            [2, 256] and defaults to 16. ``NAIVE`` and ``KAHAN`` take none.
-            Default: ``None``
-        outer_K (int, optional): width of the outer format, the format that
-            ``BLOCK`` and ``TREE`` round the total to after each block is
-            added. ``None`` (together with ``outer_P``) leaves the total
-            unrounded, in the carrier. When given, it is the format whose
-            values the result holds, and so the one checked against a
-            narrower storage dtype. Default: ``None``
-        outer_P (int, optional): precision of the outer format; given
-            together with ``outer_K``. Default: ``None``
-        outer_bias (int, optional): exponent bias of the outer format.
-            Default: ``None``, P3109's for ``outer_K``/``outer_P``.
-        outer_is_signed (bool, optional): whether the outer format has a sign
-            bit. Default: ``None``, the accumulate format's.
-        outer_prng_bits (int): random bits the stochastic rounding modes draw
-            for the outer rounding. Default: ``0``
-        outer_saturation_mode (SaturationMode, optional): the outer format's
-            overflow behavior. Default: ``None``, the accumulate format's.
-        outer_subnormals_mode (SubnormalsMode, optional): what the outer
-            format has below its smallest normal number. Default: ``None``,
-            the accumulate format's.
-        carrier (torch.dtype, optional): as for :func:`binaryK_quantize`.
-            ``torch.float64`` widens narrower operands to binary64 and
-            narrows the result back to their dtype with a single rounding.
-            ``torch.float32`` refuses float64 operands. Default: ``None``,
-            the operands' own carrier.
-        carrier_rounding (RoundMode): how the carrier rounds each product
-            and sum before the formats round it. ``RoundMode.RNE`` uses the
-            carrier's own round-to-nearest multiply and add, after which a
-            directed rounding mode can return the wrong neighbour (the value
-            is rounded twice). ``RoundMode.RO`` rounds them to odd instead,
-            so that each format rounds the exact product and the exact sum.
-            That holds for formats with ``P`` at most 22 under ``RNE`` and
-            ``RNA`` and 23 under the directed modes and ``RO``, and with
-            ``P + prng_bits`` at most 23 under ``SR`` and 22 under ``SR_B``
-            and ``SR_C``, in binary32 (51, 52, 52 and 51 in binary64); a call
-            outside those limits raises. ``RO`` runs the
-            ``custom_matmul_*_odd`` ops, on CPU, CUDA and MPS tensors
-            (binary32 only on MPS). Under ``KAHAN``, ``BLOCK`` and ``TREE``
-            it runs the ``*_accumulated_odd`` ops, which also check the outer
-            format against the limits and need a build with
-            ``MPTORCH_ODD_ACCUMULATED=1``. With ``accumulate_quant=False``
-            only the product is rounded to odd. See
-            :doc:`/kernels/arithmetic`, "What the carrier rounds".
-            Default: ``RoundMode.RNE``
+        a: Left operand; float32, float64, float16, or bfloat16.
+        b: Right operand, matching ``a``'s dtype and device.
+        trans_a: Read ``a`` transposed in its last two dimensions.
+            Default: ``False``.
+        trans_b: Read ``b`` transposed in its last two dimensions.
+            Default: ``False``.
+        mul_K: Width in bits of the multiply format.
+        mul_P: Precision of the multiply format.
+        mul_bias: Exponent bias of the multiply format. Default: ``None``
+            (P3109 bias: ``2**(K - P - 1)`` if signed, ``2**(K - P)`` if
+            unsigned).
+        mul_is_signed: Whether the multiply format has a sign bit.
+            Default: ``True``.
+        mul_prng_bits: Random bits stochastic rounding draws for multiply
+            rounding, matching ``prng_bits`` in :func:`binaryK_quantize`.
+            Default: ``0``.
+        accumulate_quant: Whether the running sum rounds to the accumulate
+            format after every step. Default: ``True``.
+        acc_K: Width of the accumulate format. Default: ``None`` (uses
+            ``mul_K``).
+        acc_P: Precision of the accumulate format. Default: ``None`` (uses
+            ``mul_P``).
+        acc_bias: Exponent bias of the accumulate format. Default: ``None``
+            (P3109 bias for ``acc_K``/``acc_P``).
+        acc_is_signed: Whether the accumulate format has a sign bit.
+            Default: ``None`` (uses ``mul_is_signed``).
+        acc_prng_bits: Random bits stochastic rounding draws for accumulate
+            rounding. Default: ``0``.
+        accumulate_algorithm: How products are summed. ``NAIVE`` accumulates in
+            order. ``KAHAN`` adds a compensation term rounded to the accumulate
+            format. ``BLOCK`` sums blocks of ``block_size`` products and adds
+            each block sum to an outer total. ``TREE`` reduces each block
+            pairwise before adding to the outer total. See
+            :class:`mptorch.AccumulateAlgorithm`. Default:
+            ``AccumulateAlgorithm.NAIVE``.
+        rounding_mode: Rounding mode shared by all formats in the op.
+            Default: ``RoundMode.RNE``.
+        saturation_mode: Overflow behavior of the multiply format.
+            Default: ``SaturationMode.SAT_NONE``.
+        subnormals_mode: Subnormal handling of the multiply format.
+            Default: ``SubnormalsMode.SUBNORMALS``.
+        acc_saturation_mode: Overflow behavior of the accumulate format.
+            Default: ``None`` (uses ``saturation_mode``).
+        acc_subnormals_mode: Subnormal handling of the accumulate format.
+            Default: ``None`` (uses ``subnormals_mode``).
+        block_size: Products per block. ``BLOCK`` requires a divisor or
+            multiple of 16. ``TREE`` takes a power of two in ``[2, 256]`` and
+            defaults to 16. ``NAIVE`` and ``KAHAN`` accept none. Default:
+            ``None``.
+        outer_K: Width of the outer format that ``BLOCK`` and ``TREE`` round
+            the total to after each block. Leaving ``outer_K`` and ``outer_P``
+            as ``None`` keeps the total unrounded in the carrier. When given,
+            the outer format governs storage-dtype checks. Default: ``None``.
+        outer_P: Precision of the outer format; given together with
+            ``outer_K``. Default: ``None``.
+        outer_bias: Exponent bias of the outer format. Default: ``None``
+            (P3109 bias for ``outer_K``/``outer_P``).
+        outer_is_signed: Whether the outer format has a sign bit.
+            Default: ``None`` (matches the accumulate format).
+        outer_prng_bits: Random bits stochastic rounding draws for outer
+            rounding. Default: ``0``.
+        outer_saturation_mode: Overflow behavior of the outer format.
+            Default: ``None`` (matches the accumulate format).
+        outer_subnormals_mode: Subnormal handling of the outer format.
+            Default: ``None`` (matches the accumulate format).
+        carrier: Carrier dtype, as for :func:`binaryK_quantize`.
+            ``torch.float64`` widens narrower operands to binary64 and narrows
+            the result back with a single rounding. ``torch.float32`` refuses
+            float64 operands. Default: ``None`` (uses the operands' carrier).
+        carrier_rounding: How the carrier rounds each product and sum before
+            format rounding. ``RoundMode.RNE`` uses native round-to-nearest
+            arithmetic, where double rounding can affect directed modes.
+            ``RoundMode.RO`` rounds carrier operations to odd so each format
+            rounds the exact value. In binary32, ``RO`` requires ``P <= 22``
+            under ``RNE``/``RNA`` and ``P <= 23`` under directed modes and
+            ``RO``, plus ``P + prng_bits <= 23`` under ``SR`` and ``<= 22``
+            under ``SR_B``/``SR_C`` (51, 52, 52, and 51 in binary64). ``RO``
+            dispatches to ``custom_matmul_*_odd`` on CPU, CUDA, and MPS
+            (binary32 only on MPS). Under ``KAHAN``, ``BLOCK``, and ``TREE``,
+            it uses ``*_accumulated_odd`` (requiring
+            ``MPTORCH_ODD_ACCUMULATED=1``) and checks the outer format too.
+            With ``accumulate_quant=False``, only the product rounds to odd.
+            See :doc:`/kernels/arithmetic`, "What the carrier rounds".
+            Default: ``RoundMode.RNE``.
 
     Returns:
-        Tensor: the product, in the operands' dtype, with the shape
-        ``torch.matmul`` would give.
+        The product tensor in the operands' dtype, with the shape
+        ``torch.matmul`` gives.
 
     Raises:
-        ValueError: if a carrier cannot hold a format (as for
-            :func:`binaryK_quantize`), if the format the result holds has
-            more precision than a narrower storage dtype, if ``carrier`` names
-            no carrier or is narrower than the operands, if ``block_size`` or
-            the outer format does not suit ``accumulate_algorithm``, if
-            ``carrier_rounding`` is neither ``RNE`` nor ``RO`` or a format
-            exceeds the round-to-odd limits, or if the operands' leading
-            dimensions do not broadcast.
-        TypeError: if ``carrier`` is neither a ``torch.dtype`` nor ``None``.
-        RuntimeError: if the inner dimensions do not match, the operands
-            differ in dtype or device, or an operand requires grad under grad
-            mode (use :func:`mptorch.quant.qmatmul`).
+        ValueError: If a carrier cannot hold a format (as in
+            :func:`binaryK_quantize`), if the result format has more precision
+            than a narrower storage dtype, or if ``carrier`` is invalid or
+            narrower than the operands. Also raised if ``block_size`` or the
+            outer format conflicts with ``accumulate_algorithm``, if
+            ``carrier_rounding`` is invalid or exceeds round-to-odd limits, or
+            if leading dimensions do not broadcast.
+        TypeError: If ``carrier`` is neither a ``torch.dtype`` nor ``None``.
+        RuntimeError: If inner dimensions do not match, operands differ in
+            dtype or device, or an operand requires grad under grad mode (use
+            :func:`mptorch.quant.qmatmul`).
 
     Warns:
-        FormatRangeWarning: if a format's range exceeds the carrier's, or the
-            format the result holds (the accumulate or outer format) has
-            values that a narrower storage dtype cannot represent.
+        FormatRangeWarning: If a format's range exceeds the carrier's, or if
+            the format holding the result (accumulate or outer) has values a
+            narrower storage dtype cannot represent.
 
     Example::
 
@@ -838,83 +817,81 @@ def binaryK_matmul_fma(
 ) -> torch.Tensor:
     """Quantized GEMM with a fused multiply-add in a binaryK format.
 
-    The fused counterpart of :func:`binaryK_matmul`. Each step of a dot
-    product is one fused multiply-add, as in hardware: ``s + a * b``, with
-    ``s`` the running sum, rounded once, with no separate rounding of the
-    product. A hardware FMA unit rounds only its output, so there is a single
-    ``fma_K``/``fma_P`` format instead of a ``mul_*``/``acc_*`` pair. With
-    ``fma_quant=False`` no format rounds the step, and the GEMM runs entirely
-    in the carrier.
+    This is the fused counterpart of :func:`binaryK_matmul`. Each dot-product
+    step computes ``s + a * b`` as a single fused multiply-add and rounds once,
+    with no separate product rounding. Because a hardware FMA unit rounds only
+    its output, one ``fma_K``/``fma_P`` format replaces the ``mul_*``/``acc_*``
+    pair. With ``fma_quant=False``, no format rounding occurs and the GEMM runs
+    entirely in the carrier.
 
-    ``a`` and ``b`` follow ``torch.matmul``'s operand rules. The carrier, the
-    storage check and resolving the format on every call are as for
-    :func:`binaryK_matmul`.
+    Operands follow ``torch.matmul`` rules. Carrier selection, storage checks,
+    and per-call format resolution match :func:`binaryK_matmul`.
 
     Args:
-        a (Tensor): the left operand; float32, float64, float16 or bfloat16.
-        b (Tensor): the right operand, of ``a``'s dtype and device.
-        trans_a (bool): read ``a`` transposed in its last two dimensions.
-            Default: ``False``
-        trans_b (bool): read ``b`` transposed in its last two dimensions.
-            Default: ``False``
-        fma_K (int): width in bits of the fused step's format.
-        fma_P (int): precision of the fused step's format.
-        fma_bias (int, optional): its exponent bias. Default: ``None``,
-            P3109's ``2**(K - P - 1)`` if signed and ``2**(K - P)`` if
-            unsigned.
-        fma_is_signed (bool): whether the format has a sign bit. Default:
-            ``True``
-        fma_quant (bool): whether the fused step is rounded to the format at
-            all. Default: ``True``
-        fma_prng_bits (int): random bits stochastic rounding draws for the fused
-            rounding, as :func:`binaryK_quantize`'s ``prng_bits``. Default:
-            ``0``
-        accumulate_algorithm (AccumulateAlgorithm): as for
-            :func:`binaryK_matmul`, with the fused step in place of the split
-            one, except ``TREE``, which raises: a fused multiply-add has no
-            product term to sum pairwise. Default:
-            ``AccumulateAlgorithm.NAIVE``
-        rounding_mode (RoundMode): the fused step's rounding mode. Default:
-            ``RoundMode.RNE``
-        saturation_mode (SaturationMode): the format's overflow behavior.
-            Default: ``SaturationMode.SAT_NONE``
-        subnormals_mode (SubnormalsMode): what the format has below its
-            smallest normal number. Default: ``SubnormalsMode.SUBNORMALS``
-        block_size (int, optional): as for :func:`binaryK_matmul`.
-            Default: ``None``
-        outer_K (int, optional): as for :func:`binaryK_matmul`. Default: ``None``
-        outer_P (int, optional): as for :func:`binaryK_matmul`. Default: ``None``
-        outer_bias (int, optional): as for :func:`binaryK_matmul`.
-            Default: ``None``
-        outer_is_signed (bool, optional): whether the outer format has a sign
-            bit. Default: ``None``, ``fma_is_signed``.
-        outer_prng_bits (int): as for :func:`binaryK_matmul`. Default: ``0``
-        outer_saturation_mode (SaturationMode, optional): the outer format's
-            overflow behavior. Default: ``None``, ``saturation_mode``.
-        outer_subnormals_mode (SubnormalsMode, optional): what the outer format
-            has below its smallest normal number. Default: ``None``,
-            ``subnormals_mode``.
-        carrier (torch.dtype, optional): as for :func:`binaryK_matmul`.
-            Default: ``None``, the operands' own carrier.
-        carrier_rounding (RoundMode): as for :func:`binaryK_matmul`;
-            ``RoundMode.RO`` needs ``fma_quant=True``. Default: ``RoundMode.RNE``
+        a: Left operand; float32, float64, float16, or bfloat16.
+        b: Right operand, matching ``a``'s dtype and device.
+        trans_a: Read ``a`` transposed in its last two dimensions.
+            Default: ``False``.
+        trans_b: Read ``b`` transposed in its last two dimensions.
+            Default: ``False``.
+        fma_K: Width in bits of the fused step's format.
+        fma_P: Precision of the fused step's format.
+        fma_bias: Exponent bias of the fused step's format. Default: ``None``
+            (P3109 bias: ``2**(K - P - 1)`` if signed, ``2**(K - P)`` if
+            unsigned).
+        fma_is_signed: Whether the format has a sign bit. Default: ``True``.
+        fma_quant: Whether to round the fused step to the format.
+            Default: ``True``.
+        fma_prng_bits: Random bits stochastic rounding draws for the fused
+            rounding, matching ``prng_bits`` in :func:`binaryK_quantize`.
+            Default: ``0``.
+        accumulate_algorithm: Summation algorithm, as for
+            :func:`binaryK_matmul` with the fused step in place of the split
+            step. ``TREE`` raises because a fused step has no separate product
+            term to sum pairwise. Default: ``AccumulateAlgorithm.NAIVE``.
+        rounding_mode: Rounding mode of the fused step. Default:
+            ``RoundMode.RNE``.
+        saturation_mode: Overflow behavior of the format. Default:
+            ``SaturationMode.SAT_NONE``.
+        subnormals_mode: Subnormal handling of the format. Default:
+            ``SubnormalsMode.SUBNORMALS``.
+        block_size: Products per block, as for :func:`binaryK_matmul`.
+            Default: ``None``.
+        outer_K: Width of the outer format, as for :func:`binaryK_matmul`.
+            Default: ``None``.
+        outer_P: Precision of the outer format, as for :func:`binaryK_matmul`.
+            Default: ``None``.
+        outer_bias: Exponent bias of the outer format, as for
+            :func:`binaryK_matmul`. Default: ``None``.
+        outer_is_signed: Whether the outer format has a sign bit.
+            Default: ``None`` (uses ``fma_is_signed``).
+        outer_prng_bits: Random bits for outer rounding, as for
+            :func:`binaryK_matmul`. Default: ``0``.
+        outer_saturation_mode: Overflow behavior of the outer format.
+            Default: ``None`` (uses ``saturation_mode``).
+        outer_subnormals_mode: Subnormal handling of the outer format.
+            Default: ``None`` (uses ``subnormals_mode``).
+        carrier: Carrier dtype, as for :func:`binaryK_matmul`. Default:
+            ``None`` (uses the operands' carrier).
+        carrier_rounding: Carrier rounding mode, as for :func:`binaryK_matmul`;
+            ``RoundMode.RO`` requires ``fma_quant=True``. Default:
+            ``RoundMode.RNE``.
 
     Returns:
-        Tensor: the product, in the operands' dtype, with the shape
-        ``torch.matmul`` would give.
+        The product tensor in the operands' dtype, with the shape
+        ``torch.matmul`` gives.
 
     Raises:
-        ValueError: in the cases listed for :func:`binaryK_matmul`, and for
-            ``accumulate_algorithm=TREE`` or for ``carrier_rounding=RO`` with
+        ValueError: In the cases listed for :func:`binaryK_matmul`, and for
+            ``accumulate_algorithm=TREE`` or ``carrier_rounding=RO`` with
             ``fma_quant=False``.
-        TypeError: if ``carrier`` is neither a ``torch.dtype`` nor ``None``.
-        RuntimeError: if the inner dimensions do not match, the operands
-            differ in dtype or device, or an operand requires grad under grad
-            mode.
+        TypeError: If ``carrier`` is neither a ``torch.dtype`` nor ``None``.
+        RuntimeError: If inner dimensions do not match, operands differ in
+            dtype or device, or an operand requires grad under grad mode.
 
     Warns:
-        FormatRangeWarning: if the format's range exceeds the carrier's, or the
-            format has values a narrower storage dtype cannot represent.
+        FormatRangeWarning: If the format's range exceeds the carrier's, or if
+            the format has values a narrower storage dtype cannot represent.
 
     Example::
 
@@ -1133,108 +1110,100 @@ def binaryK_matmul_mixed(
 ) -> torch.Tensor:
     """Quantized GEMM whose binaryK format varies per output element.
 
-    The palette counterpart of :func:`binaryK_matmul`. The arithmetic is the
-    same split multiply-accumulate, a rounded multiply followed by a rounded
-    accumulate, but the binaryK formats of each output element's dot product
-    are chosen by ``prec_idx`` from a *palette* of up to 8 entries, each a
-    pair of multiply and accumulate formats.
+    This is the palette counterpart of :func:`binaryK_matmul`. It uses the same
+    split multiply-accumulate arithmetic, but ``prec_idx`` selects each output
+    element's multiply and accumulate formats from a *palette* of up to 8
+    entries.
 
-    ``mul_K`` and ``mul_P`` are per-entry sequences, and their common length
-    is the palette size ``n``. Each of the other palette arguments may be a
-    scalar (used for every entry), an ``n``-length sequence, or ``None``.
-    ``None`` gives each entry the default of :func:`binaryK_matmul`: an
-    ``acc_*`` argument falls back to the entry's ``mul_*`` value, and a bias to
-    P3109's. Every format is checked against the call's carrier, and every
-    accumulate format against a narrower storage dtype.
+    ``mul_K`` and ``mul_P`` are per-entry sequences whose common length is the
+    palette size ``n``. Other palette arguments accept a scalar (broadcast to
+    all entries), an ``n``-length sequence, or ``None``. ``None`` applies the
+    same defaults as :func:`binaryK_matmul`: ``acc_*`` falls back to the
+    entry's ``mul_*`` value, and biases default to P3109. Every format is
+    checked against the carrier, and every accumulate format against a narrower
+    storage dtype.
 
-    ``prec_idx`` selects a palette entry per output element. Its shape must
-    be the GEMM's output shape ``[M, N]`` (dense), ``[M, 1]`` (per row) or
-    ``[1, N]`` (per column). It may have a leading batch dimension of ``B``
-    (one map per batch element) or 1. The batch is never folded into ``M``
-    here, because the map is indexed by output element.
+    ``prec_idx`` selects a palette entry per output element. Its shape must be
+    ``[M, N]`` (dense), ``[M, 1]`` (per row), or ``[1, N]`` (per column), with
+    an optional leading batch dimension of ``B`` or 1. The batch is never
+    folded into ``M`` because the map is indexed by output element.
 
-    Any integer dtype and layout is accepted. A map that is already
-    ``int32``, contiguous and on ``a``'s device is used as it is; any other
-    map is converted on every call. On CUDA the bounds check copies the map's
-    smallest and largest entries back to the host, which stalls the device,
-    so its result is cached on the map tensor's identity and version (the
-    count of its in-place writes). Keep one map and reuse it across calls: a
-    map built anew for every call is checked on every call.
+    Any integer dtype and layout is accepted. A contiguous ``int32`` map
+    already on ``a``'s device is used directly; otherwise it is converted per
+    call. On CUDA, bounds checking copies min/max indices to the host and
+    stalls the device, so the result is cached by tensor identity and version.
+    Reuse one map tensor across calls to avoid repeated checks.
 
     Args:
-        a (Tensor): the left operand; float32, float64, float16 or bfloat16.
-        b (Tensor): the right operand, of ``a``'s dtype and device.
-        prec_idx (Tensor): the palette index of each output element, in
-            ``[0, n)``.
-        trans_a (bool): read ``a`` transposed in its last two dimensions.
-            Default: ``False``
-        trans_b (bool): read ``b`` transposed in its last two dimensions.
-            Default: ``False``
-        mul_K (Sequence[int]): width in bits of each entry's multiply format.
-        mul_P (Sequence[int]): precision of each entry's multiply format.
-        mul_bias (int or Sequence[int], optional): exponent bias of each
-            entry's multiply format. Default: ``None``, P3109's per entry.
-        mul_is_signed (bool): whether the multiply formats have a sign bit;
-            shared by the palette. Default: ``True``
-        mul_prng_bits (int): random bits stochastic rounding draws for the
-            multiply rounding; shared by the palette. Default: ``0``
-        accumulate_quant (bool): whether the running sum is rounded to the
-            accumulate format after every step. Default: ``True``
-        acc_K (int or Sequence[int], optional): width of each entry's
-            accumulate format. Default: ``None``, the ``mul_K`` entry.
-        acc_P (int or Sequence[int], optional): precision of each entry's
-            accumulate format. Default: ``None``, the ``mul_P`` entry.
-        acc_bias (int or Sequence[int], optional): exponent bias of each
-            entry's accumulate format. Default: ``None``, P3109's per entry.
-        acc_is_signed (bool, optional): whether the accumulate formats have a
-            sign bit. Default: ``None``, ``mul_is_signed``.
-        acc_prng_bits (int): random bits stochastic rounding draws for the
-            accumulate rounding. Default: ``0``
-        accumulate_algorithm (AccumulateAlgorithm): how the products are
-            summed; the palette ops implement ``NAIVE`` only.
-            Default: ``AccumulateAlgorithm.NAIVE``
-        rounding_mode (RoundMode): the rounding mode of every format.
-            Default: ``RoundMode.RNE``
-        saturation_mode (SaturationMode): the multiply formats' overflow
-            behavior. Default: ``SaturationMode.SAT_NONE``
-        subnormals_mode (SubnormalsMode): what the multiply formats have
-            below their smallest normal number.
-            Default: ``SubnormalsMode.SUBNORMALS``
-        acc_saturation_mode (SaturationMode, optional): the accumulate
-            formats' overflow behavior. Default: ``None``, ``saturation_mode``.
-        acc_subnormals_mode (SubnormalsMode, optional): what the accumulate
-            formats have below their smallest normal number. Default: ``None``,
-            ``subnormals_mode``.
-        carrier (torch.dtype, optional): as for :func:`binaryK_matmul`.
-            Default: ``None``, the operands' own carrier.
-        carrier_rounding (RoundMode): as for :func:`binaryK_matmul`, applied
-            to every palette entry: ``RoundMode.RO`` runs the palette's
-            round-to-odd op, and each entry's ``P`` (``P + prng_bits`` under
-            the stochastic modes) is checked against the limits.
-            Default: ``RoundMode.RNE``
+        a: Left operand; float32, float64, float16, or bfloat16.
+        b: Right operand, matching ``a``'s dtype and device.
+        prec_idx: Palette index of each output element, in ``[0, n)``.
+        trans_a: Read ``a`` transposed in its last two dimensions.
+            Default: ``False``.
+        trans_b: Read ``b`` transposed in its last two dimensions.
+            Default: ``False``.
+        mul_K: Width in bits of each entry's multiply format.
+        mul_P: Precision of each entry's multiply format.
+        mul_bias: Exponent bias of each entry's multiply format.
+            Default: ``None`` (P3109 bias per entry).
+        mul_is_signed: Whether the multiply formats have a sign bit; shared by
+            the palette. Default: ``True``.
+        mul_prng_bits: Random bits stochastic rounding draws for multiply
+            rounding; shared by the palette. Default: ``0``.
+        accumulate_quant: Whether the running sum rounds to the accumulate
+            format after every step. Default: ``True``.
+        acc_K: Width of each entry's accumulate format. Default: ``None``
+            (uses the ``mul_K`` entry).
+        acc_P: Precision of each entry's accumulate format. Default: ``None``
+            (uses the ``mul_P`` entry).
+        acc_bias: Exponent bias of each entry's accumulate format.
+            Default: ``None`` (P3109 bias per entry).
+        acc_is_signed: Whether the accumulate formats have a sign bit.
+            Default: ``None`` (uses ``mul_is_signed``).
+        acc_prng_bits: Random bits stochastic rounding draws for accumulate
+            rounding. Default: ``0``.
+        accumulate_algorithm: Summation algorithm; palette ops support
+            ``NAIVE`` only. Default: ``AccumulateAlgorithm.NAIVE``.
+        rounding_mode: Rounding mode of every format. Default:
+            ``RoundMode.RNE``.
+        saturation_mode: Overflow behavior of the multiply formats.
+            Default: ``SaturationMode.SAT_NONE``.
+        subnormals_mode: Subnormal handling of the multiply formats.
+            Default: ``SubnormalsMode.SUBNORMALS``.
+        acc_saturation_mode: Overflow behavior of the accumulate formats.
+            Default: ``None`` (uses ``saturation_mode``).
+        acc_subnormals_mode: Subnormal handling of the accumulate formats.
+            Default: ``None`` (uses ``subnormals_mode``).
+        carrier: Carrier dtype, as for :func:`binaryK_matmul`. Default:
+            ``None`` (uses the operands' carrier).
+        carrier_rounding: Carrier rounding mode, as for :func:`binaryK_matmul`,
+            applied to every palette entry. ``RoundMode.RO`` runs the palette
+            round-to-odd op and checks each entry's ``P`` (or ``P + prng_bits``
+            under stochastic modes) against the limits. Default:
+            ``RoundMode.RNE``.
 
     Returns:
-        Tensor: the product, in the operands' dtype, with the shape
-        ``torch.matmul`` would give.
+        The product tensor in the operands' dtype, with the shape
+        ``torch.matmul`` gives.
 
     Raises:
-        ValueError: if the palette is empty or a palette argument's length is
-            not ``n``, if a carrier cannot hold an entry, if an entry the
-            result holds has more precision than a narrower storage dtype, if
-            ``carrier`` names no carrier or is narrower than the operands, if
-            ``carrier_rounding`` is neither ``RNE`` nor ``RO`` or an entry
-            exceeds the round-to-odd limits, or if the operands' leading
+        ValueError: If the palette is empty or has mismatched lengths, if a
+            carrier cannot hold an entry, or if an output entry exceeds a
+            narrower storage dtype's precision. Also raised if ``carrier`` is
+            invalid or narrower than the operands, if ``carrier_rounding`` is
+            invalid or an entry exceeds round-to-odd limits, or if leading
             dimensions do not broadcast.
-        TypeError: if ``carrier`` is neither a ``torch.dtype`` nor ``None``.
-        RuntimeError: if ``n`` is above 8, ``prec_idx`` has the wrong shape or
-            an entry outside ``[0, n)``, ``accumulate_algorithm`` is not
-            ``NAIVE`` (a ``ValueError`` under ``carrier_rounding=RO``), the
-            inner dimensions do not match, the operands differ in dtype or
-            device, or an operand requires grad under grad mode.
+        TypeError: If ``carrier`` is neither a ``torch.dtype`` nor ``None``.
+        RuntimeError: If ``n > 8``, ``prec_idx`` has the wrong shape or an
+            out-of-range index, or ``accumulate_algorithm`` is not ``NAIVE``
+            (a ``ValueError`` under ``carrier_rounding=RO``). Also raised if
+            inner dimensions mismatch, operands differ in dtype or device, or
+            an operand requires grad under grad mode.
 
     Warns:
-        FormatRangeWarning: if an entry's range exceeds the carrier's, or an
-            accumulate entry has values a narrower storage dtype cannot represent.
+        FormatRangeWarning: If an entry's range exceeds the carrier's, or if an
+            accumulate entry has values a narrower storage dtype cannot
+            represent.
 
     Example::
 
@@ -1352,77 +1321,72 @@ def binaryK_matmul_fma_mixed(
 ) -> torch.Tensor:
     """Quantized fused-multiply-add GEMM whose binaryK format varies per output element.
 
-    The palette counterpart of :func:`binaryK_matmul_fma`. Each step of a dot
-    product is one fused multiply-add, rounded once, and the binaryK format of
-    that rounding is chosen for each output element by ``prec_idx``, from a
-    palette of up to 8 formats. ``prec_idx`` is as for
-    :func:`binaryK_matmul_mixed`.
+    This is the palette counterpart of :func:`binaryK_matmul_fma`. Each
+    dot-product step is one fused multiply-add, rounded once. ``prec_idx``
+    chooses each output element's binaryK format from a palette of up to 8
+    entries, following the rules of :func:`binaryK_matmul_mixed`.
 
-    ``fma_K`` and ``fma_P`` are per-entry sequences, and their common length
-    is the palette size ``n``. ``fma_bias`` may be a scalar, an ``n``-length
-    sequence, or ``None`` for P3109's bias per entry.
+    ``fma_K`` and ``fma_P`` are per-entry sequences whose common length is the
+    palette size ``n``. ``fma_bias`` may be a scalar, an ``n``-length sequence,
+    or ``None`` for P3109 biases per entry.
 
-    ``fma_quant=False`` is rejected. An unrounded fused step has no format,
-    so a palette would leave ``prec_idx`` nothing to choose. Use
-    :func:`binaryK_matmul_fma` for the unquantized fused step.
+    ``fma_quant=False`` is rejected because an unrounded fused step has no
+    format for ``prec_idx`` to select. Use :func:`binaryK_matmul_fma` for an
+    unquantized fused step.
 
     Args:
-        a (Tensor): the left operand; float32, float64, float16 or bfloat16.
-        b (Tensor): the right operand, of ``a``'s dtype and device.
-        prec_idx (Tensor): the palette index of each output element, in
-            ``[0, n)``.
-        trans_a (bool): read ``a`` transposed in its last two dimensions.
-            Default: ``False``
-        trans_b (bool): read ``b`` transposed in its last two dimensions.
-            Default: ``False``
-        fma_K (Sequence[int]): width in bits of each entry's format.
-        fma_P (Sequence[int]): precision of each entry's format.
-        fma_bias (int or Sequence[int], optional): exponent bias of each
-            entry's format. Default: ``None``, P3109's per entry.
-        fma_is_signed (bool): whether the formats have a sign bit; shared by
-            the palette. Default: ``True``
-        fma_quant (bool): must be ``True``. Default: ``True``
-        fma_prng_bits (int): random bits stochastic rounding draws for the fused
-            rounding; shared by the palette. Default: ``0``
-        accumulate_algorithm (AccumulateAlgorithm): how the fused steps are
-            summed; the palette ops implement ``NAIVE`` only. Default:
-            ``AccumulateAlgorithm.NAIVE``
-        rounding_mode (RoundMode): the rounding mode of every entry.
-            Default: ``RoundMode.RNE``
-        saturation_mode (SaturationMode): the formats' overflow behavior.
-            Default: ``SaturationMode.SAT_NONE``
-        subnormals_mode (SubnormalsMode): what the formats have below their
-            smallest normal number. Default: ``SubnormalsMode.SUBNORMALS``
-        carrier (torch.dtype, optional): as for :func:`binaryK_matmul`.
-            Default: ``None``, the operands' own carrier.
-        carrier_rounding (RoundMode): as for :func:`binaryK_matmul`, applied
-            to every palette entry: ``RoundMode.RO`` runs the palette's
-            round-to-odd op, and each entry's ``P`` (``P + prng_bits`` under
-            the stochastic modes) is checked against the limits.
-            Default: ``RoundMode.RNE``
+        a: Left operand; float32, float64, float16, or bfloat16.
+        b: Right operand, matching ``a``'s dtype and device.
+        prec_idx: Palette index of each output element, in ``[0, n)``.
+        trans_a: Read ``a`` transposed in its last two dimensions.
+            Default: ``False``.
+        trans_b: Read ``b`` transposed in its last two dimensions.
+            Default: ``False``.
+        fma_K: Width in bits of each entry's format.
+        fma_P: Precision of each entry's format.
+        fma_bias: Exponent bias of each entry's format. Default: ``None``
+            (P3109 bias per entry).
+        fma_is_signed: Whether the formats have a sign bit; shared by the
+            palette. Default: ``True``.
+        fma_quant: Must be ``True``. Default: ``True``.
+        fma_prng_bits: Random bits stochastic rounding draws for the fused
+            rounding; shared by the palette. Default: ``0``.
+        accumulate_algorithm: Summation algorithm; palette ops support
+            ``NAIVE`` only. Default: ``AccumulateAlgorithm.NAIVE``.
+        rounding_mode: Rounding mode of every entry. Default:
+            ``RoundMode.RNE``.
+        saturation_mode: Overflow behavior of the formats. Default:
+            ``SaturationMode.SAT_NONE``.
+        subnormals_mode: Subnormal handling of the formats. Default:
+            ``SubnormalsMode.SUBNORMALS``.
+        carrier: Carrier dtype, as for :func:`binaryK_matmul`. Default:
+            ``None`` (uses the operands' carrier).
+        carrier_rounding: Carrier rounding mode, as for :func:`binaryK_matmul`,
+            applied to every palette entry. ``RoundMode.RO`` runs the palette
+            round-to-odd op and checks each entry's ``P`` (or ``P + prng_bits``
+            under stochastic modes) against the limits. Default:
+            ``RoundMode.RNE``.
 
     Returns:
-        Tensor: the product, in the operands' dtype, with the shape
-        ``torch.matmul`` would give.
+        The product tensor in the operands' dtype, with the shape
+        ``torch.matmul`` gives.
 
     Raises:
-        ValueError: if the palette is empty or a palette argument's length is
-            not ``n``, if a carrier cannot hold an entry, if an entry the
-            result holds has more precision than a narrower storage dtype, if
-            ``carrier`` names no carrier or is narrower than the operands, if
-            ``carrier_rounding`` is neither ``RNE`` nor ``RO`` or an entry
-            exceeds the round-to-odd limits, or if the operands' leading
-            dimensions do not broadcast.
-        TypeError: if ``carrier`` is neither a ``torch.dtype`` nor ``None``.
-        RuntimeError: if ``fma_quant`` is false or ``accumulate_algorithm``
-            is not ``NAIVE`` (each a ``ValueError`` under
-            ``carrier_rounding=RO``), ``n`` is above 8, ``prec_idx`` has the
-            wrong shape or an entry outside ``[0, n)``, the inner dimensions do
-            not match, the operands differ in dtype or device, or an operand
-            requires grad under grad mode.
+        ValueError: If the palette is empty or has mismatched lengths, if a
+            carrier cannot hold an entry, or if an entry exceeds a narrower
+            storage dtype's precision. Also raised if ``carrier`` is invalid or
+            narrower than the operands, if ``carrier_rounding`` is invalid or
+            an entry exceeds round-to-odd limits, or if leading dimensions do
+            not broadcast.
+        TypeError: If ``carrier`` is neither a ``torch.dtype`` nor ``None``.
+        RuntimeError: If ``fma_quant`` is false or ``accumulate_algorithm`` is
+            not ``NAIVE`` (each a ``ValueError`` under ``carrier_rounding=RO``),
+            or if ``n > 8`` or ``prec_idx`` is invalid. Also raised if inner
+            dimensions mismatch, operands differ in dtype or device, or an
+            operand requires grad under grad mode.
 
     Warns:
-        FormatRangeWarning: if an entry's range exceeds the carrier's, or an
+        FormatRangeWarning: If an entry's range exceeds the carrier's, or if an
             entry has values a narrower storage dtype cannot represent.
 
     Example::

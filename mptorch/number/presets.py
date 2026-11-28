@@ -1,4 +1,4 @@
-"""The named formats of OCP MX v1.0 and NVIDIA's NVFP4, and :func:`bfp` for block floating point."""
+"""Presets for OCP MX v1.0, NVIDIA NVFP4, and block floating point (:func:`bfp`)."""
 
 from .binaryk import BinaryK
 from .block import BlockFormat
@@ -44,11 +44,22 @@ def bfp(bits: int, block_size: int = 16, *, block_rows: int = 1) -> BlockFormat:
     not multiplied.
 
     Args:
-        bits: the element's word length, including the sign bit: 2 to 16.
-        block_size: elements per block: a power of two in [2, 128], with
-            ``bits * block_size`` a multiple of 8.
-        block_rows: rows per tile; ``block_rows > 1`` shares one scale over a
-            ``block_rows x block_size`` tile.
+        bits: Element word length, including the sign bit (2 to 16).
+        block_size: Elements per block: a power of two in ``[2, 128]`` with
+            ``bits * block_size`` divisible by 8. Defaults to ``16``.
+        block_rows: Rows per scale tile; ``block_rows > 1`` shares one scale
+            over a ``block_rows x block_size`` tile. Defaults to ``1``.
+
+    Returns:
+        A :class:`BlockFormat` with symmetric signed fixed-point elements and
+        an ``E8M0`` shared scale.
+
+    Example::
+
+        >>> from mptorch import bfp
+        >>> fmt = bfp(8, block_size=32)
+        >>> fmt.elem_bits, fmt.block_size, fmt.elem_max
+        (8, 32, 1.984375)
     """
     return BlockFormat(
         FixedPoint(bits, bits - 2, symmetric=True), E8M0, block_size, block_rows=block_rows

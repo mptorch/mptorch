@@ -12,7 +12,7 @@
 // and FusedMac, gemm_accumulate.h), so a Mac built from Counted policies
 // counts every cast of every algorithm, and no algorithm changes for it. The
 // wrapper only reads the cast, and draws nothing, so a counted GEMM's result
-// is its twin's word for word, under SR too. An IdentityAdder is never
+// is bit-identical to its twin's, under SR too. An IdentityAdder is never
 // wrapped: it rounds to no format.
 //
 // Where the counts go:

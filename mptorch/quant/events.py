@@ -27,13 +27,13 @@ words (``csrc/common/event_counts.h``); a quantizer's casts are recounted
 here from its input and its rounded output, which is the same thing, since
 an elementwise cast sees nothing else.
 
-:class:`~mptorch.quant.simulate` with ``events=True`` counts a model's events
-by site, pass and role: each simulated product runs the counted twin of its
-GEMM op (``csrc/common/gemm_counted.h``), whose roles are ``mul`` (a split
-mac's products), ``acc`` (its sums, or a fused mac's one rounding) and
-``outer`` (BLOCK's and TREE's outer format), and each quantizer slot that
-holds a :class:`~mptorch.quant.Quant` is recounted, under its slot's name.
-The counts stay on the device until a report is made.
+:func:`~mptorch.quant.simulate` with ``events=True`` tallies numeric events
+by site, pass, and role (requires a build with ``MPTORCH_COUNTING=1``). Each
+simulated GEMM dispatches to its counted kernel twin with roles ``mul``
+(split-MAC products), ``acc`` (sums or fused steps), and ``outer`` (``BLOCK``
+and ``TREE`` outer totals). Every quantizer slot holding a
+:class:`~mptorch.quant.Quant` is counted under its slot name. Counts stay on
+the device until :meth:`~mptorch.quant.Simulation.events` reads them out.
 """
 
 from __future__ import annotations
@@ -301,13 +301,25 @@ class EventRow(NamedTuple):
 
 
 class EventReport:
-    """A model's numeric events, by site, pass and role (``simulate(...,
-    events=True)``'s :meth:`~mptorch.quant.simulate.events`).
+    """Numeric event report returned by :meth:`~mptorch.quant.Simulation.events`.
 
-    ``rows`` holds the counts, in the order the sites were made; ``not_counted``
-    the (module, kind, site, pass, role, reason) of each part of a simulated
-    site whose casts are not counted, a palette mac or a quantizer that is
-    not a ``Quant`` for instance. ``str()`` is a table.
+    Attributes:
+        rows: Tuple of :class:`EventRow` entries ordered by simulated site.
+        not_counted: Tuple of ``(module, kind, site, pass_name, role, reason)``
+            entries explaining any simulated site parts whose casts were not
+            counted (for example, a palette MAC or a custom callable quantizer).
+
+    Formatting an ``EventReport`` with ``str()`` renders a human-readable
+    summary table.
+
+    Example::
+
+        >>> from mptorch.quant import EventCounts, EventReport, EventRow
+        >>> row = EventRow("fc1", "linear", None, "fwd", "mul", "BinaryK(8, 4)",
+        ...                EventCounts(casts=64, inexact=12))
+        >>> report = EventReport((row,), ())
+        >>> report.by_format()["BinaryK(8, 4)"].inexact
+        12
     """
 
     def __init__(self, rows: tuple[EventRow, ...], not_counted: tuple[tuple, ...]):

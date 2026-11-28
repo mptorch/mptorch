@@ -9,10 +9,10 @@
 // dtype tag, the random-state draw and the launch context come from
 // gemm_host.h.
 //
-// Only {cpu,cuda,mps}/custom_conv_entry.cpp, gemm_cross_host.h and
-// meta_host.h include this header, so that the entry points of the other
-// GEMM ops, which include gemm_host.h, compile exactly as they would without
-// it.
+// Only {cpu,cuda,mps}/custom_conv_entry.cpp, gemm_cross_host.h,
+// fixedpoint_conv_host.h, gemm_counted_host.h and meta_host.h include this
+// header, so that the entry points of the non-conv GEMM ops, which include
+// gemm_host.h, compile without it.
 //
 // A conv op's schema is its GEMM twin's, with the operand pair and the
 // geometry in front of the format arguments:

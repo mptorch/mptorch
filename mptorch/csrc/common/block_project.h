@@ -21,8 +21,8 @@
 //
 // X_i / S is computed as block_pack's scaled_elem computes it, a product by
 // 2^-k for a power-of-two scale and a quotient otherwise, so that projecting
-// onto the scales block_pack chose gives block_pack's codes word for word,
-// SR included under the same seed. The one exception is a tile that
+// onto the scales block_pack chose produces codes bit-identical to
+// block_pack's, SR included under the same seed. The one exception is a tile
 // block_pack gave the scale format's NaN because it held a NaN its element
 // format had no code for: block_pack keeps the other elements' codes there,
 // and block_project writes code 0 for all of them, Z_i being NaN. Both

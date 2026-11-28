@@ -1,13 +1,11 @@
-"""The enums for rounding, saturation, subnormals and accumulation, the format domain,
-and a fixed-point sum's overflow.
+"""Enums for rounding, saturation, subnormals, accumulation, format domain, and overflow.
 
-:class:`RoundMode`, :class:`SaturationMode`, :class:`SubnormalsMode` and
-:class:`AccumulateAlgorithm` have the same names and integer values as the C++
-enums in ``csrc/common/modes.h``, because the kernels receive ``.value``: a
-change to one must be made to the other. :class:`Domain` exists only in
-Python: when a format object is built, it records the domain in its saturation
-mode (``base._resolve_domain``). :class:`Overflow` exists only in Python too: a
-fixed-point mac passes it to its op as a flag.
+:class:`RoundMode`, :class:`SaturationMode`, :class:`SubnormalsMode`, and
+:class:`AccumulateAlgorithm` mirror the C++ enums in ``csrc/common/modes.h``
+by name and integer value. Because kernels receive ``.value``, changes must be
+made in both places. :class:`Domain` and :class:`Overflow` exist only in
+Python: format objects fold ``Domain`` into their :class:`SaturationMode`, and
+fixed-point MACs pass ``Overflow`` as a boolean flag.
 """
 
 from enum import Enum
@@ -99,19 +97,18 @@ class Domain(Enum):
 
 
 class Overflow(Enum):
-    """What a fixed-point mac's running sum does past its format's range.
+    """Behavior when a fixed-point MAC's running sum exceeds its format's range.
 
-    A fixed-point word has no code for infinity, so a sum past the range
-    either stops at the end on its side, as every fixed-point rounding in
-    mptorch does, or wraps around modulo ``2**wl``, as two's complement and
-    unsigned integer hardware does. Only the accumulate format of a
-    fixed-point :class:`~mptorch.quant.SplitMac` or
-    :class:`~mptorch.quant.FusedMac` takes ``WRAP``; the product's rounding
-    always saturates, and so does an infinite product.
+    Because a fixed-point word has no encoding for infinity, an overflowing
+    sum either saturates at the range boundary or wraps around modulo
+    ``2**wl`` (as two's-complement and unsigned integer hardware do). Only the
+    accumulate format of a fixed-point :class:`~mptorch.quant.SplitMac` or
+    :class:`~mptorch.quant.FusedMac` accepts ``WRAP``. Product rounding and
+    infinite inputs always saturate.
 
-    With ``WRAP``, a sum keeps the exact sum's residue: the result is right
-    whenever the final sum fits the format, however the partial sums
-    overflowed on the way. A symmetric format has no modulus and refuses it.
+    With ``WRAP``, intermediate overflows do not corrupt the final result as
+    long as the exact total fits in the accumulate format. Symmetric formats
+    have no wrap-around modulus and reject ``WRAP``.
 
     Example::
 
@@ -290,18 +287,16 @@ class AccumulateAlgorithm(Enum):
       smallest first. ``TREE`` needs each product as a separate term, so a
       fused multiply-add cannot use it.
 
-    Under :attr:`RoundMode.SR`, every rounding to a format draws one random
-    number, in the order the formulas above are written. The kernels never
-    pad ``K`` with zero products, so a result does not depend on how a
-    backend splits ``K`` into tiles: the CPU, CUDA and MPS kernels give
+    Under :attr:`RoundMode.SR`, every rounding draws one random number in the
+    order written above. Kernels never pad ``K`` with zero products, so
+    results do not depend on backend tiling. CPU, CUDA, and MPS produce
     bit-identical results in every deterministic rounding mode, except that
-    the Apple GPU (MPS) flushes binary32 subnormals to zero in the arithmetic
-    between roundings. Under SR an MPS result also equals the CPU's, since
-    both draw their random bits from the CPU generator. ``KAHAN``, ``BLOCK``
-    and ``TREE`` are available for the single-format and cross-family GEMMs,
-    the convolutions and the block GEMM, in both carriers (only binary32 on
-    MPS, which has no float64). A palette (a format per output element)
-    supports only ``NAIVE``.
+    Apple GPU (MPS) hardware flushes binary32 subnormals to zero between
+    roundings. Under SR, MPS matches CPU because both draw from the CPU PRNG.
+
+    ``KAHAN``, ``BLOCK``, and ``TREE`` work for single-format and cross-family
+    GEMMs, convolutions, and block GEMMs in both carriers (binary32 only on
+    MPS, which lacks ``float64``). Palette GEMMs support only ``NAIVE``.
 
     Example::
 

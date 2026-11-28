@@ -1,3 +1,8 @@
+// CUDA elementwise fixed-point quantizers (fixedpoint_quantize_cuda and its
+// in-place twin fixedpoint_quantize_cuda_): dispatches over storage dtype and
+// rounding mode using common/cast_fixedpoint.h, 16-byte vectorized loads
+// (vector_load.h), and per-element Philox streams under stochastic rounding.
+
 #include "../common/cast_fixedpoint.h"
 #include "../common/stochastic_host.h"
 #include "../common/dispatch.h"

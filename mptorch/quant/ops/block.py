@@ -2,34 +2,31 @@
 
 A block format (:class:`mptorch.BlockFormat`, such as OCP MX or NVFP4) stores
 a tensor as narrow element codes in blocks of ``block_size`` consecutive
-elements along one axis, the *packed* axis, and each block shares one scale.
-This module holds the plain functions that call the six block ops, one
-function per op and every op argument spelled out:
+elements along one *packed* axis, with each block sharing a single scale. This
+module holds the plain functions for the six block ops, with every argument
+spelled out:
 
-* :func:`block_pack` rounds a tensor to the format and stores the result as
-  a :class:`BlockPacked` of ``uint8`` codes and scales;
-* :func:`block_unpack` decodes a :class:`BlockPacked` back into a tensor;
-* :func:`block_quantize` does both at once and returns the decoded values
-  without building the packed tensor, and :func:`block_quantize_` writes
-  them over its input;
-* :func:`block_project` stores a tensor under scales the caller gives, as
-  IEEE P3109's BlockProject does, instead of the ones the format's rule
-  would choose;
-* :func:`block_matmul` multiplies two :class:`BlockPacked` operands. The GEMM
-  decodes the codes as it loads them and computes in the dot-product
-  arithmetic it is given.
+* :func:`block_pack` rounds a tensor to the format and stores the result as a
+  :class:`BlockPacked` of ``uint8`` codes and scales.
+* :func:`block_unpack` decodes a :class:`BlockPacked` back into a tensor.
+* :func:`block_quantize` combines both steps and returns decoded values without
+  building the packed tensor; :func:`block_quantize_` overwrites its input.
+* :func:`block_project` stores a tensor under caller-supplied scales, matching
+  IEEE P3109's BlockProject, instead of computing scales from the format's rule.
+* :func:`block_matmul` multiplies two :class:`BlockPacked` operands, decoding
+  codes as it loads them in the requested dot-product arithmetic.
 
-The same operations as reusable values are :class:`mptorch.quant.BlockQuant`
-and :class:`mptorch.quant.BlockMac`, and the factories that configure a layer
-with them are :func:`mptorch.quant.block_matmul_formats` and
+Reusable format wrappers live in :class:`mptorch.quant.BlockQuant` and
+:class:`mptorch.quant.BlockMac`. Layer factories live in
+:func:`mptorch.quant.block_matmul_formats` and
 :func:`mptorch.quant.block_gemm_formats`.
 
-The kernels round in the *carrier*, the binary float the arithmetic runs in:
-binary64 for a float64 tensor or under ``carrier=torch.float64`` (a narrower
-tensor is then widened first, and the result narrowed back with a single
-rounding), and binary32 otherwise. A :class:`BlockPacked` records the carrier
-it was packed in, and unpacking or multiplying it runs in that carrier or a
-wider one. On MPS, which has no float64, binary32 is the only carrier.
+Kernels round in the *carrier*, the binary float type the arithmetic runs in.
+It is binary64 for float64 tensors or under ``carrier=torch.float64`` (narrower
+tensors are widened first and narrowed back with a single rounding), and
+binary32 otherwise. A :class:`BlockPacked` records the carrier it was packed
+in, and unpacking or multiplying runs in that carrier or a wider one. On MPS,
+which lacks float64, binary32 is the only carrier.
 """
 
 from dataclasses import dataclass
@@ -376,7 +373,15 @@ class BlockPacked:
         )
 
     def to(self, device: torch.device | str) -> BlockPacked:
-        """The same codes on ``device``."""
+        """Return a copy of the packed codes and scales on ``device``.
+
+        Args:
+            device: Target device for the packed ``data`` and ``scales``
+                tensors.
+
+        Returns:
+            A new :class:`BlockPacked` whose tensors reside on ``device``.
+        """
         return BlockPacked(
             self.data.to(device),
             self.scales.to(device),
@@ -389,7 +394,15 @@ class BlockPacked:
         )
 
     def unpack(self, dtype: torch.dtype | None = None) -> torch.Tensor:
-        """:func:`block_unpack` of this tensor."""
+        """Decode this packed tensor with :func:`block_unpack`.
+
+        Args:
+            dtype: Target storage dtype. Default: ``None`` (uses
+                ``self.dtype``).
+
+        Returns:
+            Decoded tensor of shape ``self.shape``.
+        """
         return block_unpack(self, dtype=dtype)
 
 
@@ -417,49 +430,50 @@ def block_pack(
     """Round ``x`` to a block format along ``axis`` and store it packed.
 
     Each run of ``fmt.block_size`` consecutive elements along ``axis`` shares
-    one scale. With ``fmt.block_rows > 1`` the block also spans that many rows
-    along the axis before ``axis``. The scale is chosen from the block's
-    values as :class:`mptorch.BlockFormat` describes. Each element is then
-    divided by the scale and rounded to the element format, in the rounding
-    mode ``rounding``. The result stores the codes, ``elem_bits`` bits per
-    element (a quarter of float32's size for an 8-bit element, an eighth for
-    a 4-bit one), plus one byte per scale; :class:`BlockPacked` describes the
-    layout. A transposed view, or a tensor packed along any ``axis``, is
-    packed without a copy, because the kernel reads ``x`` through its strides
-    (a tensor of rank 4 or more may need a copy to merge its leading
-    dimensions).
+    one scale. With ``fmt.block_rows > 1``, each block also spans that many
+    rows along the preceding axis. The scale is chosen from the block's values
+    as described in :class:`mptorch.BlockFormat`. Each element is then divided
+    by the scale and rounded to the element format using ``rounding``.
 
-    Under ``RoundMode.SR`` an element's random bits are selected by its index
-    in the packed orientation (the tensor with ``axis`` moved last), so
-    :func:`block_quantize` with the same generator state draws the same bits.
+    The result stores ``elem_bits`` bits per element (a quarter of float32's
+    size for 8-bit elements, an eighth for 4-bit) plus one byte per scale; see
+    :class:`BlockPacked` for the layout. Transposed views and arbitrary packing
+    axes are packed without copying because the kernel reads ``x`` through its
+    strides. Tensors of rank 4 or higher may need a copy to merge leading
+    dimensions.
+
+    Under ``RoundMode.SR``, each element's random bits are selected by its
+    index in the packed orientation (with ``axis`` moved last). As a result,
+    :func:`block_quantize` with the same generator state draws identical bits.
 
     Args:
-        x (Tensor): float32, float64, float16 or bfloat16, of any rank.
-        fmt (BlockFormat): the format.
-        axis (int): the axis to pack along. Default: ``-1``
-        rounding (RoundMode): the rounding mode for the elements. The scale is
-            always chosen by the format's own rule. Default: ``RoundMode.RNE``
-        tensor_scale (float, optional): the per-tensor scale of a format whose
-            block scale has a mantissa (NVFP4). ``None`` computes
-            ``max(|x|) / (elem_max * top_scale)``, which reads ``x`` once
-            more and, on a GPU, waits for it to be ready. Default: ``None``
-        carrier (torch.dtype, optional): the float type the rounding computes
-            in. ``torch.float64`` packs any ``x`` in binary64, widening a
-            narrower one first (the default tensor scale is then a float64
-            quotient), and ``torch.float32`` names binary32, which is refused
-            for a float64 ``x``. Default: ``None``, which follows ``x``:
-            binary64 for float64, binary32 otherwise.
+        x: Input tensor of any rank >= 1; float32, float64, float16, or
+            bfloat16.
+        fmt: Block format to pack into.
+        axis: Axis to pack along. Default: ``-1``.
+        rounding: Rounding mode for the elements. Scales are always chosen by
+            the format's own rule. Default: ``RoundMode.RNE``.
+        tensor_scale: Per-tensor scale for a format whose block scale has a
+            mantissa (such as NVFP4). When ``None``, computes
+            ``max(|x|) / (elem_max * top_scale)``, which reads ``x`` once more
+            and synchronizes on a GPU. Default: ``None``.
+        carrier: Carrier float dtype for rounding. ``torch.float64`` packs any
+            ``x`` in binary64, widening narrower inputs first (the default
+            tensor scale is then a float64 quotient). ``torch.float32`` names
+            binary32 and is refused for float64 inputs. Default: ``None``
+            (binary64 for float64, binary32 otherwise).
 
     Returns:
-        BlockPacked: the codes, the scales and the information needed to
-        decode them.
+        A :class:`BlockPacked` holding the packed codes, scales, and metadata
+        needed to decode them.
 
     Raises:
-        ValueError: for a format the carrier cannot hold
-            (:func:`mptorch.number.check_block_carrier`), ``carrier=torch.float32``
-            on a float64 ``x``, a ``tensor_scale`` given to a format without
-            one, or a 0-d ``x``.
-        RuntimeError: for a tensor that requires grad, under grad mode.
+        ValueError: If the carrier cannot hold the format
+            (:func:`mptorch.number.check_block_carrier`), if
+            ``carrier=torch.float32`` is passed for a float64 ``x``, if
+            ``tensor_scale`` is given to a format without one, or if ``x`` is
+            0-D.
+        RuntimeError: If ``x`` requires grad under grad mode.
 
     Example::
 
@@ -494,32 +508,31 @@ def block_unpack(
 ) -> torch.Tensor:
     """Decode a :class:`BlockPacked` into a tensor of its logical shape.
 
-    Each element is its code's value times its block's scale (times the
-    tensor scale, if any), computed as one product in the carrier and stored
-    in ``dtype``, the *storage dtype*. The carrier is the one ``p`` was packed
-    in, or binary64 when ``dtype`` is float64 or under
-    ``carrier=torch.float64``. When the storage dtype is narrower than the
-    carrier, storing rounds the product a second time wherever the storage
-    dtype cannot represent it, and :class:`mptorch.FormatRangeWarning` says
-    so. That second rounding happens once, even from binary64, since a
-    binary64 product is narrowed by ``narrow_float64`` rather than through
-    float32. ``block_unpack(block_pack(x, fmt, axis))`` equals
-    ``block_quantize(x, fmt, axis)`` element for element, under the same
-    generator state.
+    Each element is decoded as its code value times its block scale (and times
+    the tensor scale, if present). The product is computed in the carrier and
+    stored in ``dtype``, the *storage dtype*. The carrier is ``p.carrier``, or
+    binary64 when ``dtype`` is float64 or ``carrier=torch.float64``.
+
+    When the storage dtype is narrower than the carrier, storing rounds the
+    product a second time wherever the storage dtype cannot represent it,
+    emitting :class:`mptorch.FormatRangeWarning`. That narrowing happens in a
+    single rounding even from binary64, via ``narrow_float64`` rather than
+    through float32. Under the same generator state,
+    ``block_unpack(block_pack(x, fmt, axis))`` is bit-identical to
+    ``block_quantize(x, fmt, axis)``.
 
     Args:
-        p (BlockPacked): the packed tensor.
-        dtype (torch.dtype, optional): the storage dtype: float32, float64,
-            float16 or bfloat16. Default: ``None``, the dtype ``p`` was packed
-            from.
-        carrier (torch.dtype, optional): ``torch.float64`` decodes in
-            binary64. ``torch.float32`` is refused for a ``p`` packed in
-            binary64 and for a float64 ``dtype``. Default: ``None``, ``p``'s
-            carrier, or binary64 for a float64 ``dtype``.
+        p: Packed tensor to decode.
+        dtype: Storage dtype: float32, float64, float16, or bfloat16.
+            Default: ``None`` (uses ``p.dtype``).
+        carrier: Carrier dtype for decoding. ``torch.float64`` decodes in
+            binary64. ``torch.float32`` is refused if ``p`` was packed in
+            binary64 or if ``dtype`` is float64. Default: ``None`` (uses
+            ``p.carrier``, or binary64 for a float64 ``dtype``).
 
     Returns:
-        Tensor: the decoded values, of shape ``p.shape`` (a view of the
-        decoded storage with the packed axis moved back into place).
+        Decoded tensor of shape ``p.shape`` (a view of the decoded storage with
+        the packed axis moved back into place).
 
     Example::
 
@@ -629,15 +642,28 @@ def block_quantize(
 ) -> torch.Tensor:
     """Round ``x`` to a block format along ``axis`` and return the decoded values.
 
-    This does :func:`block_pack` and then :func:`block_unpack` in one op,
-    without building the packed tensor. It is the *fake quantizer* (a
-    function that returns quantized values in the input's dtype) that a
-    ``*_quant`` slot of a layer's formats takes, and
-    :class:`mptorch.quant.BlockQuant` is the same operation as a reusable
-    value. The arguments are those of :func:`block_pack`, and the result has
-    ``x``'s shape and dtype. The function is not
-    differentiable: wrap it in :class:`mptorch.quant.Quantizer` to give it a
-    straight-through gradient.
+    This combines :func:`block_pack` and :func:`block_unpack` in one op without
+    materializing the packed tensor. It serves as the *fake quantizer* accepted
+    by ``*_quant`` slots in layer format configs; :class:`mptorch.quant.BlockQuant`
+    wraps the same operation as a reusable value.
+
+    The function is not differentiable. Wrap it in
+    :class:`mptorch.quant.Quantizer` for a straight-through gradient.
+
+    Args:
+        x: Input tensor of any rank >= 1; float32, float64, float16, or
+            bfloat16.
+        fmt: Block format to quantize to.
+        axis: Axis to quantize along. Default: ``-1``.
+        rounding: Rounding mode for the elements (see :func:`block_pack`).
+            Default: ``RoundMode.RNE``.
+        tensor_scale: Per-tensor scale for cast-scale formats (see
+            :func:`block_pack`). Default: ``None``.
+        carrier: Carrier float dtype for rounding (see :func:`block_pack`).
+            Default: ``None``.
+
+    Returns:
+        A new tensor of ``x``'s shape and dtype holding the quantized values.
 
     Example::
 
@@ -661,15 +687,31 @@ def block_quantize_(
 ) -> torch.Tensor:
     """:func:`block_quantize`, written over ``x`` in place; returns ``x``.
 
-    Use it for a tensor the caller owns, such as a weight quantized once when
-    it is loaded. Never use it in a ``*_quant`` slot, because a layer's input
-    belongs to the autograd graph of whatever produced it. ``x`` must be
-    dense: its elements may not overlap or leave gaps in memory (a permuted
-    contiguous tensor is fine, a strided slice such as ``x[:, ::2]`` is not).
-    A tensor of rank 4 or more must also be able to merge its leading
-    dimensions as a view once ``axis`` is moved last. The out-of-place op has
-    neither restriction. The result equals that of :func:`block_quantize` bit
-    for bit.
+    Use this for a tensor the caller owns, such as a weight quantized once at
+    load time. Never use it in a ``*_quant`` slot, because a layer's input
+    belongs to the autograd graph of whatever produced it.
+
+    ``x`` must be dense, with no overlapping elements or memory gaps (a
+    permuted contiguous tensor is allowed, but a strided slice such as
+    ``x[:, ::2]`` is not). A tensor of rank 4 or higher must also allow merging
+    its leading dimensions as a view once ``axis`` is moved last. The
+    out-of-place op has neither restriction. The result is bit-identical to
+    :func:`block_quantize`.
+
+    Args:
+        x: Dense tensor to quantize and overwrite; float32, float64, float16,
+            or bfloat16.
+        fmt: Block format to quantize to (see :func:`block_pack`).
+        axis: Axis to quantize along. Default: ``-1``.
+        rounding: Rounding mode for the elements (see :func:`block_pack`).
+            Default: ``RoundMode.RNE``.
+        tensor_scale: Per-tensor scale for cast-scale formats (see
+            :func:`block_pack`). Default: ``None``.
+        carrier: ``None`` or the carrier ``x`` already uses (widening in place
+            is refused). Default: ``None``.
+
+    Returns:
+        ``x`` itself, overwritten with the quantized values.
 
     Example::
 
@@ -695,61 +737,62 @@ def block_project(
 ) -> BlockPacked:
     """Store ``x`` in a block format under the scale codes ``scales``: IEEE P3109's BlockProject.
 
-    :func:`block_pack` chooses each block's scale by the format's rule;
-    this function takes them as given, one code per block (or tile) in the
-    layout of :attr:`BlockPacked.scales`. With ``S`` the value a block's
-    code decodes to (times the tensor scale, for a cast scale), each element
-    ``X`` of the block becomes ``Z``, the first case that applies:
+    While :func:`block_pack` chooses each block's scale by the format's rule,
+    this function takes caller-supplied scale codes—one per block or tile in
+    the layout of :attr:`BlockPacked.scales`. Let ``S`` be a block's decoded
+    scale (multiplied by the tensor scale for cast scales). Each element ``X``
+    in the block maps to ``Z`` by the first matching rule:
 
     - NaN, if ``S`` or ``X`` is NaN;
-    - 0, if ``S`` is 0 (an infinite ``X`` included);
-    - ``X / S`` otherwise,
+    - 0, if ``S`` is 0 (including when ``X`` is infinite);
+    - ``X / S`` otherwise.
 
-    and ``Z`` is rounded once, as :func:`block_pack` rounds an element: in
-    the rounding mode ``rounding``, saturating to the element format's
-    largest value. A power-of-two scale has no zero, and no scale format
-    here has an infinity, which P3109's fourth case is for. Projecting onto
-    the scales :func:`block_pack` chose returns its codes word for word,
-    stochastic rounding included under the same generator state, except in a
-    block that :func:`block_pack` marked with the scale format's NaN because
-    it held a NaN its element format has no code for. There this function
-    writes code 0 for every element, where :func:`block_pack` keeps their
-    codes, and both decode to NaN.
+    ``Z`` is then rounded once in mode ``rounding``, saturating to the element
+    format's largest value, matching :func:`block_pack`. Power-of-two scales
+    have no zero, and no supported scale format has an infinity (IEEE P3109's
+    fourth case).
 
-    A NaN element whose block's scale is not NaN needs the element format's
-    NaN code, which some formats lack (E2M1, E2M3 and E3M2, so MXFP4,
-    MXFP6 and NVFP4). For those, the kernel reports such an element, and
-    this function raises. Finding out waits for the kernel on a GPU, so a
-    call in such a format synchronizes with the device. A format without a
-    scale stores a NaN as its largest value, as :func:`block_pack` does.
+    Projecting onto scales chosen by :func:`block_pack` produces bit-identical
+    codes, including under stochastic rounding with the same generator state.
+    The only exception is a block that :func:`block_pack` marked with a NaN
+    scale because it held a NaN without an element NaN code. In that block,
+    this function writes code 0 for every element while :func:`block_pack`
+    keeps their codes, and both decode to NaN.
 
-    The result keeps a reference to ``scales`` as its own, and records the
-    tensor scale.
+    A NaN element under a non-NaN block scale requires an element NaN code,
+    which E2M1, E2M3, and E3M2 (MXFP4, MXFP6, NVFP4) lack. In those formats,
+    the kernel reports the unrepresentable NaN and this function raises; on a
+    GPU, checking this synchronizes with the device. Formats without a scale
+    store NaN as their largest value, matching :func:`block_pack`.
+
+    The returned :class:`BlockPacked` keeps a reference to ``scales`` and
+    records the tensor scale.
 
     Args:
-        x (Tensor): float32, float64, float16 or bfloat16, of any rank.
-        fmt (BlockFormat): the format.
-        scales (Tensor): the scale codes, ``uint8`` on ``x``'s device,
-            shaped as ``block_pack(x, fmt, axis).scales`` is. A format
-            without a scale takes a tensor with zero columns there.
-        axis (int): the axis to pack along. Default: ``-1``
-        rounding (RoundMode): the rounding mode for the elements. Default:
-            ``RoundMode.RNE``
-        tensor_scale (float, optional): the per-tensor scale of a format whose
-            block scale has a mantissa (NVFP4), which the scale codes are
-            decoded with. ``None`` computes :func:`block_pack`'s default from
-            ``x``. Default: ``None``
-        carrier (torch.dtype, optional): as for :func:`block_pack`.
-            Default: ``None``
+        x: Input tensor of any rank >= 1; float32, float64, float16, or
+            bfloat16.
+        fmt: Block format to project into.
+        scales: Scale codes as a ``uint8`` tensor on ``x``'s device, shaped
+            like ``block_pack(x, fmt, axis).scales``. A format without a scale
+            takes a tensor with zero columns.
+        axis: Axis to pack along. Default: ``-1``.
+        rounding: Rounding mode for the elements. Default: ``RoundMode.RNE``.
+        tensor_scale: Per-tensor scale for cast-scale formats (such as NVFP4)
+            used to decode ``scales``. When ``None``, computes the default
+            tensor scale from ``x`` as in :func:`block_pack`. Default:
+            ``None``.
+        carrier: Carrier float dtype, as for :func:`block_pack`. Default:
+            ``None``.
 
     Returns:
-        BlockPacked: the codes, with ``scales`` as their scales.
+        A :class:`BlockPacked` holding the projected codes with ``scales`` as
+        its scales.
 
     Raises:
-        ValueError: as :func:`block_pack` does.
-        RuntimeError: for scale codes of the wrong dtype, device or shape,
-            for a NaN element the format cannot store, as described above, and
-            for a tensor that requires grad, under grad mode.
+        ValueError: As for :func:`block_pack`.
+        RuntimeError: For scale codes with the wrong dtype, device, or shape;
+            for a NaN element the format cannot store; or for a tensor that
+            requires grad under grad mode.
 
     Example::
 
@@ -1090,61 +1133,62 @@ def block_matmul(
 ) -> torch.Tensor:
     """Multiply two block-format tensors: ``a @ b`` of their logical values.
 
-    ``a`` is logically ``[..., M, K]`` and ``b`` is ``[..., K, N]``. The
-    kernel decodes each element as it loads it (its value times its block's
-    scale, as :func:`block_unpack` would) and computes in the carrier:
-    binary64 under ``carrier=torch.float64`` or when either operand was
-    packed in binary64 (from a float64 tensor, or with that carrier), and
-    binary32 otherwise. With a split multiply-accumulate (``fused=False``),
-    each product is rounded to the carrier and the running sum to ``acc``.
-    With a fused one, each fused multiply-add is rounded to ``acc``.
-    ``acc=None`` leaves the sum in the carrier.
+    ``a`` is logically ``[..., M, K]`` and ``b`` is ``[..., K, N]``. As the
+    kernel loads each element, it decodes the value times its block scale (as
+    :func:`block_unpack` does). Arithmetic runs in binary64 when
+    ``carrier=torch.float64`` or when either operand was packed in binary64,
+    and in binary32 otherwise.
 
-    The kernel reads each operand along K. An operand may be packed along its
-    K (``a`` along its last axis, ``b`` along its second-to-last) or along its
-    other trailing dimension, which the kernel then reads transposed. One
-    packed weight therefore serves both ``x @ w.T`` and ``g @ w``, and
-    :attr:`BlockPacked.mT` gives the transpose without a copy. The two
-    operands may have different formats. Their leading dimensions must be
-    equal, or absent from one of them. The function is not differentiable:
-    for a gradient, use :func:`mptorch.quant.qmatmul` with a
-    :class:`mptorch.quant.BlockMac`.
+    With a split multiply-accumulate (``fused=False``), each product rounds to
+    the carrier and the running sum rounds to ``acc``. With a fused step
+    (``fused=True``), each fused multiply-add rounds to ``acc``. Passing
+    ``acc=None`` leaves the sum unrounded in the carrier.
 
-    A format with a per-tensor scale (NVFP4's E4M3 scale, or a superfp scale)
-    decodes each element by default as its value times its block's scale times
-    the tensor scale, inside the dot-product loop.
-    ``tensor_scale_epilogue=True`` does what NVIDIA's NVFP4 GEMMs do instead:
-    the loop sees only the elements times their block scales, and the result
-    is multiplied once, at the end, by the product of the two tensor scales,
-    rounded to the carrier. The two agree in exact arithmetic but round
-    differently. With the epilogue, the accumulate format sees products that
-    the tensor scales have not yet scaled, so its range must cover them.
+    The kernel reads each operand along ``K``. An operand may be packed along
+    ``K`` (``a`` along its last axis, ``b`` along its second-to-last) or along
+    its other trailing dimension, which is read transposed. One packed weight
+    therefore serves both ``x @ w.T`` and ``g @ w``, and :attr:`BlockPacked.mT`
+    transposes without copying.
+
+    The two operands may use different formats. Their leading dimensions must
+    be equal or absent from one operand. This function is not differentiable;
+    use :func:`mptorch.quant.qmatmul` with :class:`mptorch.quant.BlockMac` for
+    gradients.
+
+    For formats with a per-tensor scale (NVFP4's E4M3 scale or a superfp
+    scale), each element is decoded by default using both its block scale and
+    tensor scale inside the dot-product loop. Setting
+    ``tensor_scale_epilogue=True`` matches NVIDIA's NVFP4 GEMMs instead: the
+    loop applies only block scales, and the result is multiplied once at the
+    end by the product of the two tensor scales, rounded to the carrier. The
+    two modes agree in exact arithmetic but round differently; with the
+    epilogue, ``acc`` must cover the range of unscaled products.
 
     Args:
-        a (BlockPacked): the left operand.
-        b (BlockPacked): the right operand.
-        acc (BinaryK, optional): the accumulate format. Default: ``None``
-        fused (bool): round once per step (a fused multiply-add) instead of
-            twice. Default: ``False``
-        rounding (RoundMode): the rounding mode for ``acc`` and ``outer``.
-            Default: ``RoundMode.RNE``
-        accumulate_algorithm (AccumulateAlgorithm): as for
+        a: Left packed operand.
+        b: Right packed operand.
+        acc: Accumulate format. Default: ``None``.
+        fused: Round once per step (fused multiply-add) instead of twice.
+            Default: ``False``.
+        rounding: Rounding mode for ``acc`` and ``outer``. Default:
+            ``RoundMode.RNE``.
+        accumulate_algorithm: Summation algorithm, as for
             :class:`mptorch.quant.SplitMac`. Default:
-            ``AccumulateAlgorithm.NAIVE``
-        block_size (int, optional): the block size of ``BLOCK`` and ``TREE``.
-            Default: ``None``
-        outer (BinaryK, optional): the outer format of ``BLOCK`` and
-            ``TREE``, which sums the block sums. Default: ``None``
-        carrier (torch.dtype, optional): ``torch.float64`` multiplies in
-            binary64. ``torch.float32`` is refused when an operand was packed
-            in binary64. Default: ``None``, the operands' carrier.
-        tensor_scale_epilogue (bool): apply the operands' tensor scales to
-            the result instead of while decoding. It has no effect on formats
-            without a tensor scale (those with an E8M0 scale). Default:
-            ``False``
+            ``AccumulateAlgorithm.NAIVE``.
+        block_size: Block size for ``BLOCK`` and ``TREE`` accumulation.
+            Default: ``None``.
+        outer: Outer format for ``BLOCK`` and ``TREE``, which sums the block
+            sums. Default: ``None``.
+        carrier: Carrier dtype. ``torch.float64`` multiplies in binary64.
+            ``torch.float32`` is refused when either operand was packed in
+            binary64. Default: ``None`` (uses the operands' carrier).
+        tensor_scale_epilogue: Apply the operands' tensor scales to the result
+            instead of during decoding. Has no effect on formats without a
+            tensor scale (such as E8M0-scaled formats). Default: ``False``.
 
     Returns:
-        Tensor: ``[..., M, N]``, float32 in binary32 and float64 in binary64.
+        Result tensor of shape ``[..., M, N]``, with dtype float32 in binary32
+        and float64 in binary64.
 
     Example::
 

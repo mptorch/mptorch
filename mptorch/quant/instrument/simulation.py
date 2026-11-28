@@ -1,72 +1,58 @@
-"""Simulating a model's arithmetic while it runs, without converting it: ``simulate``.
+"""Simulating a model's arithmetic while it runs, without converting it: :func:`simulate`.
 
-:func:`~mptorch.quant.convert_` gives mptorch's arithmetic to the layers of a
-registered class, by switching their class. Many of a model's products are
-not such layers: eager attention multiplies two activations with
-``torch.matmul``, GPT-2's ``Conv1D`` calls ``torch.addmm``, and swin calls
-``F.linear`` on its ``qkv`` layer's weight without calling the layer.
-:class:`simulate` reaches those too. While it is active, a torch function
-mode intercepts the model's calls, and each product the recipe gives formats
-to runs through the same autograd Function a converted layer runs, with the
-same formats, so both give the same words on what both cover.
+:func:`~mptorch.quant.convert_` gives MPTorch arithmetic to layers of registered classes by
+switching their class. Many products in a model are not registered modules: eager attention
+multiplies activations with ``torch.matmul``, GPT-2's ``Conv1D`` calls ``torch.addmm``, and
+Swin calls ``F.linear`` directly on its ``qkv`` weight. :func:`simulate` (returning a
+:class:`Simulation` context manager) reaches those calls too. While active, a torch function
+mode intercepts model calls and routes each configured product through the same autograd
+``Function`` and formats as a converted layer, producing bit-identical results on everything
+both mechanisms cover.
 
-Which formats a call gets comes from the recipe, resolved under the
-innermost module running (forward hooks on the model's modules keep a stack
-of their names), and from the kind of product:
+Formats for each call come from the recipe, resolved under the innermost running module
+(tracked via forward hooks) and the kind of operation:
 
-* ``linear``: ``F.linear``, and a ``torch.addmm`` or ``torch.matmul`` whose
-  right operand is one of the model's Parameters. It is resolved under the
-  innermost module if that module owns the Parameter (a tied ``lm_head``
-  does), and otherwise under the module that does (swin's ``qkv``).
-* ``conv``: ``F.conv1d/2d/3d``, resolved as ``linear`` is.
-* ``nn.MultiheadAttention``'s ``F.multi_head_attention_forward``: its
-  projections take the ``linear`` kind's formats of their weights' owners,
-  and its core the ``attention`` kind's, as a converted
-  :class:`~mptorch.quant.QMultiheadAttention` takes them. Without an
-  ``attention`` kind in the recipe the core is PyTorch's, and reported. (The
-  mode keeps the module off its fast path, compiled code included.)
-* ``matmul``: a product of two activations (anything but a Parameter itself:
-  a view of one, ``W.T``, counts as an activation). It is resolved under the
-  innermost module, at a *site*: ``"matmul#0"`` for that module's first
-  such product in a forward pass, ``"matmul#1"`` for its second, and so on,
-  which a :class:`~mptorch.quant.Rule`'s ``site`` names.
+* ``linear``: ``F.linear``, plus ``torch.addmm`` or ``torch.matmul`` whose right operand is a
+  model parameter. It resolves under the innermost module if that module owns the parameter (as
+  for a tied ``lm_head``), and otherwise under the owning module (as for Swin's ``qkv``).
+* ``conv``: ``F.conv1d/2d/3d``, resolved in the same way as ``linear``.
+* ``F.multi_head_attention_forward`` (used by ``nn.MultiheadAttention``): projections use the
+  ``linear`` formats of their weight owners, and the core uses the ``attention`` kind, matching
+  a converted :class:`~mptorch.quant.QMultiheadAttention`. Without an ``attention`` rule, the
+  core stays in PyTorch and is reported; the mode keeps the module off its fast path (including
+  compiled code).
+* ``matmul``: a product of two activations (any non-parameter tensor; a view such as ``W.T``
+  counts as an activation). It resolves under the innermost module at a *site*: ``"matmul#0"``
+  for the first such product in a forward pass, ``"matmul#1"`` for the second, and so on,
+  matched by the ``site`` field of :class:`~mptorch.quant.Rule`.
 
-The kinds past the GEMMs are reached only when a rule of the recipe names
-them, so a recipe for the GEMMs pays nothing for them and reports nothing
-about them:
+Non-GEMM kinds are intercepted only when a recipe rule names them, so GEMM-only recipes pay no
+overhead and report nothing for them:
 
-* ``activation``: ``F.gelu``, ``F.silu``, ``F.hardswish``, ``F.hardsigmoid``,
-  ``F.relu``, ``torch.sigmoid`` and ``torch.tanh`` (and their ``torch.`` and
-  ``Tensor.`` spellings), under the innermost module. A call with
-  ``inplace=True`` computes out of place, as the mptorch activation modules
-  do, since a rounded result is a new tensor; the ``Tensor.relu_`` kind of
-  in-place method passes through.
-* ``elementwise``: additions, subtractions, products and quotients (``+``,
-  ``-``, ``*``, ``/``, ``torch.add`` and the others), square roots,
-  reciprocal square roots, exponentials and powers with a number exponent,
-  under the innermost module. Their in-place forms pass through, and so does
-  a call with no float tensor operand (index arithmetic), unrecorded.
-* ``embedding``: ``F.embedding``, resolved under its weight's owner, as
-  ``linear`` is.
-* ``softmax``: ``F.softmax``, ``torch.softmax`` and ``Tensor.softmax``, with
-  their ``dtype``, under the innermost module.
-* ``norm``: ``F.layer_norm``, ``F.rms_norm``, ``F.group_norm`` and
-  ``F.batch_norm``, resolved under the owner of their weight, as ``linear``
-  is (the innermost module, without one). A norm a model writes out of
-  elementwise ops is reached as a whole when its class is registered with
-  the forward it simulates (``register(cls, kind="norm", forward=...)``):
-  the module's own calls pass through, and that forward's result replaces
-  its output.
-* ``reduction``: ``torch.sum`` and ``torch.mean`` (and their ``Tensor.``
-  spellings) over a float tensor, under the innermost module; a sum of
-  integers passes through, unrecorded.
-* ``attention``: ``F.scaled_dot_product_attention``, under the innermost
-  module, as :func:`~mptorch.quant.qattention`. Without the kind it is
-  reported as not covered, since its two products run inside that one call.
+* ``activation``: ``F.gelu``, ``F.silu``, ``F.hardswish``, ``F.hardsigmoid``, ``F.relu``,
+  ``torch.sigmoid``, and ``torch.tanh`` (including ``torch.`` and ``Tensor.`` spellings) under
+  the innermost module. Calls with ``inplace=True`` compute out of place because rounded
+  results are new tensors, while in-place methods such as ``Tensor.relu_`` pass through.
+* ``elementwise``: additions, subtractions, products, and quotients (``+``, ``-``, ``*``,
+  ``/``, ``torch.add``, etc.), plus square roots, reciprocal square roots, exponentials, and
+  scalar powers under the innermost module. In-place forms and calls without float tensor
+  operands (such as index arithmetic) pass through unrecorded.
+* ``embedding``: ``F.embedding``, resolved under the weight's owning module like ``linear``.
+* ``softmax``: ``F.softmax``, ``torch.softmax``, and ``Tensor.softmax``, preserving ``dtype``,
+  under the innermost module.
+* ``norm``: ``F.layer_norm``, ``F.rms_norm``, ``F.group_norm``, and ``F.batch_norm``, resolved
+  under the weight owner (or innermost module if weightless). Custom norms registered via
+  ``register(cls, kind="norm", forward=...)`` run as a whole: their internal calls pass
+  through and the registered forward result replaces their output.
+* ``reduction``: ``torch.sum`` and ``torch.mean`` (including ``Tensor.`` spellings) over a
+  float tensor under the innermost module. Integer reductions pass through unrecorded.
+* ``attention``: ``F.scaled_dot_product_attention`` under the innermost module, routed through
+  :func:`~mptorch.quant.qattention`. Without an ``attention`` rule it is reported as not
+  covered because its two products run inside that single call.
 
-Everything is resolved, and every format container built, when the
-``simulate`` is made, so that a call only looks its route up: Dynamo can
-trace that, and a container built while it traced gave wrong gradients.
+All routes and format containers are resolved and built when :class:`Simulation` is constructed,
+so intercepted calls only look up their route. This lets Dynamo trace simulated calls cleanly
+without building containers during tracing.
 """
 
 import weakref
@@ -85,13 +71,15 @@ from .conversion import _REGISTRY
 from .palettes import _PaletteMap
 from .recipe import _GEMM_KINDS, Recipe
 
-__all__ = ["simulate", "SimulateReport", "SimulateRow"]
+__all__ = ["simulate", "Simulation", "SimulateReport", "SimulateRow"]
 
 
 class SimulateRow(NamedTuple):
-    """One kind of call :class:`simulate` saw: where (the innermost module's
-    name, ``""`` for the model itself), the kind and site it was resolved
-    as, the function, what was done with it, and the formats' label."""
+    """One distinct call observed by :class:`Simulation`.
+
+    Records the innermost module name (``""`` for the root model), resolved kind and site,
+    function name, action taken, and format label.
+    """
 
     scope: str
     kind: str
@@ -103,28 +91,25 @@ class SimulateRow(NamedTuple):
 
 @dataclass(frozen=True)
 class SimulateReport:
-    """What a :class:`simulate` saw: one row per distinct call, in the order
-    first seen. ``str(report)`` is a table.
+    """Summary of calls observed by :class:`Simulation`, in order of first occurrence.
 
-    Only calls run eagerly are recorded: a compiled model's are not, since
-    recording them while Dynamo traced made every later call recompile. Run
-    the model once without ``torch.compile`` to see its report.
+    ``str(report)`` renders the report as a table. Only eager calls are recorded because
+    recording during Dynamo tracing forces recompilation on subsequent calls; run once without
+    ``torch.compile`` to inspect the report.
     """
 
     rows: tuple[SimulateRow, ...]
-    #: The palette layers' maps, each as its name and whether it is set (an
-    #: unset map computes every output in the palette's entry 0).
+    #: Palette layer maps as ``(name, is_set)`` pairs; unset maps compute every output in entry 0.
     palette_maps: tuple[tuple[str, bool], ...] = ()
 
     @property
     def simulated(self) -> tuple[SimulateRow, ...]:
-        """The calls that ran in mptorch's arithmetic."""
+        """Rows for calls executed in MPTorch arithmetic."""
         return tuple(r for r in self.rows if r.action == SIMULATED)
 
     @property
     def not_covered(self) -> tuple[SimulateRow, ...]:
-        """The products ``simulate`` cannot run in mptorch's arithmetic, each
-        with its reason; they ran in PyTorch's."""
+        """Rows for calls :class:`Simulation` could not run in MPTorch; they ran in PyTorch."""
         return tuple(r for r in self.rows if r.action.startswith("not covered"))
 
     def __str__(self) -> str:
@@ -271,7 +256,7 @@ class _State:
 
 
 class _Interceptor(TorchFunctionMode):
-    """The mode a :class:`simulate` enters. Its ``__enter__`` and
+    """The mode a :class:`Simulation` enters. Its ``__enter__`` and
     ``__exit__`` are the default ones, which Dynamo traces."""
 
     def __init__(self, state: _State):
@@ -289,76 +274,66 @@ class _Interceptor(TorchFunctionMode):
 # --- the context ---------------------------------------------------------------------
 
 
-class simulate:
-    """Run ``model`` in the arithmetic ``recipe`` gives it, while active.
+class Simulation:
+    """Context manager that executes ``model`` in the arithmetic of ``recipe`` while active.
 
-    ``with simulate(recipe, model) as sim:`` leaves the model as it is and
-    intercepts its calls: each product the recipe gives formats to runs
-    through the autograd Function a converted layer runs (``F.linear`` as
-    :class:`~mptorch.quant.QLinear` does, ``torch.matmul`` as
-    :class:`~mptorch.quant.QMatmul` does), and the others run as before. So
-    on the layers :func:`~mptorch.quant.convert` would convert, the results
-    are the converted model's, word for word, gradients and stochastic
-    rounding included; and the products only a function call computes
-    (attention's, GPT-2's ``Conv1D``, swin's) are reached as well. A recipe
-    that names the ``activation``, ``elementwise`` or ``embedding`` kinds
-    reaches a model's activations, its pointwise arithmetic (residual sums,
-    scalings, a norm's ``rsqrt``) and its embeddings too, through the
-    pointwise ops, activations and embedding of ``mptorch.quant.functional``,
-    and one that names ``softmax``, ``norm`` or ``reduction`` its softmaxes,
-    norms, sums and means, through that package's ``norm`` and ``reduce``.
-    The module docstring says which
-    formats a call gets: by kind, under the innermost module running, and
-    at a site for a product of two activations.
+    Usually constructed via :func:`simulate` (``with simulate(recipe, model) as sim:``), which
+    leaves ``model`` unmodified and intercepts its calls. Configured products run through the
+    same autograd ``Function`` as converted layers (``F.linear`` like
+    :class:`~mptorch.quant.QLinear`, ``torch.matmul`` like :class:`~mptorch.quant.QMatmul`),
+    while unconfigured ops run in PyTorch. On layers that :func:`~mptorch.quant.convert`
+    handles, outputs are bit-identical to the converted model, including gradients and
+    stochastic rounding. Functional products such as attention matmuls, GPT-2's ``Conv1D``,
+    and Swin's ``F.linear`` calls are intercepted as well.
 
-    The model's structure and the recipe are read when the ``simulate`` is
-    made: every module's formats are resolved then, and the containers
-    built. A module added afterwards counts as part of the module that calls
-    it. Calls made outside the model's modules are not intercepted, and
-    neither are those inside an mptorch layer (a converted model's layers
-    run as converted). ``report()`` lists what was seen.
+    When ``recipe`` names ``activation``, ``elementwise``, or ``embedding``, simulation also
+    intercepts activations, pointwise arithmetic (residual sums, scalings, ``rsqrt``), and
+    embeddings via :mod:`mptorch.quant.functional`. Naming ``softmax``, ``norm``, or
+    ``reduction`` intercepts softmaxes, norms, sums, and means as well. See the module
+    documentation for how formats resolve by kind, innermost module, and call site.
 
-    Under ``torch.compile``, compile :meth:`wrap`'s module, or enter the
-    ``simulate`` outside the compiled call; entering it inside compiled code
-    raises. One model is simulated by one thread at a time.
+    Model structure and recipe routes are resolved on construction. Modules added afterwards
+    inherit the scope of the module calling them. Calls outside ``model`` and calls inside
+    already-converted MPTorch layers pass through untouched. Call :meth:`report` to inspect
+    observed calls.
+
+    Under ``torch.compile``, compile the module returned by :meth:`wrap` or enter
+    :class:`Simulation` outside the compiled call; entering inside compiled code raises. Each
+    model can be simulated by one thread at a time.
 
     Args:
-        recipe (Recipe): the formats.
-        model (nn.Module): the model, or a module compiled with
-            ``torch.compile`` (its names are the original module's).
-        strict (bool): raise, instead of reporting, when a call cannot be
-            simulated in a module the recipe gives formats to: a product (an
-            ``einsum``, ``scaled_dot_product_attention``) where some GEMM
-            kind has formats, an in-place activation or arithmetic where its
-            own kind has. Default: ``False``
-        events (bool): count the numeric events of the simulated products'
-            casts (:mod:`mptorch.quant.events`), by site, pass and role, which
-            :meth:`events` reports: each product runs its GEMM op's counted
-            twin, and each quantizer slot holding a ``Quant`` is recounted,
-            the opt-in kinds' too (their sums through the counted GEMMs).
-            It needs a build with ``MPTORCH_COUNTING=1`` (the report says so
-            otherwise), runs in eager calls only, and gives each site a
-            container of its own. Default: ``False``
+        recipe: Recipe defining formats for each computation kind.
+        model: Model to simulate, or a ``torch.compile`` wrapper around one (resolved using the
+            original module names).
+        strict: If ``True``, raise instead of reporting when a call cannot be simulated inside a
+            module that has formats for that kind (such as ``einsum`` or
+            ``scaled_dot_product_attention`` for GEMM kinds, or in-place ops for opt-in kinds).
+            Default: ``False``.
+        events: If ``True``, count numeric events (:mod:`mptorch.quant.events`) by site, pass,
+            and role, reported by :meth:`events`. Each simulated GEMM runs its counted twin and
+            each ``Quant`` slot is recounted, including opt-in kinds. Requires a build with
+            ``MPTORCH_COUNTING=1``, runs eagerly only, and allocates a container per site.
+            Default: ``False``.
 
     Raises:
-        ValueError: for a module reachable under two names that the recipe
-            gives different formats.
+        ValueError: If a shared module reachable under two names receives different formats from
+            ``recipe``, or if an ``nn.MultiheadAttention`` projection receives a palette MAC.
 
     Example::
 
         >>> import torch
         >>> from torch import nn
         >>> from mptorch import BinaryK
-        >>> from mptorch.quant import GemmFormats, Recipe, SplitMac, simulate
+        >>> from mptorch.quant import GemmFormats, Recipe, Simulation, SplitMac
         >>> model = nn.Sequential(nn.Linear(8, 8), nn.ReLU(), nn.Linear(8, 2))
         >>> recipe = Recipe(linear=GemmFormats.uniform(SplitMac(BinaryK(8, 4), BinaryK(16, 11))))
-        >>> with simulate(recipe, model) as sim:
+        >>> with Simulation(recipe, model) as sim:
         ...     out = model(torch.randn(4, 8))
         >>> len(sim.report().simulated)
         2
     """
 
-    # what a simulate builds its state and its mode from; mptorch.quant.profile
+    # what a Simulation builds its state and its mode from; mptorch.quant.profile
     # counts the calls through subclasses of both
     _state_class: type[_State] = _State
     _mode_class: type[_Interceptor] = _Interceptor
@@ -408,7 +383,7 @@ class simulate:
                 h.remove()
             self._hooks.clear()
 
-    def __enter__(self) -> simulate:
+    def __enter__(self) -> Simulation:
         _outside_compile("entered")
         self._install()
         try:
@@ -425,7 +400,7 @@ class simulate:
             self._release()
 
     def report(self) -> SimulateReport:
-        """What was seen so far, as a :class:`SimulateReport`."""
+        """Return a :class:`SimulateReport` of calls observed so far."""
         from .palettes import _simulate_slots
 
         # the maps that are set, and the unset ones of the modules that ran a
@@ -439,36 +414,86 @@ class simulate:
         return SimulateReport(tuple(self._state.rows), maps)
 
     def events(self) -> EventReport:
-        """The numeric events counted so far, as an :class:`EventReport`: by
-        site, pass and role, with the parts of the simulated sites that are
-        not counted and why. It reads the counts from the device.
+        """Return an :class:`~mptorch.quant.EventReport` of numeric events counted so far.
+
+        Events are grouped by site, pass, and role, alongside any uncounted parts and their
+        reasons. Reads event counters back from the device.
 
         Raises:
-            RuntimeError: for a ``simulate`` made without ``events=True``.
+            RuntimeError: If this :class:`Simulation` was created without ``events=True``.
         """
         if not self._events:
-            raise RuntimeError("this simulate counts no events: make it with events=True")
+            raise RuntimeError("this Simulation counts no events: make it with events=True")
         return _event_report(self._state.tallies)
 
     def wrap(self) -> SimulatedModule:
-        """The model as a module that simulates every call to it: the one to
-        compile, as ``torch.compile(sim.wrap(), fullgraph=True)``.
+        """Wrap the model in a :class:`SimulatedModule` for ``torch.compile``.
 
-        Its forward enters the mode inside the compiled code, and the hooks
-        stay on the model's modules while the wrapper lives (until it is
-        collected or its ``close()`` is called). Call it outside
-        ``with sim:``, which would enter the mode a second time.
+        Compile the returned wrapper with ``torch.compile(sim.wrap(), fullgraph=True)``. Its
+        forward pass enters the simulation mode inside compiled code, and forward hooks stay
+        installed until the wrapper is garbage-collected or :meth:`SimulatedModule.close` is
+        called. Do not invoke the wrapper inside ``with sim:``, which would enter the mode
+        twice.
 
         Raises:
-            RuntimeError: for a ``simulate`` made with ``events=True``: events
-                are counted in eager calls only.
+            RuntimeError: If this :class:`Simulation` was created with ``events=True``, since
+                event counting supports eager execution only.
         """
         if self._events:
             raise RuntimeError(
-                "a simulate made with events=True counts in eager calls only, and cannot be "
+                "a Simulation made with events=True counts in eager calls only, and cannot be "
                 "wrapped for torch.compile: run it eagerly, or make one without events"
             )
         return SimulatedModule(self)
+
+
+def simulate(
+    recipe: Recipe,
+    model: nn.Module,
+    *,
+    strict: bool = False,
+    events: bool = False,
+) -> Simulation:
+    """Create a :class:`Simulation` context manager for ``model`` under ``recipe``.
+
+    Returns a :class:`Simulation` that intercepts ``model``'s calls while active without
+    modifying its modules. Use it in a ``with`` block (``with simulate(recipe, model) as sim:``)
+    or call :meth:`Simulation.wrap` for ``torch.compile``. See :class:`Simulation` for full
+    semantics and methods (:meth:`~Simulation.report`, :meth:`~Simulation.events`,
+    :meth:`~Simulation.wrap`).
+
+    Args:
+        recipe: Recipe defining formats for each computation kind.
+        model: Model to simulate, or a ``torch.compile`` wrapper around one.
+        strict: If ``True``, raise instead of reporting when a call cannot be simulated inside a
+            module that has formats for that kind. Default: ``False``.
+        events: If ``True``, count numeric events (:mod:`mptorch.quant.events`) by site, pass,
+            and role (requires a build with ``MPTORCH_COUNTING=1`` and eager execution).
+            Default: ``False``.
+
+    Returns:
+        A :class:`Simulation` handle and context manager.
+
+    Raises:
+        TypeError: If ``recipe`` is not a :class:`~mptorch.quant.Recipe` or ``model`` is not an
+            :class:`torch.nn.Module`.
+        ValueError: If a shared module reachable under two names receives different formats from
+            ``recipe``, or if an ``nn.MultiheadAttention`` projection receives a palette MAC.
+
+    Example::
+
+        >>> import torch
+        >>> from torch import nn
+        >>> from mptorch import BinaryK
+        >>> from mptorch.quant import GemmFormats, Recipe, SplitMac, simulate
+        >>> model = nn.Sequential(nn.Linear(8, 8), nn.ReLU(), nn.Linear(8, 2))
+        >>> recipe = Recipe(linear=GemmFormats.uniform(SplitMac(BinaryK(8, 4), BinaryK(16, 11))))
+        >>> with simulate(recipe, model) as sim:
+        ...     out = model(torch.randn(4, 8))
+        >>> len(sim.report().simulated)
+        2
+    """
+    return Simulation(recipe, model, strict=strict, events=events)
 
 
 def _route_keys(name: str) -> tuple[tuple[str, str], ...]:
@@ -525,10 +550,12 @@ def _replace(state: _State, name: str, whole: tuple):
 
 
 class SimulatedModule(nn.Module):
-    """A model whose every call runs under its :class:`simulate`
-    (:meth:`simulate.wrap`). It holds the model as ``module``."""
+    """Module wrapper returned by :meth:`Simulation.wrap` that simulates every call.
 
-    def __init__(self, sim: simulate):
+    Holds the wrapped model on ``self.module``.
+    """
+
+    def __init__(self, sim: Simulation):
         super().__init__()
         self.module = sim.model
         self._interceptor = sim._mode
@@ -536,10 +563,10 @@ class SimulatedModule(nn.Module):
         self._finalizer = weakref.finalize(self, sim._release)
 
     def forward(self, *args: Any, **kwargs: Any) -> Any:
-        """Call the model, simulated."""
+        """Run a simulated forward pass of the wrapped model."""
         with self._interceptor:
             return self.module(*args, **kwargs)
 
     def close(self) -> None:
-        """Remove the hooks this wrapper keeps on the model's modules."""
+        """Remove the forward hooks installed on the wrapped model."""
         self._finalizer()

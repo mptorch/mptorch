@@ -1,10 +1,10 @@
-"""Factories that make a ``QMatmul``'s products run in quantized GEMMs.
+"""Factories that run ``QMatmul`` matrix products in quantized GEMMs.
 
 :func:`matmul_formats` and :func:`block_matmul_formats` each return a
 :class:`~mptorch.quant.QMatmulFormats` whose hooks (``factories/_hooks.py``)
-follow ``torch.matmul``'s operand rules. Like ``factories/linear.py``'s
-factories they resolve their formats once and set only the math hooks,
-leaving the operand quantizers to the caller, except where a block format
+follow PyTorch's ``torch.matmul`` operand rules. Like the factories in
+``factories/linear.py``, they resolve their formats once and set only the math
+hooks. Operand quantizers are left to the caller, except when a block format
 needs an operand packed once (:func:`block_matmul_formats`).
 """
 
@@ -38,43 +38,42 @@ def matmul_formats(
     agrad_prec_idx: torch.Tensor | None = None,
     bgrad_prec_idx: torch.Tensor | None = None,
 ) -> QMatmulFormats:
-    """Build a ``QMatmulFormats`` whose three passes run in ``mac``'s arithmetic.
+    """Build a ``QMatmulFormats`` whose three passes run in ``mac`` arithmetic.
 
-    The forward product ``a @ b``, ``a``'s gradient ``grad @ b^T`` and ``b``'s
-    gradient ``a^T @ grad`` each run through the GEMM op that ``mac`` resolves
-    to.
+    The forward product ``a @ b``, the gradient of ``a`` (``grad @ b^T``), and
+    the gradient of ``b`` (``a^T @ grad``) each run through the GEMM op that
+    ``mac`` resolves to.
 
-    A ``Palette`` in any of ``mac``'s slots selects a format per output
-    element, which needs one ``prec_idx`` map per pass. The maps are bound
-    into the hooks here, so they need not be passed on every call. A gradient
-    pass whose map is missing raises when it runs; it does not fall back to
-    unquantized arithmetic.
+    A ``Palette`` in any slot of ``mac`` selects a format per output element,
+    which requires one ``prec_idx`` map per pass. The maps are bound into the
+    hooks here, so they need not be passed on every call. A gradient pass whose
+    map is missing raises when it runs instead of falling back to unquantized
+    arithmetic.
 
     Like the six binaryK and superfp ``*_gemm_formats`` factories, this sets
     only the math hooks. The caller adds the elementwise operand quantizers
     (``a_quant``, ``b_quant``, ``agrad_quant``, ``bgrad_quant``) separately.
 
     Args:
-        mac (SplitMac or FusedMac): the dot-product arithmetic, resolved once
-            through ``mptorch.quant.mac.spec_for_mac``.
-        prec_idx (Tensor, optional): integer map selecting a palette entry for
-            each element of the forward pass's output, shaped like ``a @ b``
-            (``[M, N]``, ``[M, 1]`` or ``[1, N]``, optionally batched). A
-            palette ``mac`` requires it, and any other ``mac`` rejects it.
-            Default: ``None``
-        agrad_prec_idx (Tensor, optional): the map for ``a``'s gradient,
-            shaped like ``grad @ b^T``. Default: ``None``
-        bgrad_prec_idx (Tensor, optional): the map for ``b``'s gradient,
-            shaped like ``a^T @ grad``. Default: ``None``
+        mac: Dot-product arithmetic (``SplitMac`` or ``FusedMac``), resolved
+            once through ``mptorch.quant.mac.spec_for_mac``.
+        prec_idx: Integer map selecting a palette entry for each element of the
+            forward pass output, shaped like ``a @ b`` (``[M, N]``, ``[M, 1]``,
+            or ``[1, N]``, optionally batched). Required for a palette ``mac``
+            and rejected for any other ``mac``. Default: ``None``
+        agrad_prec_idx: Palette map for the gradient of ``a``, shaped like
+            ``grad @ b^T``. Default: ``None``
+        bgrad_prec_idx: Palette map for the gradient of ``b``, shaped like
+            ``a^T @ grad``. Default: ``None``
 
     Returns:
-        QMatmulFormats: with ``fwd_math``, ``bwd_agrad_math`` and
-        ``bwd_bgrad_math`` set and every ``*_quant`` slot left ``None``.
+        A :class:`~mptorch.quant.QMatmulFormats` with ``fwd_math``,
+        ``bwd_agrad_math``, and ``bwd_bgrad_math`` set and every ``*_quant``
+        slot left ``None``.
 
     Raises:
-        ValueError: if ``mac`` holds a palette and ``prec_idx`` is ``None``,
-            or if any map is given for a ``mac`` with no palette to select
-            from.
+        ValueError: If ``mac`` holds a palette and ``prec_idx`` is ``None``,
+            or if any map is given for a ``mac`` with no palette.
 
     Example::
 
@@ -112,36 +111,36 @@ def matmul_formats(
 def block_matmul_formats(
     mac: BlockMac, *, agrad_mac: BlockMac | None = None, bgrad_mac: BlockMac | None = None
 ) -> QMatmulFormats:
-    """Build a ``QMatmulFormats`` whose three passes are block GEMMs.
+    """Build a ``QMatmulFormats`` whose three passes run as block GEMMs.
 
     Each pass packs its operands along the dimension it sums over:
 
-    - The forward product ``a @ b`` packs ``a`` along its last dimension and
-      ``b`` along its second-to-last (the dimension K they share), in
-      ``mac``'s two formats.
-    - ``a``'s gradient ``grad @ b^T`` packs both ``grad`` and ``b`` along
-      their last dimension.
-    - ``b``'s gradient ``a^T @ grad`` packs both ``a`` and ``grad`` along
-      their second-to-last dimension.
+    - The forward pass product ``a @ b`` packs ``a`` along its last dimension
+      and ``b`` along its second-to-last dimension (their shared K dimension),
+      using the two operand formats of ``mac``.
+    - The gradient of ``a`` (``grad @ b^T``) packs both ``grad`` and ``b``
+      along their last dimension.
+    - The gradient of ``b`` (``a^T @ grad``) packs both ``a`` and ``grad``
+      along their second-to-last dimension.
 
-    The gradient passes take their operands' formats from ``agrad_mac`` and
-    ``bgrad_mac``, which default to ``mac``. An operand whose format has
-    square tiles is packed only once, by the ``a_quant`` or ``b_quant`` slot
-    that this function sets for it, and the gradient passes read that packing
-    transposed, through :attr:`mptorch.quant.BlockPacked.mT`. Each pass
-    computes its result in the carrier (float32 for binary32, float64 for
-    binary64) and stores it in the operands' dtype.
+    The gradient passes take their operand formats from ``agrad_mac`` and
+    ``bgrad_mac``, which default to ``mac``. An operand in a square-tiled
+    format is packed once by the ``a_quant`` or ``b_quant`` slot set here. The
+    gradient passes read that packing transposed via
+    :attr:`mptorch.quant.BlockPacked.mT`. Each pass computes its result in the
+    carrier (float32 for binary32, float64 for binary64) and stores it in the
+    operand dtype.
 
     Args:
-        mac (BlockMac): the forward pass's operand formats and arithmetic.
-        agrad_mac (BlockMac, optional): the same for ``a``'s gradient.
-            Default: ``None``, which takes ``mac``.
-        bgrad_mac (BlockMac, optional): the same for ``b``'s gradient.
-            Default: ``None``, which takes ``mac``.
+        mac: Forward pass operand formats and arithmetic.
+        agrad_mac: Operand formats and arithmetic for the gradient of ``a``.
+            Default: ``None``, which reuses ``mac``.
+        bgrad_mac: Operand formats and arithmetic for the gradient of ``b``.
+            Default: ``None``, which reuses ``mac``.
 
     Returns:
-        QMatmulFormats: with the three math hooks set, and ``a_quant`` or
-        ``b_quant`` for each operand in a square-tiled format.
+        A :class:`~mptorch.quant.QMatmulFormats` with all three math hooks set,
+        plus ``a_quant`` or ``b_quant`` for each square-tiled operand.
 
     Example::
 

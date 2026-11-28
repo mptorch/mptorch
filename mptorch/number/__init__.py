@@ -1,25 +1,23 @@
-"""Number formats, the modes for rounding to them, and checks that a float type can hold them.
+"""Number formats, rounding modes, and carrier/storage compatibility checks.
 
 The format classes are :class:`BinaryK` and :class:`SuperFP` (floating-point
-formats), :class:`FixedPoint` and :class:`BlockFormat` (elements that share a
-scale per block), with presets for the OCP MX and NVFP4 formats. Each is a
-frozen (immutable) value.
+formats), :class:`FixedPoint`, and :class:`BlockFormat` (blocks of elements
+sharing a scale), together with presets for OCP MX v1.0, NVFP4, and
+:func:`bfp`. Every format object is frozen and hashable.
 
-The enums :class:`RoundMode`, :class:`SaturationMode`, :class:`SubnormalsMode`
-and :class:`AccumulateAlgorithm` have the same names and integer values as the
-C++ enums in ``csrc/common/modes.h``. The kernels receive an enum's ``.value``
-through ``torch.ops``, so the two definitions must be kept in sync.
-:class:`Domain` exists only in Python: a format object accepts it as
-``domain=`` and records it in its :class:`SaturationMode`, which is all the
-kernels see. :class:`Overflow`, a fixed-point mac's choice between saturating
-and wrapping around, is Python's too.
+:class:`RoundMode`, :class:`SaturationMode`, :class:`SubnormalsMode`, and
+:class:`AccumulateAlgorithm` mirror the C++ enums in ``csrc/common/modes.h``
+by name and integer value. Kernels receive ``.value`` through ``torch.ops``,
+so Python and C++ definitions must stay in sync. :class:`Domain` and
+:class:`Overflow` exist only in Python: format objects fold ``Domain`` into
+their :class:`SaturationMode`, and fixed-point MACs pass ``Overflow`` as a
+boolean flag.
 
-The ``check_*`` functions test a format against two floating-point types: the
-*carrier*, the binary float (binary32 or binary64) that the cast rounds in,
-and the *storage* dtype that the result is written to, when that is narrower
-than the carrier. They raise :exc:`ValueError` when the format cannot work in
-that type at all, and warn with :class:`FormatRangeWarning` when it works over
-only part of its range.
+The ``check_*`` functions validate a format against two float types: the
+*carrier* (binary32 or binary64) used for rounding, and the *storage* dtype of
+the output tensor when it is narrower than the carrier. They raise
+:exc:`ValueError` when the format cannot be simulated in that type, and emit
+:class:`FormatRangeWarning` when only part of its range fits.
 """
 
 # One module per format family, plus the modules they share:
@@ -85,6 +83,7 @@ __all__ = [
     "BinaryK",
     "SuperFP",
     "BlockFormat",
+    "ScaleRounding",
     "FixedPoint",
     "FormatRangeWarning",
     "E8M0",

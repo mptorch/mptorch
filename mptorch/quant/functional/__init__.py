@@ -1,10 +1,10 @@
-"""Differentiable functions that round as their formats say (``torch.nn.functional``'s role).
+"""Differentiable quantized functional operations, analogous to ``torch.nn.functional``.
 
-Each function computes in a carrier and rounds each step whose slot is set,
-and carries its own gradient; :mod:`mptorch.quant.modules` holds the layers
-that call them, in files of the same names. Every public name is importable
-from :mod:`mptorch.quant`, and this package re-exports none: its modules
-import one another in an order a re-exporting ``__init__`` would break.
+Each function computes in a carrier dtype, rounds every step whose slot is set, and
+defines its own backward pass. :mod:`mptorch.quant.modules` provides the matching layer
+modules under the same module names. Every public symbol is importable from
+:mod:`mptorch.quant`. This package intentionally leaves ``__init__.py`` without
+re-exports to avoid circular imports among its submodules.
 """
 
 # One module per operation:

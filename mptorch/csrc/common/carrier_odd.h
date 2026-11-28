@@ -30,7 +30,7 @@
 // unchanged, in the other branch.
 //
 // What every primitive returns, the same on every backend, since the CPU and
-// CUDA kernels must agree word for word:
+// CUDA kernels must be bit-identical:
 //
 //   exact zero from nonzero terms       +0
 //   zero terms                          IEEE's sign: -0 only from -0 + -0

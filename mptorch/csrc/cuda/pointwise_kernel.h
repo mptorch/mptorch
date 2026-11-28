@@ -2,8 +2,8 @@
 
 // The device half of the fused pointwise and table ops
 // (cuda/pointwise_entry.cpp holds the tensors): one launch per call, from raw
-// pointers, the geometry and the format. Like the GEMM, block and narrowing kernels, the .cu files include
-// no ATen tensor header.
+// pointers, the geometry and the format. Like the GEMM, block and narrowing
+// kernels, the .cu files include no ATen tensor header.
 
 #include "../common/gemm_dtype.h"
 #include "../common/modes.h"

@@ -11,7 +11,7 @@
 // case in which the scalar step's cast_binaryK_nearest_even takes its fast
 // path, cast_binaryK_rne_fast. The vector functions (cpu/gemm_rne_tile.cpp)
 // call that same cast, one output element per lane, with every element's
-// steps in K order, so the result is the scalar kernel's word for word.
+// steps in K order, so the result is bit-identical to the scalar kernel's.
 // There are three: the split mac's two casts, its product cast alone over a
 // sum kept in the carrier, and the fused mac's one cast. One case cannot be
 // predicted: a sum of two NaNs (an overflow's inf - inf meeting a NaN input,

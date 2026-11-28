@@ -1,32 +1,27 @@
-"""Piecewise-linear tables: lookup-table activations, and approximate inverse square roots.
+"""Piecewise-linear tables for lookup-table activations and inverse square roots.
 
-A :class:`PWLTable` holds the entries of a continuous piecewise-linear
-function on uniform knots over ``[lo, hi]``: ``segments + 1`` values, one at
-each knot. Evaluating it in the carrier takes the knot below ``x`` and
-interpolates to the next. :meth:`PWLTable.fit` computes the entries from a
-function in one of three ways:
+A :class:`PWLTable` stores a continuous piecewise-linear function on uniform knots
+over ``[lo, hi]``, holding ``segments + 1`` values (one per knot). Evaluation in the
+carrier finds the knot below ``x`` and linearly interpolates to the next.
+:meth:`PWLTable.fit` computes knot entries from a function in three ways:
 
-* ``"chord"``: the function's value at each knot.
-* ``"balanced"``: LoFloat's correction (its ``init_lut``, which it calls
-  minimax). Each entry is moved by the mean of the errors at the midpoints
-  of the segments on either side of it, halved, so that the chord error is
-  shared between the segments.
-* ``"minimax"``: the entries whose largest error over a grid of points in
-  each segment is the smallest possible. The fit is exact on the grid: for
-  a bound ``E``, each point constrains its segment's two entries to a strip,
-  the feasible values of each entry form an interval carried from knot to
-  knot, and bisection on ``E`` finds the smallest bound that leaves every
-  interval nonempty (``_minimax_entries``).
+* ``"chord"``: the function's exact value at each knot.
+* ``"balanced"``: LoFloat's correction (``init_lut``). Each entry shifts by half the
+  mean midpoint error of its adjacent segments so the chord error is shared across
+  segments.
+* ``"minimax"``: the entries minimizing maximum error over a grid inside each
+  segment. For a candidate bound ``E``, each grid point restricts its segment's two
+  endpoints to a linear strip, yielding a feasible interval propagated across knots.
+  Bisection on ``E`` finds the tightest feasible bound.
 
-:func:`qpwl` evaluates a table as an op, and :class:`~mptorch.quant.ActivationFormats`'
-``table`` makes an activation evaluate one. Their backward is the analytic
-derivative of the function the table approximates, since a table's own
-slope is piecewise constant and a poor gradient. :meth:`PWLTable.rsqrt` and
-:class:`FISR` are the two approximate inverse square roots a
-:class:`~mptorch.quant.NormFormats` can take as its ``inverse``.
+:func:`qpwl` evaluates a table directly, and setting ``table`` on
+:class:`~mptorch.quant.ActivationFormats` substitutes a table into an activation.
+Their backward pass uses the analytic derivative of the approximated function rather
+than the table's piecewise-constant slope. :meth:`PWLTable.rsqrt` and :class:`FISR`
+provide approximate inverse square roots for the ``inverse`` field of
+:class:`~mptorch.quant.NormFormats`.
 
-``docs/source/kernels/pointwise.rst`` and ``kernels/reductions.rst`` are
-the user's account.
+See :doc:`/kernels/pointwise` and :doc:`/kernels/reductions` for user guides.
 """
 
 import math
@@ -213,45 +208,54 @@ def _minimax_entries(fn, lo, hi, segments, grid, relative) -> tuple[torch.Tensor
 
 @dataclass(frozen=True)
 class PWLTable:
-    """A continuous piecewise-linear function on uniform knots over ``[lo, hi]``.
+    """Continuous piecewise-linear function on uniform knots over ``[lo, hi]``.
 
-    Build one with :meth:`fit`, :meth:`rsqrt`, :func:`silu_table` or
-    :func:`gelu_table`, or from entries you already have. ``entries`` holds
-    its value at each of the ``segments + 1`` knots ``lo + k (hi - lo) /
-    segments``. In the carrier, a value ``x`` is evaluated as
+    Build a table with :meth:`fit`, :meth:`rsqrt`, :func:`silu_table`, or
+    :func:`gelu_table`, or supply ``entries`` directly. ``entries`` holds the values
+    at the ``segments + 1`` knots ``lo + k * (hi - lo) / segments``. In the carrier,
+    an input ``x`` is evaluated as:
 
-    * ``u = (x - lo) * (segments / (hi - lo))``,
-    * ``i = clamp(floor(u), 0, segments - 1)`` and ``f = u - i``,
-    * ``e[i] + f * (e[i + 1] - e[i])``,
+    * ``u = (x - lo) * (segments / (hi - lo))``
+    * ``i = clamp(floor(u), 0, segments - 1)`` and ``f = u - i``
+    * ``e[i] + f * (e[i + 1] - e[i])``
 
-    each operation rounded by the carrier. Outside ``[lo, hi]``, ``tails``
-    says what it returns: ``"extend"`` the end segments' lines, ``"clamp"``
-    the end entries, or a callable, applied to ``x`` there (the activation
-    presets use ``torch.relu``, as LoFloat does). A table of 1/sqrt from
-    :meth:`rsqrt` first reduces ``v`` to ``m * 4**k`` with ``m`` in
-    ``[1, 4)``, both exactly, and returns ``T(m) * 2**-k``; ``v`` must be a
-    positive normal number.
+    Each operation is rounded by the carrier. Outside ``[lo, hi]``, ``tails``
+    determines the behavior: ``"extend"`` continues the end segments, ``"clamp"``
+    holds the end entries, and a callable evaluates on ``x`` directly (the activation
+    presets use ``torch.relu``, following LoFloat). A table from :meth:`rsqrt` first
+    reduces positive normal ``v`` to ``m * 4**k`` with ``m`` in ``[1, 4)`` exactly,
+    then returns ``T(m) * 2**-k``.
 
     Args:
-        lo, hi (float): the range of the knots, ``lo < hi``.
-        entries (tuple of float): the values at the knots, at least two.
-        tails: ``"extend"``, ``"clamp"`` or a callable. Default: ``"extend"``
-        name (str, optional): the activation the table approximates
-            (``"silu"``, ``"gelu"``), which an activation given another
-            activation's table refuses. Default: ``None``
-        reduction (str, optional): ``"rsqrt"`` for a table of 1/sqrt over
-            ``[1, 4)``. Default: ``None``
-        fn (callable, optional): the function the entries were fitted to,
-            on float64 tensors, whose autograd derivative :func:`qpwl`
-            takes by default. Default: ``None``
-        derivative (callable, optional): ``derivative(g, x)``, the input's
-            gradient given the output's. Default: ``None``
-        fit_error (float, optional): the largest error on the fit's grid, as
-            :meth:`fit` measured it. Default: ``None``
+        lo: Lower bound of the knot range (must satisfy ``lo < hi``).
+        hi: Upper bound of the knot range (must satisfy ``lo < hi``).
+        entries: Finite values at the uniform knots (at least two).
+        tails: Out-of-range rule: ``"extend"``, ``"clamp"``, or a callable mapping a
+            tensor to a tensor. Default: ``"extend"``.
+        name: Activation name approximated by the table (for example, ``"silu"`` or
+            ``"gelu"``). An activation rejects tables named for a different
+            activation. Default: ``None``.
+        reduction: Set to ``"rsqrt"`` for an inverse square-root table over ``[1, 4)``,
+            or ``None`` for a general table. Default: ``None``.
+        fn: Reference function on float64 tensors that the entries approximate.
+            :func:`qpwl` uses its autograd derivative by default. Default: ``None``.
+        derivative: Explicit backward callable ``derivative(g, x)`` returning the
+            input gradient from the output gradient ``g``. Default: ``None``.
+        fit_error: Maximum error measured on the fit grid by :meth:`fit`.
+            Default: ``None``.
 
     Raises:
-        TypeError, ValueError: for a range, entries, tails or reduction that
-            is not one of the above.
+        TypeError: If ``tails`` is not ``"extend"``, ``"clamp"``, or a callable.
+        ValueError: For an invalid range, fewer than two finite entries, or an
+            unsupported ``reduction``.
+
+    Example::
+
+        >>> import torch
+        >>> from mptorch.quant import PWLTable
+        >>> tbl = PWLTable.fit(torch.sigmoid, -6.0, 6.0, segments=16)
+        >>> tbl.segments
+        16
     """
 
     lo: float
@@ -310,27 +314,31 @@ class PWLTable:
         name: str | None = None,
         derivative: Callable | None = None,
     ) -> PWLTable:
-        """A table of ``fn`` on ``segments`` uniform segments of ``[lo, hi]``.
+        """Fit a table to ``fn`` on ``segments`` uniform segments of ``[lo, hi]``.
 
         Args:
-            fn: the function, on float64 tensors.
-            lo, hi (float): the range.
-            segments (int): the number of segments, at least 1.
-            fit (str): ``"minimax"``, ``"balanced"`` or ``"chord"`` (the
-                module's docstring). Default: ``"minimax"``
-            error (str): ``"absolute"`` or ``"relative"``, the error the
-                minimax fit holds and :attr:`fit_error` measures.
-                Default: ``"absolute"``
-            grid (int): the fit's points in each segment, the left knot
-                included. Default: ``64``
-            entry_quant (callable, optional): rounds the fitted entries, as a
-                float64 tensor. A minimax table so rounded is no longer
-                minimax. Default: ``None``
-            tails, name, derivative: as for :class:`PWLTable`.
+            fn: Target function evaluated on float64 tensors.
+            lo: Lower bound of the knot range.
+            hi: Upper bound of the knot range.
+            segments: Number of uniform segments, at least 1.
+            fit: Fitting strategy: ``"minimax"``, ``"balanced"``, or ``"chord"``
+                (see the module docstring). Default: ``"minimax"``.
+            error: Error metric minimized by minimax and recorded in
+                :attr:`fit_error`: ``"absolute"`` or ``"relative"``.
+                Default: ``"absolute"``.
+            grid: Sample points per segment, including the left knot. Default: ``64``.
+            entry_quant: Optional callable that rounds the fitted float64 knot
+                entries. Note that rounding minimax entries breaks optimality.
+                Default: ``None``.
+            tails: Out-of-range rule (``"extend"``, ``"clamp"``, or a callable), as
+                in :class:`PWLTable`. Default: ``"extend"``.
+            name: Optional activation name, as in :class:`PWLTable`. Default: ``None``.
+            derivative: Optional backward callable ``derivative(g, x)``, as in
+                :class:`PWLTable`. Default: ``None``.
 
         Returns:
-            PWLTable: the table, its ``fit_error`` the largest error of its
-            final entries on the fit's grid.
+            PWLTable: Fitted table with ``fit_error`` set to the maximum error of its
+            final entries on the fit grid.
         """
         lo, hi = float(lo), float(hi)
         entries, measured = _fitted(fn, lo, hi, segments, fit, error, grid, entry_quant)
@@ -355,9 +363,12 @@ class PWLTable:
         grid: int = 64,
         entry_quant: Callable | None = None,
     ) -> PWLTable:
-        """A table of ``1 / sqrt(m)`` over ``[1, 4)``, which a
-        :class:`~mptorch.quant.NormFormats`' ``inverse`` evaluates for any
-        positive normal ``v`` by ``v = m * 4**k``, both factors exact."""
+        """Fit a table of ``1 / sqrt(m)`` over ``[1, 4)`` for normalization layers.
+
+        Used as the ``inverse`` option of :class:`~mptorch.quant.NormFormats`. Any
+        positive normal value ``v`` is reduced exactly to ``m * 4**k`` with ``m`` in
+        ``[1, 4)``, evaluated through the table, and rescaled by ``2**-k``.
+        """
         entries, measured = _fitted(_inv_sqrt, 1.0, 4.0, segments, fit, error, grid, entry_quant)
         return cls(
             1.0,
@@ -494,23 +505,30 @@ def _rounded(
 
 @dataclass(frozen=True)
 class FISR:
-    """The fast inverse square root: ``0x5F3759DF`` and Newton steps.
+    """Fast inverse square root using the bit-level initial guess and Newton steps.
 
-    The first guess is the bit trick on the carrier's word: ``0x5F3759DF -
-    (i >> 1)`` in binary32, and ``0x5FE6EB50C7B537A9 - (i >> 1)`` in binary64,
-    whose errors are the same (3.4% before any step, 1.75e-3 after one and
-    4.7e-6 after two, measured over ``[1, 4)``). Each step is ``y * (1.5 -
-    (0.5 * v) * y * y)``, computed in the carrier and rounded by the norm's
-    ``rsqrt`` slot, as an iterative unit of that precision would; with no
-    steps the slot rounds the guess.
+    The initial guess uses ``0x5F3759DF - (i >> 1)`` in binary32 and
+    ``0x5FE6EB50C7B537A9 - (i >> 1)`` in binary64. Both achieve the same relative
+    error over ``[1, 4)``: 3.4% before refinement, 1.75e-3 after one Newton step, and
+    4.7e-6 after two. Each step evaluates ``y * (1.5 - (0.5 * v) * y * y)`` in the
+    carrier and rounds with the norm's ``rsqrt`` slot; with ``steps=0``, the slot
+    rounds the initial guess directly.
 
     Args:
-        steps (int): the Newton steps. Default: ``1``, the classic, so that
-            its error shows
+        steps: Number of Newton-Raphson refinement steps after the initial bit-level
+            guess. Default: ``1`` (the classic single-step variant, whose
+            approximation error remains visible in low-precision experiments).
 
     Raises:
-        TypeError: for ``steps`` that is not an ``int``.
-        ValueError: for ``steps`` below 0.
+        TypeError: If ``steps`` is not an ``int``.
+        ValueError: If ``steps`` is negative.
+
+    Example::
+
+        >>> from mptorch.quant import FISR, NormFormats
+        >>> nf = NormFormats(inverse=FISR(steps=1))
+        >>> nf.label()
+        'inverse FISR(1)'
     """
 
     steps: int = 1
@@ -522,6 +540,7 @@ class FISR:
             raise ValueError(f"FISR's steps is at least 0, got {self.steps}")
 
     def label(self) -> str:
+        """Return a concise one-line summary for reports."""
         return f"FISR({self.steps})"
 
 
@@ -608,29 +627,33 @@ def qpwl(
     derivative: Callable | None = None,
     carrier: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """``table`` evaluated at ``x`` in the carrier, rounded by ``quant``.
+    """Evaluate ``table`` at ``x`` in the carrier and round with ``quant``.
 
-    The gradient is ``derivative(g, x)`` (by default the table's own, or the
-    derivative autograd gives of its ``fn``), computed in the carrier and
-    rounded by ``grad_quant``: the function's, not the table's.
+    The backward pass evaluates ``derivative(g, x)`` (defaulting to the table's own
+    ``derivative`` or autograd of its ``fn``) in the carrier and rounds with
+    ``grad_quant``. This uses the approximated function's derivative rather than the
+    table's piecewise-constant slope.
 
     Args:
-        x (Tensor): a float tensor.
-        table (PWLTable): the table.
-        quant, grad_quant: a :class:`~mptorch.quant.Quant`, a callable or
-            ``None``, as for :func:`~mptorch.quant.qmul`. Default: ``None``
-        derivative (callable, optional): ``derivative(g, x)``.
-            Default: ``None``
-        carrier (torch.dtype, optional): as for :func:`~mptorch.quant.qmul`.
-            Default: ``None``
+        x: Input floating-point tensor.
+        table: Piecewise-linear lookup table to evaluate.
+        quant: Rounds the forward-pass output. Accepts a
+            :class:`~mptorch.quant.Quant`, a callable, or ``None``, as in
+            :func:`~mptorch.quant.qmul`. Default: ``None``.
+        grad_quant: Rounds the backward-pass input gradient. Accepts a
+            :class:`~mptorch.quant.Quant`, a callable, or ``None``, as in
+            :func:`~mptorch.quant.qmul`. Default: ``None``.
+        derivative: Optional backward callable ``derivative(g, x)``. Default: ``None``.
+        carrier: Carrier dtype for computation and rounding, as in
+            :func:`~mptorch.quant.qmul`. Default: ``None``.
 
     Returns:
-        Tensor: of ``x``'s dtype and shape.
+        Tensor: Evaluated tensor with the dtype and shape of ``x``.
 
     Raises:
-        TypeError: for a ``table`` that is not a ``PWLTable``, or a format in a
-            slot.
-        ValueError: for a table of 1/sqrt, which is a norm's ``inverse``.
+        TypeError: If ``table`` is not a ``PWLTable``, or if a bare format is passed
+            in a slot.
+        ValueError: For an ``rsqrt`` table, which is used via ``NormFormats.inverse``.
 
     Example::
 
@@ -679,8 +702,31 @@ def silu_table(
     fit: str = "minimax",
     entry_quant: Callable | None = None,
 ) -> PWLTable:
-    """A table of SiLU, ``x * sigmoid(x)``, ReLU outside ``[lo, hi]``
-    (LoFloat's ``PWLSiLU`` is ``silu_table(fit="balanced")``)."""
+    """Build a piecewise-linear table for SiLU, ``x * sigmoid(x)``.
+
+    Uses ``torch.relu`` outside ``[lo, hi]``. LoFloat's ``PWLSiLU`` corresponds to
+    ``silu_table(fit="balanced")``.
+
+    Args:
+        segments: Number of uniform segments over ``[lo, hi]``. Default: ``16``.
+        lo: Lower bound of the knot range. Default: ``-8.0``.
+        hi: Upper bound of the knot range. Default: ``8.0``.
+        fit: Fitting strategy (``"minimax"``, ``"balanced"``, or ``"chord"``).
+            Default: ``"minimax"``.
+        entry_quant: Optional callable to round the fitted knot entries.
+            Default: ``None``.
+
+    Returns:
+        PWLTable: Fitted SiLU table with ``name="silu"`` and PyTorch's
+        ``silu_backward`` derivative.
+
+    Example::
+
+        >>> from mptorch.quant import silu_table
+        >>> tbl = silu_table(segments=16)
+        >>> tbl.label()
+        'silu PWL[16 on [-8, 8]]'
+    """
     return PWLTable.fit(
         _silu,
         lo,
@@ -702,8 +748,23 @@ def gelu_table(
     fit: str = "minimax",
     entry_quant: Callable | None = None,
 ) -> PWLTable:
-    """A table of GELU, ``0.5 * x * (1 + erf(x / sqrt(2)))``, ReLU outside
-    ``[lo, hi]``."""
+    """Build a piecewise-linear table for GELU, ``0.5 * x * (1 + erf(x / sqrt(2)))``.
+
+    Uses ``torch.relu`` outside ``[lo, hi]``.
+
+    Args:
+        segments: Number of uniform segments over ``[lo, hi]``. Default: ``16``.
+        lo: Lower bound of the knot range. Default: ``-8.0``.
+        hi: Upper bound of the knot range. Default: ``8.0``.
+        fit: Fitting strategy (``"minimax"``, ``"balanced"``, or ``"chord"``).
+            Default: ``"minimax"``.
+        entry_quant: Optional callable to round the fitted knot entries.
+            Default: ``None``.
+
+    Returns:
+        PWLTable: Fitted GELU table with ``name="gelu"`` and PyTorch's
+        ``gelu_backward`` derivative.
+    """
     return PWLTable.fit(
         _gelu,
         lo,

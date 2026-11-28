@@ -1,8 +1,9 @@
 // The Meta dispatch-key registrations of every op, and the Meta kernels of
-// the thirteen ops that are not GEMM-shaped: the quantizers and their
-// in-place twins, narrow_float64, the elementwise block ops, _carrier_odd and
-// _stochastic_cast. The GEMM-shaped ops' Meta kernels are in this
-// directory's custom_*_entry.cpp files. A Meta kernel is what the meta
+// thirteen non-GEMM ops: the quantizers and their in-place twins,
+// narrow_float64, the elementwise block ops, _carrier_odd and
+// _stochastic_cast. The remaining Meta kernels live in this directory's
+// custom_*_entry.cpp, scaled_quant_meta.cpp, block_project_meta.cpp, and
+// pointwise_meta.cpp files. A Meta kernel is what the meta
 // device, FakeTensorMode, torch.export and torch.compile run in an op's
 // place: the CPU op's checks, in its order and with its messages, and a
 // result of the shape, dtype and layout the CPU op allocates, with nothing

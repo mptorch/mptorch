@@ -1,51 +1,54 @@
 Attention
 =========
 
-An attention block's core is two matrix products with a softmax between
-them. :func:`~mptorch.quant.qattention` computes it from the pieces the other
-pages describe, each with its own formats and its own gradient: the products
-on the core routine of :doc:`index`, the scale as a pointwise product
-(:doc:`pointwise`), the softmax of :doc:`reductions`. It takes
-``F.scaled_dot_product_attention``'s arguments, and its formats are an
-:class:`~mptorch.quant.AttentionFormats`. :doc:`/layers` shows
-``nn.MultiheadAttention``'s counterpart, and :doc:`/instrument` how a recipe
-reaches a model's attention, however the model spells it.
+Scaled dot-product attention composes two matrix multiplications, a score
+scaling step, and a softmax. :func:`~mptorch.quant.qattention` builds the full
+attention operation out of MPTorch's core GEMM routine (:doc:`index`),
+pointwise scaling (:doc:`pointwise`), and quantized softmax
+(:doc:`reductions`).
+
+``qattention`` matches ``F.scaled_dot_product_attention``'s signature and is
+configured by an :class:`~mptorch.quant.AttentionFormats`. See :doc:`/layers`
+for :class:`~mptorch.quant.QMultiheadAttention` and :doc:`/instrument` for
+instrumenting both SDPA and eager attention blocks in existing models.
 
 The steps
 ---------
 
-For queries :math:`q`, keys :math:`k` and values :math:`v`,
-``qattention(q, k, v, formats)`` computes, one step after another,
+Given queries :math:`q`, keys :math:`k`, and values :math:`v`,
+``qattention(q, k, v, formats)`` evaluates four sequential stages:
 
 .. math::
 
    s = q\,k^\top, \qquad s' = s \cdot \sigma + m, \qquad
    p = \operatorname{softmax}(s'), \qquad o = p\,v,
 
-with :math:`\sigma` the scale (:math:`1/\sqrt{E}` by default, :math:`E` the
-head dimension) and :math:`m` the mask. Each part of ``formats`` rounds one
-of them:
+where :math:`\sigma` is the scale (:math:`1 / \sqrt{E}` by default for head
+dimension :math:`E`) and :math:`m` is the attention mask. Each field of
+:class:`~mptorch.quant.AttentionFormats` governs one stage:
 
-- ``qk``, a :class:`~mptorch.quant.GemmFormats`, is the product
-  :math:`q\,k^\top`: its ``input_quant`` rounds :math:`q`, its
-  ``weight_quant`` :math:`k`, its ``fwd_mac`` multiplies, and its
-  ``output_quant`` rounds :math:`s`;
-- ``scores``, a :class:`~mptorch.quant.PointwiseFormats`, rounds
-  :math:`s \cdot \sigma`, computed in its carrier (round to odd included);
-- ``softmax``, a :class:`~mptorch.quant.SoftmaxFormats`, is the softmax, each
-  of its steps rounded as on :doc:`reductions`;
-- ``pv``, a :class:`~mptorch.quant.GemmFormats`, is the product
-  :math:`p\,v`: its ``input_quant`` rounds the probabilities, as FP8
-  attention rounds them before the second product, its ``weight_quant``
-  :math:`v`, and its ``output_quant`` the result.
+- ``qk`` (:class:`~mptorch.quant.GemmFormats`): computes :math:`q\,k^\top`.
+  ``input_quant`` rounds :math:`q`, ``weight_quant`` rounds :math:`k`,
+  ``fwd_mac`` controls the dot products, and ``output_quant`` rounds :math:`s`.
+- ``scores`` (:class:`~mptorch.quant.PointwiseFormats`): rounds the scaled
+  scores :math:`s \cdot \sigma` in the carrier (supporting
+  ``carrier_rounding=RoundMode.RO``).
+- ``softmax`` (:class:`~mptorch.quant.SoftmaxFormats`): rounds each step of the
+  softmax (:doc:`reductions`).
+- ``pv`` (:class:`~mptorch.quant.GemmFormats`): computes :math:`p\,v`.
+  ``input_quant`` rounds the attention probabilities (matching FP8 attention
+  recipes), ``weight_quant`` rounds :math:`v`, and ``output_quant`` rounds the
+  attention output.
 
-A part left ``None`` is PyTorch's own step, and with every part ``None``
-``qattention`` is ``F.scaled_dot_product_attention`` itself. Each step's
-result is stored in the operands' dtype, as an eager attention stores it.
-:meth:`AttentionFormats.uniform <mptorch.quant.AttentionFormats.uniform>`
-gives both products ``GemmFormats.uniform(mac, quant)`` and the softmax
-``SoftmaxFormats.uniform(mac, quant)``; under a ``BlockMac`` the products
-multiply block formats (MXFP8 attention) and the softmax is PyTorch's.
+Any omitted stage uses standard PyTorch arithmetic, and leaving all stages
+``None`` dispatches directly to ``F.scaled_dot_product_attention``. Each stage
+stores its intermediate result in the operands' dtype (matching eager
+attention).
+
+:meth:`AttentionFormats.uniform <mptorch.quant.AttentionFormats.uniform>` is a
+convenient constructor that assigns ``GemmFormats.uniform(mac, quant)`` to both
+products and ``SoftmaxFormats.uniform(mac, quant)`` to softmax (for a
+``BlockMac``, both products use block GEMMs while softmax stays in PyTorch).
 
 .. literalinclude:: ../../snippets/attention_qattention.py
    :language: python
@@ -58,229 +61,217 @@ multiply block formats (MXFP8 attention) and the softmax is PyTorch's.
 Where the steps differ from PyTorch's kernels
 ---------------------------------------------
 
-The steps are those of transformers' eager attention (``eager_attention_forward``),
-which is the arithmetic a recipe can give an eager model, rather than those
-of PyTorch's fused kernels, which have none to give:
+``qattention`` follows the exact step order of Hugging Face ``transformers``'
+``eager_attention_forward`` rather than PyTorch's fused SDPA kernels, so an
+SDPA model and its eager counterpart agree bit for bit under the same recipe:
 
-- **The scale** multiplies the product, :math:`(q\,k^\top) \cdot \sigma`.
-  PyTorch's math kernel scales :math:`q` and :math:`k` by
-  :math:`\sqrt{\sigma}` each before the product, and
-  ``nn.MultiheadAttention``'s ``need_weights=True`` path scales :math:`q` by
-  :math:`\sigma`.
-- **The softmax** of float16 and bfloat16 scores computes in float32 and
-  stores its result in their dtype, as Llama's eager attention does
-  (``softmax(..., dtype=torch.float32).to(q.dtype)``).
-- **A boolean mask** (``True`` attends), and ``is_causal``'s (the lower
-  triangle, aligned to the top left), are added as :math:`0` and
-  :math:`-\infty` in the scores' dtype; a float mask is added as it is,
-  converted to that dtype.
-- **A query the mask leaves without a key** attends to nothing: its
-  probabilities, its output and its gradients are zero, as in PyTorch's
-  kernels (``nn.MultiheadAttention``'s ``need_weights=True`` path gives NaN
-  there). Its scores are replaced before the softmax as well as after it,
-  since a row of :math:`-\infty` would carry NaN through the softmax's
-  gradient into every gradient of :math:`q` and :math:`k`.
-- **Dropout** is PyTorch's, after the softmax and before the probabilities
-  are rounded, whenever ``dropout_p`` is positive.
+- **Scale placement:** Multiplies scores *after* the product,
+  :math:`(q\,k^\top) \cdot \sigma`. (By contrast, PyTorch's math SDPA scales
+  both :math:`q` and :math:`k` by :math:`\sqrt{\sigma}` beforehand, and
+  ``nn.MultiheadAttention(need_weights=True)`` scales :math:`q` by
+  :math:`\sigma`.)
+- **Half-precision softmax:** For ``float16`` and ``bfloat16`` inputs, softmax
+  computes in ``float32`` and casts back to the input dtype (matching Llama's
+  eager attention).
+- **Masks:** Boolean masks (``True`` attends) and causal masks (``is_causal``,
+  top-left lower triangle) convert to ``0`` and ``-inf`` in the scores' dtype;
+  float masks are added directly in that dtype.
+- **Fully masked queries:** A query row with no unmasked keys produces zero
+  probabilities, zero output, and zero gradients (matching PyTorch's SDPA
+  kernels, whereas ``nn.MultiheadAttention(need_weights=True)`` produces NaN).
+  Scores are sanitized both before and after softmax so ``-inf`` rows cannot
+  inject NaNs into ``q`` or ``k`` gradients.
+- **Dropout:** Applied via PyTorch after softmax and before ``pv.input_quant``
+  whenever ``dropout_p > 0``.
 
 Grouped-query attention
 -----------------------
 
-With ``enable_gqa=True`` the keys and values have fewer heads than the
-queries, :math:`H_{kv}` dividing :math:`H`, and query head :math:`h` reads
-key head :math:`h / G` (:math:`G = H / H_{kv}`, rounded down). The key and
-value heads are repeated over their groups, as transformers' ``repeat_kv``
-and PyTorch's ``repeat_interleave`` repeat them, so ``enable_gqa=True`` is
-the same call on repeated heads, word for word: a key head's gradient is the
-sum of its copies'. This is what makes a model that passes ``enable_gqa`` to
-SDPA, one that calls ``repeat_kv`` first (transformers does, whenever there
-is a mask) and its eager twin compute the same words.
+When ``enable_gqa=True``, keys and values have fewer heads :math:`H_{kv}` than
+queries :math:`H` (with :math:`H_{kv}` dividing :math:`H`), and query head
+:math:`h` attends to key/value head :math:`\lfloor h / (H / H_{kv}) \rfloor`.
+MPTorch repeats key and value heads across groups via ``repeat_interleave``
+(identical to ``transformers``' ``repeat_kv``), summing gradients across copies
+in backward. Models passing ``enable_gqa=True``, models calling ``repeat_kv``
+explicitly, and eager models all produce bit-identical results.
 
 The gradients
 -------------
 
-The backward is each step's own: the two products' gradients are the
-matrix products of :doc:`arithmetic` in the ``igrad_mac`` and ``wgrad_mac``
-of ``qk`` and ``pv``, with their gradient quantizers; the softmax's is its
-closed form or PyTorch's gradient (:doc:`reductions`); the scale's and the
-mask's are PyTorch's. Stochastic rounding draws in the order an eager
-attention's calls would.
+Backward passes compose each stage's own backward: ``qk`` and ``pv`` use their
+configured ``igrad_mac`` / ``wgrad_mac`` and gradient quantizers; ``softmax``
+uses its closed-form or PyTorch backward (:doc:`reductions`); and scaling and
+masking use PyTorch autograd. Stochastic rounding draws occur in the exact
+order of an eager attention implementation.
 
 What attention costs
 --------------------
 
-``dev/benchmarks/timing/attention_ops.py`` times a causal attention over
-``[batch, heads, length, 64]`` against SDPA's math kernel (the unfused
-product, softmax and product), with both products in ``SplitMac(BinaryK(8,
-4), BinaryK(14, 8))`` and every operand, probability and softmax step
-rounded to ``BinaryK(8, 4)`` under RNE (an RTX 4060 laptop GPU and a Ryzen 9
-7940HS at 4.7 GHz, 2026-11-24):
+Timing causal attention on ``[batch, heads, L, 64]`` against PyTorch's math
+SDPA kernel (``SplitMac(BinaryK(8, 4), BinaryK(14, 8))``, ``Binary8p4``
+operands/probabilities/softmax, ``RNE``; RTX 4060 laptop GPU and Ryzen 9 7940HS
+at 4.7 GHz, ``dev/benchmarks/timing/attention_ops.py``, 2026-11-24):
 
 =================  ======  ===============  ===============
-batch x heads x L  CUDA    one CPU thread   sixteen threads
+batch × heads × L  CUDA    1 CPU thread     16 CPU threads
 =================  ======  ===============  ===============
-8 x 8 x 256        7.7x
-4 x 8 x 256                7.5x             4.6x
-2 x 8 x 1024               9.0x             5.3x
-4 x 16 x 1024      8.0x
-1 x 16 x 4096      7.5x
+8 × 8 × 256        7.7×    —                —
+4 × 8 × 256        —       7.5×             4.6×
+2 × 8 × 1024       —       9.0×             5.3×
+4 × 16 × 1024      8.0×    —                —
+1 × 16 × 4096      7.5×    —                —
 =================  ======  ===============  ===============
 
-Forward and backward together cost 8.6-10x on CUDA. On CUDA the two
-products take three quarters of the time and the softmax the rest: an
-attention costs what its products would cost as simulated layers.
-Stochastic rounding costs about three times RNE's time on CUDA, and much
-more on the CPU, whose vector tiles take the deterministic modes only.
+Forward and backward together cost 8.6–10× on CUDA, with the two GEMMs taking
+about 75% of the runtime and softmax taking 25%. Stochastic rounding costs ~3×
+``RNE`` on CUDA (and more on CPU, where vector tiles cover deterministic modes
+only).
 
 Flash attention
 ---------------
 
-``AttentionFormats(..., flash=FlashFormats(block_q, block_kv, ...))`` makes
-:func:`~mptorch.quant.qattention` compute FlashAttention-2's order
-(Algorithms 1 and 2 of arXiv:2307.08691) in place of the steps above. The
-two orders sum differently:
+Passing ``flash=FlashFormats(block_q, block_kv, ...)`` inside
+:class:`~mptorch.quant.AttentionFormats` switches
+:func:`~mptorch.quant.qattention` to **FlashAttention-2's online-softmax tile
+order** (Algorithms 1 and 2 of `arXiv:2307.08691
+<https://arxiv.org/abs/2307.08691>`__).
 
-- **The standard path** forms the whole row of scores, takes its maximum
-  :math:`m`, and divides each :math:`e_j = \exp(s_j - m)` by their sum
-  before the product with :math:`v`: :math:`o = \sum_j (e_j / \ell)\, v_j`.
-- **Flash** takes the keys ``block_kv`` at a time and keeps, for each
-  query, a running maximum :math:`m`, sum :math:`\ell` and output
-  :math:`O`. For each tile of scores :math:`S`, with :math:`m' =
-  \max(m, \max_j S_j)`, :math:`\tilde P = \exp(S - m')` and
-  :math:`\alpha = \exp(m - m')`, it updates :math:`\ell \leftarrow
-  \alpha\ell + \sum_j \tilde P_j` and :math:`O \leftarrow \alpha O +
-  \tilde P V`. It divides once, :math:`o = O / \ell`, and saves
-  :math:`L = m + \log \ell` for the backward. The scores are never held
-  whole.
+Instead of materializing the full :math:`L \times L` score matrix before
+dividing by :math:`\ell = \sum_j \exp(s_j - m)`, Flash processes keys in tiles
+of ``block_kv`` and maintains running per-query statistics :math:`m` (max),
+:math:`\ell` (normalizer), and :math:`O` (unnormalized output). For each tile
+of scores :math:`S`:
 
-The parts keep their roles, tile by tile. The three steps the standard path
-has no counterpart for are ``FlashFormats``' own slots:
+.. math::
 
-==========================  ==================================================
-step                        rounded by
-==========================  ==================================================
-q and k tiles               ``qk.input_quant``, ``qk.weight_quant``
-:math:`S = q_i k_j^\top`    ``qk``'s mac, then ``qk.output_quant``
-:math:`S \cdot` scale       ``scores``
-the mask                    added in the carrier; the maximum is exact
-:math:`\tilde P`            ``softmax.sub`` and ``softmax.exp``
-a tile's row sums           ``softmax.acc``
-:math:`\alpha`              ``flash.rescale``
-the updates of ℓ and O      ``flash.combine``, each computed in the carrier
-                            and rounded once
-:math:`\tilde P V`          ``pv.input_quant`` on :math:`\tilde P`,
-                            ``pv.weight_quant`` on the tile of ``v``, ``pv``'s
-                            mac
-:math:`O / \ell`            ``softmax.div``, then ``pv.output_quant`` once
-:math:`L`                   ``flash.lse``
-==========================  ==================================================
+   m' = \max(m, \max_j S_j), \qquad
+   \tilde P = \exp(S - m'), \qquad
+   \alpha = \exp(m - m'),
 
-- **Tiles.** The operand quantizers run per tile: ``q`` per query tile, and
-  ``k`` and ``v`` per key tile. A :class:`~mptorch.quant.ScaledQuant` then
-  scales each tile by its own maximum, as FA3 scales its FP8 blocks.
-  Elementwise quantizers, and MX block formats along the head dimension,
-  give the same words either way. Everything inside runs in
-  ``FlashFormats.carrier``, binary32 by default for float32, float16 and
-  bfloat16 operands. The output is stored in the operands' dtype.
-- **Causal tiles.** With ``is_causal``, the key tiles wholly above the
-  diagonal are skipped, which gives the words of computing them under the
-  same mask, since a masked tile adds exactly nothing. The tiles are known
-  from the shapes, so flash compiles into one graph. An explicit
-  ``attn_mask``'s tiles are all computed.
-- **Batched tiles.** Where the arithmetic cannot tell the tiles apart, each
-  key tile meets every query tile it reaches in one call: each step runs
-  once over all those rows, in the order of the key tiles, which gives the
-  words of one query tile at a time. That holds when both products and the
-  softmax's sums are mptorch's (a mac in each pass: ``FusedMac(None)``
-  multiplies in the carrier) and every slot is an elementwise, deterministic
-  :class:`~mptorch.quant.Quant`. The forward and the backward decide apart,
-  so a recipe whose gradients are PyTorch's still batches its forward.
-  These run one query tile at a time:
+.. math::
 
-  - PyTorch's own products, since cuBLAS's words for a taller product are
-    not its words for a tile;
-  - stochastic rounding, whose draws are keyed on an element's index in its
-    call;
-  - a :class:`~mptorch.quant.ScaledQuant`, which scales each tile by its own
-    maximum;
-  - a block format's quantizer or mac, and any other callable.
-- **The backward** is FA2's. First, :math:`D = \sum (dO \circ O)` per query,
-  under ``softmax.bwd_mul`` and ``softmax.bwd_acc``. Then for each tile:
-  :math:`P = \exp(S - L)`, unrounded, as the standard softmax's backward
-  takes the unrounded softmax; :math:`dV`, :math:`dP = dO\,V^\top`,
-  :math:`dS = P \circ (dP - D)` under ``softmax.bwd_sub`` and
-  ``softmax.bwd_out``, the scale's gradient as ``scores`` rounds it, then
-  :math:`dQ` and :math:`dK`. Each product is in its pass's mac and gradient
-  quantizer, and ``combine`` rounds each tile's addition to the three
-  gradients. The scores are recomputed from the saved quantized tiles.
-  When their product, its rounding or the scale's can draw random bits,
-  the forward keeps each tile's scores instead, so the backward sees the
-  forward's words.
-- **Rotations.** ``qk.rotation`` rotates ``q`` and ``k`` whole along the
-  head dimension, before the tile loop. Their gradients are summed in the
-  rotated basis and rotated back once. ``pv.rotation`` runs along the keys
-  within each tile.
-- **What it refuses.**
+   \ell \leftarrow \alpha\ell + \sum_j \tilde P_j, \qquad
+   O \leftarrow \alpha O + \tilde P V.
 
-  - ``dropout_p > 0``, since flash would draw its dropout per tile.
-  - A mask that requires grad, since flash gives the mask no gradient.
-  - :meth:`~mptorch.quant.Recipe.attention_parts`, since an eager
-    attention is three calls.
-  - ``QMultiheadAttention``'s ``need_weights=True``, since flash never forms
-    the weights.
+At the end of the loop, the output divides once (:math:`o = O / \ell`) and
+saves the log-sum-exp :math:`L = m + \log \ell` for backward.
 
-On GPT-2 small, the recipe ``fp8+attention`` of
-``examples/instrument/gpt2_perplexity.py`` puts every projection but
-``lm_head`` in FP8, the attention's operands and probabilities in E4M3, and
-the softmax in Binary14p8. Its products are mptorch's in the forward and
-PyTorch's in the backward, so flash batches its forward. Under it, flash gives
-a lower perplexity than the standard path, over WikiText-2's first 32,768
-tokens (an RTX 4060 laptop GPU, 2026-11-26, the mean of two runs):
+Tile-by-tile rounding slots
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+All standard ``AttentionFormats`` fields retain their roles per tile, while
+:class:`~mptorch.quant.FlashFormats` adds three slots (``rescale``,
+``combine``, ``lse``) for Flash-specific steps:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 32 68
+
+   * - Step
+     - Rounded by
+   * - Query and key tiles
+     - ``qk.input_quant``, ``qk.weight_quant``
+   * - :math:`S = q_i k_j^\top`
+     - ``qk`` mac, then ``qk.output_quant``
+   * - :math:`S \cdot \sigma`
+     - ``scores``
+   * - Mask and running max
+     - Mask added in carrier; maximum is exact
+   * - :math:`\tilde P`
+     - ``softmax.sub``, ``softmax.exp``
+   * - Tile row sums
+     - ``softmax.acc``
+   * - Rescale factor :math:`\alpha`
+     - ``flash.rescale``
+   * - Updates to :math:`\ell` and :math:`O`
+     - ``flash.combine`` (each computed in carrier and rounded once)
+   * - :math:`\tilde P V`
+     - ``pv.input_quant`` on :math:`\tilde P`, ``pv.weight_quant`` on :math:`v` tile, ``pv`` mac
+   * - Final :math:`O / \ell`
+     - ``softmax.div``, then ``pv.output_quant`` once
+   * - Saved :math:`L`
+     - ``flash.lse``
+
+Tiling, batching, backward, and restrictions
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- **Per-tile quantization & carrier:** Operand quantizers run per tile (``q``
+  per query tile; ``k`` and ``v`` per key tile), so a
+  :class:`~mptorch.quant.ScaledQuant` scales each tile by its own maximum—just
+  like FlashAttention-3's per-block FP8 scaling. Elementwise ``Quant`` and MX
+  blocks along the head dimension give identical results either way. Internal
+  steps compute in ``FlashFormats.carrier`` (``binary32`` by default for
+  ``float32``/``float16``/``bfloat16``) and store outputs in the input dtype.
+- **Causal tile skipping:** With ``is_causal=True``, key tiles strictly above
+  the diagonal are skipped cleanly (bit-identical to masking them, and static
+  in shape so ``torch.compile`` builds one graph). Explicit ``attn_mask``
+  tensors evaluate all tiles.
+- **Automatic batched-tile fast path:** When both GEMMs and softmax sums use
+  MPTorch macs (use ``FusedMac(None)`` for carrier-precision GEMMs) and every
+  quantizer slot is a deterministic elementwise :class:`~mptorch.quant.Quant`,
+  each key tile processes all reachable query rows in a single batched launch—
+  matching one-tile-at-a-time results bit for bit. Forward and backward decide
+  independently. PyTorch/cuBLAS products, stochastic rounding,
+  ``ScaledQuant``, block formats, and custom callables run one query tile at a
+  time.
+- **FlashAttention-2 backward:** Computes :math:`D = \sum (dO \odot O)` (under
+  ``softmax.bwd_mul`` and ``softmax.bwd_acc``), then loops over tiles
+  recomputing :math:`P = \exp(S - L)` (unrounded) and accumulating ``dV``,
+  ``dP``, ``dS`` (under ``softmax.bwd_sub`` and ``softmax.bwd_out``), ``dQ``,
+  and ``dK`` using ``flash.combine`` for tile additions. If score computation
+  or scaling is stochastic, forward saves each tile's scores instead of
+  recomputing them so backward sees the exact forward values.
+- **Rotations:** ``qk.rotation`` rotates ``q`` and ``k`` along the head
+  dimension once before the tile loop (rotating gradients back once);
+  ``pv.rotation`` rotates along keys inside each tile.
+- **Unsupported combinations:** Flash raises for ``dropout_p > 0``, masks with
+  ``requires_grad=True``, :meth:`~mptorch.quant.Recipe.attention_parts`, and
+  ``QMultiheadAttention(..., need_weights=True)``.
+
+Accuracy and performance
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+On pretrained GPT-2 small (WikiText-2 test, first 32,768 tokens; ``fp8+attention``
+recipe from ``examples/instrument/gpt2_perplexity.py``: FP8 projections except
+``lm_head``, E4M3 attention operands/probabilities, ``Binary14p8`` softmax; RTX
+4060, 2026-11-26):
 
 ===========================  ==========  ===========  ===================
-attention                    perplexity  tokens/s     one tile at a time
+Attention path               Perplexity  Tokens/s     One tile at a time
 ===========================  ==========  ===========  ===================
-standard path                28.59       2,965
-flash, 128 x 128 tiles       28.19       3,376        2,755
-flash, 64 x 64 tiles         28.25       3,081        1,495
+Standard path                28.59       2,965        —
+Flash (128 × 128 tiles)      28.19       3,376        2,755
+Flash (64 × 64 tiles)        28.25       3,081        1,495
 ===========================  ==========  ===========  ===================
 
-Flash alone, nothing rounded, gives float32's 26.76. A likely reason for
-flash's lower perplexity, not verified: the probabilities are rounded to
-E4M3. The standard path rounds them after the division, where most of a
-1,024-key row's probabilities lie near :math:`1/1024`, below E4M3's smallest
-normal value :math:`2^{-6}`. Flash rounds :math:`\tilde P`, whose largest
-entry in each row is 1.
+Unquantized Flash matches ``float32``'s 26.76 perplexity. Under E4M3
+probabilities, Flash likely improves perplexity because it quantizes
+unnormalized :math:`\tilde P` (peak ``1.0`` per row) rather than normalized
+probabilities (typically near :math:`1/1024`, below E4M3's smallest normal
+:math:`2^{-6}`).
 
-**Cost.** A causal attention over ``[1, 8, L, 64]`` under E4M3 operand
-quantizers, with 128 x 128 tiles (``dev/benchmarks/timing/flash_attention.py``):
+.. note::
 
-- **Memory.** On CUDA, flash holds 42 MiB at :math:`L = 4096` where the
-  standard path holds 1,592 MiB (91 and 2,080 MiB with the backward). The
-  batched path holds a key tile's scores for every query row it reaches,
-  about 1.6 times the peak of one tile at a time, and under a tenth of the
-  standard path's.
-- **CUDA time.** One query tile at a time, each pair of tiles is about
-  twenty kernel launches, and flash takes 5 to 8 times the standard path's
-  time. Batched, with every product and sum ``FusedMac(None)``, it runs 1.7
-  times faster than that at :math:`L = 512` and 4.4 times at 4,096, and from
-  :math:`L = 1024` it is faster than the standard path in the same recipe
-  (0.44 of its time at 4,096, 0.57 with the backward), since it skips the
-  causal tiles.
-- **CUDA graphs.** ``torch.compile(fn, fullgraph=True,
-  backend="cudagraphs")`` records flash's kernels and replays them, which
-  saves the launches' host time and changes no word, forward or backward.
-  The batched path then runs another 1.09-1.17 times faster, after a compile
-  of a few seconds. Under stochastic rounding each call still draws its own
-  random bits. Inductor, the default backend, generates kernels of its own
-  for the elementwise steps. They round some results differently, by about
-  an ulp of binary32, and the compile's time and memory grow with the
-  sequence's length.
-- **CPU time.** Flash is faster than the standard path, by 1.2-2.6x on 16
-  threads and 1.7-3.8x on one. It works on cache-sized tiles, skips the
-  causal tiles, and makes no passes over the whole score matrix. Batching
-  gains less here (1.05-1.85x on 16 threads, forward), since a CPU call
-  costs little next to its arithmetic.
+   **Memory & speed profile** (causal ``[1, 8, L, 64]``, E4M3 operands,
+   128×128 tiles; ``dev/benchmarks/timing/flash_attention.py``):
+
+   - **CUDA memory:** At :math:`L = 4096`, Flash uses **42 MiB** forward
+     (**91 MiB** forward+backward) vs. **1,592 MiB** (**2,080 MiB**) for the
+     standard path. Batched tiles use ~1.6× the single-tile peak (still under
+     10% of the standard path).
+   - **CUDA speed:** Single-tile Flash launches ~20 kernels per tile pair (5–8×
+     slower than standard). Batched tiles (with ``FusedMac(None)``) run
+     1.7–4.4× faster than single-tile and overtake the standard path from
+     :math:`L = 1024` onward (**0.44×** forward and **0.57×** forward+backward
+     at :math:`L = 4096`) by skipping causal tiles.
+   - **CUDA graphs vs. Inductor:** ``torch.compile(fn, fullgraph=True,
+     backend="cudagraphs")`` cuts host launch overhead by another 1.09–1.17×
+     while staying bit-identical (including fresh stochastic draws per call).
+     Inductor can introduce ~1-ulp differences in elementwise ops and grows in
+     compile time with sequence length.
+   - **CPU speed:** Flash is **1.2–2.6×** faster on 16 threads (**1.7–3.8×**
+     on 1 thread) due to cache-sized tiles and causal skipping; batching adds
+     another 1.05–1.85× on 16 threads.
 
 .. literalinclude:: ../../snippets/attention_flash.py
    :language: python

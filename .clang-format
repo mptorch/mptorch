@@ -42,7 +42,7 @@ ReflowComments: false
 
 # Leave include and using-declaration order alone: the Metal sources are
 # flattened from their includes in order (setup.py's embed_metal_sources),
-# and sorting the using-declarations would only rewrite the 256 generated
+# and sorting the using-declarations would only rewrite the 352 generated
 # instantiation units.
 SortIncludes: false
 SortUsingDeclarations: false

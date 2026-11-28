@@ -405,7 +405,7 @@ namespace mptorch::gemm_mps
     return accumulated_source("BlockSplitArgs", a);
   }
 
-  // The odd carrier step's Args, for the sixteen the odd ops build: four
+  // The odd carrier step's Args, for the sixteen odd GEMM ops: four
   // single-format ones, two cross-family ones, four palette ones and six
   // accumulated ones.
   template <class Base>

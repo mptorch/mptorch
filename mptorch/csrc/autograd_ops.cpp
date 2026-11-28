@@ -52,12 +52,12 @@ namespace
   }
 
   // The boxed Autograd kernel: boxed (arguments on the stack, one kernel for
-  // every schema), so that one function serves all sixty-six ops. It raises
-  // when a gradient would be expected, with a message for what the op is (a
-  // GEMM, a conv pass, the block GEMM, a block pack, the narrowing store, or
-  // an elementwise quantizer), and otherwise redispatches to the backend
-  // kernel below the autograd keys, which is what a plain fallthrough would
-  // have done.
+  // every schema), so that one function serves all 92 ops. It raises when a
+  // gradient would be expected, with a message for what the op is (a GEMM, a
+  // conv pass, the block GEMM, a block pack, the narrowing store, a fused
+  // pointwise or PWL op, or an elementwise quantizer), and otherwise
+  // redispatches to the backend kernel below the autograd keys, which is what
+  // a plain fallthrough would have done.
   void raise_on_grad(const c10::OperatorHandle &op, c10::DispatchKeySet ks,
                      torch::jit::Stack *stack)
   {

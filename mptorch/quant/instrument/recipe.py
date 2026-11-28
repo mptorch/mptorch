@@ -1,39 +1,30 @@
-"""Recipes: the formats each part of a model computes in, as one value.
+"""Recipes: the formats each part of a model computes in, represented as one value.
 
-A model is converted (:func:`mptorch.quant.convert`) from a recipe rather
-than layer by layer. The recipe names, for each *kind* of computation, the
-formats it runs in, and rules override them for parts of the model chosen by
-name, by type or by a predicate:
+A model is converted (:func:`mptorch.quant.convert`) from a recipe rather than layer by layer.
+A recipe names the formats for each *kind* of computation, and rules override them for parts of
+the model chosen by name, type, or predicate:
 
-* :class:`GemmFormats` is the value of the three GEMM kinds: ``linear`` (a
-  product with a weight, as in ``nn.Linear``), ``conv`` and ``matmul`` (a
-  product of two activations). It holds the operand and gradient quantizers,
-  the output rounding, and one mac for each of the three passes, and builds a
-  fresh format container for a layer on each call
-  (:meth:`GemmFormats.affine`, :meth:`GemmFormats.conv`,
-  :meth:`GemmFormats.matmul`).
-* :class:`~mptorch.quant.ActivationFormats` is the value of the
-  ``activation`` kind (GELU, SiLU, sigmoid, tanh, hardswish, hardsigmoid,
-  ReLU), and :class:`~mptorch.quant.PointwiseFormats` that of the
-  ``elementwise`` kind (a model's additions, products, quotients and the
-  other pointwise ops with an mptorch twin, which only
-  :class:`~mptorch.quant.simulate` reaches) and of the ``embedding`` kind.
-* :class:`~mptorch.quant.SoftmaxFormats` is the value of the ``softmax``
-  kind, :class:`~mptorch.quant.NormFormats` that of the ``norm`` kind (layer,
-  RMS, group and batch norms), and :class:`~mptorch.quant.ReductionFormats`
-  that of the ``reduction`` kind (a model's ``torch.sum`` and ``torch.mean``
-  calls, which only :class:`~mptorch.quant.simulate` reaches).
-* :class:`~mptorch.quant.AttentionFormats` is the value of the ``attention`` kind
-  (``F.scaled_dot_product_attention``, and ``nn.MultiheadAttention``'s core),
-  made of the values above: a :class:`GemmFormats` for each of its two
-  products, a softmax's and a pointwise op's formats.
-* :class:`Rule` gives some kinds their values where its ``where`` matches.
-* :class:`Recipe` is an ordered set of rules, of which the last that matches
-  and names a kind wins: :meth:`Recipe.resolve` answers what one module
-  computes in.
+* :class:`GemmFormats` configures the three GEMM kinds: ``linear`` (a product with a weight, as
+  in ``nn.Linear``), ``conv``, and ``matmul`` (a product of two activations). It holds operand
+  and gradient quantizers, output rounding, and one MAC per pass. Calling
+  :meth:`GemmFormats.affine`, :meth:`GemmFormats.conv`, or :meth:`GemmFormats.matmul` builds a
+  fresh format container for a layer.
+* :class:`~mptorch.quant.ActivationFormats` configures ``activation`` (GELU, SiLU, sigmoid,
+  tanh, hardswish, hardsigmoid, ReLU). :class:`~mptorch.quant.PointwiseFormats` configures
+  ``embedding`` and ``elementwise`` (additions, products, quotients, and other pointwise ops
+  with an MPTorch twin, which only :func:`~mptorch.quant.simulate` reaches).
+* :class:`~mptorch.quant.SoftmaxFormats` configures ``softmax``, and
+  :class:`~mptorch.quant.NormFormats` configures ``norm`` (layer, RMS, group, and batch norms).
+  :class:`~mptorch.quant.ReductionFormats` configures ``reduction`` (``torch.sum`` and
+  ``torch.mean``, which only :func:`~mptorch.quant.simulate` reaches).
+* :class:`~mptorch.quant.AttentionFormats` configures ``attention``
+  (``F.scaled_dot_product_attention`` and the core of ``nn.MultiheadAttention``). It combines a
+  :class:`GemmFormats` for each of its two products with softmax and pointwise formats.
+* :class:`Rule` assigns formats to one or more kinds wherever its ``where`` matcher applies.
+* :class:`Recipe` is an ordered sequence of rules where the last matching rule naming a kind
+  wins. :meth:`Recipe.resolve` returns the formats a given module computes in.
 
-A kind a recipe does not mention, and a kind it sets to ``None``, stay plain
-PyTorch.
+Any kind omitted from a recipe, or explicitly set to ``None``, stays plain PyTorch.
 """
 
 from collections.abc import Callable, Mapping
@@ -344,76 +335,84 @@ def _counting_quant(q: Any, tally: Any, slot: str, pass_: str | None = None) -> 
 
 @dataclass(frozen=True, kw_only=True)
 class GemmFormats:
-    """The formats of one GEMM-shaped layer: its quantizers and one mac per pass.
+    """Formats of one GEMM-shaped layer: its quantizers and one MAC per pass.
 
-    It is the value a :class:`Recipe` gives the ``linear``, ``conv`` and
-    ``matmul`` kinds, and it builds the format container that a
-    :class:`~mptorch.quant.QLinear`, a ``QConv1d/2d/3d`` or a
-    :class:`~mptorch.quant.QMatmul` reads: :meth:`affine`, :meth:`conv` and
-    :meth:`matmul` return a new one on each call, so that no two layers share
-    a container.
+    A :class:`Recipe` assigns this value to the ``linear``, ``conv``, and ``matmul`` kinds. It
+    builds the format container read by :class:`~mptorch.quant.QLinear`, ``QConv1d/2d/3d``, or
+    :class:`~mptorch.quant.QMatmul`. Calling :meth:`affine`, :meth:`conv`, or :meth:`matmul`
+    returns a fresh container so no two layers share state.
 
-    Each of the three passes (the forward product, the input gradient and the
-    weight gradient) runs in its own mac, or in PyTorch's own arithmetic when
-    its mac is ``None``. A mac is a :class:`~mptorch.quant.SplitMac`, a
-    :class:`~mptorch.quant.FusedMac` or a :class:`~mptorch.quant.BlockMac`;
-    a format means ``SplitMac(fmt, fmt)`` (a :class:`mptorch.BlockFormat`,
-    ``BlockMac(fmt)``). A ``BlockMac``'s two operands are the pass's two, in
-    order: (input, weight) for the forward, (gradient, weight) for the input
-    gradient and (gradient, input) for the weight gradient, or (a, b), (grad,
-    b) and (a, grad) for a matmul.
+    Each of the three passes (forward pass, input gradient, and weight gradient) runs in its own
+    MAC, or in PyTorch arithmetic when its MAC is ``None``. A MAC slot accepts a
+    :class:`~mptorch.quant.SplitMac`, :class:`~mptorch.quant.FusedMac`,
+    :class:`~mptorch.quant.BlockMac`, a :class:`~mptorch.Number` (equivalent to
+    ``SplitMac(fmt, fmt)``), or a :class:`~mptorch.BlockFormat` (equivalent to
+    ``BlockMac(fmt)``). A ``BlockMac`` pairs the pass's two operands in order:
+    ``(input, weight)``, ``(gradient, weight)``, and ``(gradient, input)`` for affine layers, or
+    ``(a, b)``, ``(grad, b)``, and ``(a, grad)`` for matmul.
 
-    ``fwd_mac`` may hold a :class:`~mptorch.quant.Palette`: the layer then
-    computes each output neuron (a convolution's output channel, a matmul's
-    output column) in the palette entry its map gives, and ``output_quant``
-    may give each entry its own rounding, as a tuple of one quantizer per
-    entry (or a ``Palette`` of formats, meaning ``Quant(fmt)`` each). The map
-    is the layer's, set with :func:`~mptorch.quant.set_palette_maps_` once
-    the model is converted or simulated; until then every output computes in
-    entry 0. The gradient passes take one mac each.
+    ``fwd_mac`` may hold a :class:`~mptorch.quant.Palette`. Each output neuron, output channel,
+    or output column then runs in the palette entry selected by the layer's map.
+    ``output_quant`` may also provide one quantizer per entry as a tuple (or a ``Palette`` of
+    formats, meaning ``Quant(fmt)`` each). Set maps with :func:`~mptorch.quant.set_palette_maps_`
+    after conversion or simulation; until then, every output uses entry 0. Backward pass MACs
+    take a single format each.
 
-    The quantizer slots are those of :class:`~mptorch.quant.QAffineFormats`,
-    plus ``output_quant``, which rounds the forward result after the bias is
-    added, with a straight-through gradient. Each takes a
-    :class:`~mptorch.quant.Quant`, a :class:`~mptorch.quant.ScaledQuant`, a
-    :class:`~mptorch.quant.BlockQuant`, a format (meaning ``Quant(fmt)``, or
-    ``BlockQuant(fmt)`` for a block format) or any stateless callable. A
-    module is refused, since every layer the recipe matches would share its
-    state. For a matmul, ``input_quant`` and ``weight_quant`` are ``a``'s and
-    ``b``'s, ``igrad_quant`` and ``wgrad_quant`` the two gradients', and the
-    bias slots are not used. The recompute flags are passed on as they are
-    (``recompute_a`` and ``recompute_b`` for a matmul).
+    The quantizer slots match :class:`~mptorch.quant.QAffineFormats`, plus ``output_quant`` to
+    round the forward pass result after bias addition with a straight-through gradient. Each slot
+    accepts a :class:`~mptorch.quant.Quant`, :class:`~mptorch.quant.ScaledQuant`,
+    :class:`~mptorch.quant.BlockQuant`, a format (``Quant(fmt)`` or ``BlockQuant(fmt)``), or any
+    stateless callable. ``nn.Module`` instances are rejected because matched layers would share
+    their state. For matmul, ``input_quant`` and ``weight_quant`` apply to ``a`` and ``b``,
+    ``igrad_quant`` and ``wgrad_quant`` apply to their gradients, bias slots are unused, and the
+    recompute flags map to ``recompute_a`` and ``recompute_b``.
 
-    ``rotation`` (a :class:`~mptorch.quant.Hadamard`) rotates both operands
-    of the forward product along K before their quantizers run, and rotates
-    each gradient back, so the layer computes the same function in exact
-    arithmetic and its gradients are those of that function. It helps the
-    MX block formats and not NVFP4 (``kernels/block.rst``, "Rotating before
-    block quantization"). The gradient passes multiply the rotated operands.
-    A convolution takes no rotation.
+    ``rotation`` rotates both forward pass operands along ``K`` before quantization and rotates
+    each gradient back, preserving exact-arithmetic equivalence. This benefits MX block formats
+    rather than NVFP4 (see :doc:`/kernels/block`). Backward passes multiply the rotated operands.
+    Convolutions do not support rotation.
 
     Args:
-        input_quant, weight_quant, bias_quant (optional): the forward
-            operands' quantizers. Default: ``None``
-        output_quant (optional): rounds the forward result; with a palette
-            ``fwd_mac``, one rounding per entry may be given, as a tuple.
-            Default: ``None``
-        fwd_mac, igrad_mac, wgrad_mac (optional): each pass's mac.
-            Default: ``None``, PyTorch's arithmetic.
-        igrad_quant, wgrad_quant, bgrad_quant (optional): the output
-            gradient's quantizer for the input gradient, the weight gradient
-            and the bias gradient. Default: ``None``
-        recompute_input, recompute_weight (bool, optional): as for
-            :class:`~mptorch.quant.QAffineFormats`. Default: ``None``
-        rotation (Hadamard, optional): the rotation of the forward
-            product's operands along K. Default: ``None``
+        input_quant: Forward input (or matmul ``a``) quantizer. Accepts a
+            :class:`~mptorch.quant.Quant`, :class:`~mptorch.quant.ScaledQuant`,
+            :class:`~mptorch.quant.BlockQuant`, a format (:class:`~mptorch.Number` or
+            :class:`~mptorch.BlockFormat`), any stateless callable, or ``None``. Default: ``None``.
+        weight_quant: Forward weight (or matmul ``b``) quantizer. Accepts the same types as
+            ``input_quant``. Default: ``None``.
+        bias_quant: Forward bias quantizer (unused for matmul). Accepts the same types as
+            ``input_quant``. Default: ``None``.
+        output_quant: Forward output quantizer applied after bias addition. Accepts the same
+            types as ``input_quant``, or with a palette ``fwd_mac``, a tuple of one quantizer
+            per palette entry (or a :class:`~mptorch.quant.Palette` of formats). Default:
+            ``None``.
+        fwd_mac: Forward pass MAC arithmetic. Accepts a :class:`~mptorch.quant.SplitMac`,
+            :class:`~mptorch.quant.FusedMac`, :class:`~mptorch.quant.BlockMac`, a format
+            (:class:`~mptorch.Number` or :class:`~mptorch.BlockFormat`), a palette MAC, or
+            ``None`` for PyTorch arithmetic. Default: ``None``.
+        igrad_mac: Input-gradient (or matmul ``a``-gradient) pass MAC arithmetic. Accepts the
+            same non-palette types as ``fwd_mac``, or ``None`` for PyTorch arithmetic. Default:
+            ``None``.
+        wgrad_mac: Weight-gradient (or matmul ``b``-gradient) pass MAC arithmetic. Accepts the
+            same non-palette types as ``fwd_mac``, or ``None`` for PyTorch arithmetic. Default:
+            ``None``.
+        igrad_quant: Output-gradient quantizer for the input-gradient (or ``a``-gradient) pass.
+            Accepts the same types as ``input_quant``. Default: ``None``.
+        wgrad_quant: Output-gradient quantizer for the weight-gradient (or ``b``-gradient) pass.
+            Accepts the same types as ``input_quant``. Default: ``None``.
+        bgrad_quant: Output-gradient quantizer for the bias-gradient pass (unused for matmul).
+            Accepts the same types as ``input_quant``. Default: ``None``.
+        recompute_input: Whether to re-quantize the saved input (or ``a``) during the backward
+            pass, as in :class:`~mptorch.quant.QAffineFormats`. Default: ``None``.
+        recompute_weight: Whether to re-quantize the saved weight (or ``b``) during the backward
+            pass, as in :class:`~mptorch.quant.QAffineFormats`. Default: ``None``.
+        rotation: Hadamard rotation applied to forward pass operands along ``K`` and inverted on
+            gradients. Default: ``None``.
 
     Raises:
-        TypeError: for a slot of the wrong type, or a module in a quantizer
-            slot.
-        ValueError: for a palette in a gradient pass's mac, a tuple of output
-            roundings whose length is not ``fwd_mac``'s palette's, or any
-            error a mac raises when it is resolved.
+        TypeError: If a slot has an unsupported type or a quantizer slot receives an
+            ``nn.Module``.
+        ValueError: If a gradient pass MAC holds a palette, if ``output_quant`` has a tuple
+            length different from the palette size of ``fwd_mac``, or if resolving a MAC fails.
 
     Example::
 
@@ -458,12 +457,21 @@ class GemmFormats:
     def uniform(
         cls, mac: Any, quant: Any = None, *, grad_mac: Any = _SAME, grad_quant: Any = _SAME
     ) -> GemmFormats:
-        """Every pass in ``mac``, and every operand and gradient rounded by ``quant``.
+        """Build a :class:`GemmFormats` using ``mac`` for every pass and ``quant`` for operands.
 
-        ``grad_mac`` and ``grad_quant`` give the two gradient passes their own
-        mac and the output gradient its own quantizer; they default to
-        ``mac`` and ``quant``. The bias, its gradient and the output are left
-        unrounded.
+        Bias, bias gradient, and output are left unrounded.
+
+        Args:
+            mac: Forward pass MAC arithmetic (and default for backward passes). Accepts a
+                :class:`~mptorch.quant.SplitMac`, :class:`~mptorch.quant.FusedMac`,
+                :class:`~mptorch.quant.BlockMac`, a format, a palette MAC, or ``None``.
+            quant: Quantizer for forward operands (and default for output gradients). Accepts
+                a quantizer object, a format, a stateless callable, or ``None``. Default:
+                ``None``.
+            grad_mac: MAC arithmetic for ``igrad_mac`` and ``wgrad_mac``. Accepts any
+                non-palette MAC type or ``None``. Defaults to ``mac``.
+            grad_quant: Quantizer for ``igrad_quant`` and ``wgrad_quant``. Accepts the same
+                types as ``quant``. Defaults to ``quant``.
         """
         grad_mac = mac if grad_mac is _SAME else grad_mac
         grad_quant = quant if grad_quant is _SAME else grad_quant
@@ -479,7 +487,7 @@ class GemmFormats:
 
     @property
     def palette(self) -> int:
-        """The number of entries of ``fwd_mac``'s palette, or 0 without one."""
+        """Number of entries in the palette of ``fwd_mac``, or ``0`` if none."""
         return _palette_length(self.fwd_mac)
 
     @property
@@ -521,13 +529,14 @@ class GemmFormats:
         return formats
 
     def affine(self, *, _tally: Any = None) -> QAffineFormats:
-        """A new ``QAffineFormats`` for a Linear layer, with these formats.
+        """Build a new :class:`~mptorch.quant.QAffineFormats` for a linear layer.
 
-        With a palette ``fwd_mac`` it holds the layer's map (``None`` until
-        :func:`~mptorch.quant.set_palette_maps_` sets it), and its forward
-        computes each output neuron in its entry, rounded by its entry's
-        ``output_quant``. ``_tally`` (``simulate(events=True)``'s) makes a
-        container that counts its casts there."""
+        When ``fwd_mac`` holds a palette, the container stores the layer's map (``None`` until
+        :func:`~mptorch.quant.set_palette_maps_` sets it). Its forward pass computes each output
+        neuron in its mapped entry and rounds it with that entry's ``output_quant``. Passing
+        ``_tally`` (used internally by ``simulate(..., events=True)``) builds a counting
+        container.
+        """
         fwd_count, igrad_count, wgrad_count = (_counting(_tally, p) for p in _PASSES)
         # each pass's two operands, in its GEMM's order: x @ w^T, g @ w, g^T @ x
         fwd_ops = (self.input_quant, self.weight_quant)
@@ -572,12 +581,13 @@ class GemmFormats:
         return self._affine_slots(formats, _tally)
 
     def conv(self, *, _tally: Any = None) -> QAffineFormats:
-        """A new ``QAffineFormats`` for a ``QConv1d/2d/3d``, with these formats
-        (``_tally``: as for :meth:`affine`).
+        """Build a new :class:`~mptorch.quant.QAffineFormats` for ``QConv1d/2d/3d``.
+
+        ``_tally`` behaves as in :meth:`affine`.
 
         Raises:
-            TypeError: if a pass's mac is a ``BlockMac``: there is no block
-                convolution.
+            TypeError: If any pass uses a ``BlockMac`` or if ``rotation`` is set, since
+                convolutions support neither.
         """
         if self._has_block_mac:
             raise TypeError(
@@ -614,13 +624,12 @@ class GemmFormats:
         return self._affine_slots(formats, _tally)
 
     def matmul(self, *, _tally: Any = None) -> QMatmulFormats:
-        """A new ``QMatmulFormats`` for a ``QMatmul``, with these formats
-        (``_tally``: as for :meth:`affine`).
+        """Build a new :class:`~mptorch.quant.QMatmulFormats` for :class:`~mptorch.quant.QMatmul`.
 
-        When all three passes are ``BlockMac`` s it is
-        :func:`~mptorch.quant.block_matmul_formats`'s container, which packs
-        an operand in a square-tiled format once and reads it again in
-        backward, with the quantizers this value sets in place of its own.
+        ``_tally`` behaves as in :meth:`affine`. When all three passes use ``BlockMac``
+        instances, this returns the container built by
+        :func:`~mptorch.quant.block_matmul_formats`, which packs square-tiled operands once and
+        reuses them in the backward pass, with any quantizers set on this object applied on top.
         """
         macs = (self.fwd_mac, self.igrad_mac, self.wgrad_mac)
         fwd_count, igrad_count, wgrad_count = (_counting(_tally, p) for p in _PASSES)
@@ -677,9 +686,11 @@ class GemmFormats:
         return self._rotated(formats, ("a_quant", "b_quant"), _MATMUL_GRADS)
 
     def label(self) -> str:
-        """A one-line summary of the formats, for reports: the mac (each
-        pass's, if they differ), then the quantizers that are set, named once
-        for the operands and once for the gradients when they agree."""
+        """Return a one-line summary of the formats for reports.
+
+        Lists the MAC (per pass if they differ) followed by configured quantizers, collapsing
+        matching operand or gradient pairs into shared labels.
+        """
         macs = [_mac_label(getattr(self, name)) for name in _MAC_SLOTS]
         if macs[1:] == macs[:1] * 2:
             parts = [f"mac {macs[0]}"]
@@ -757,35 +768,40 @@ def _checked_kind(kind: str, value: Any) -> Any:
 
 @dataclass(frozen=True)
 class Rule:
-    """Formats for some kinds, wherever ``where`` matches.
+    """Formats for one or more computation kinds wherever ``where`` matches.
 
-    ``where`` chooses the modules by their qualified name, as
-    ``model.named_modules()`` gives it (``""`` is the model itself), in one of
-    three forms:
+    ``where`` selects modules using their qualified name from ``model.named_modules()``
+    (``""`` is the root module) in one of three forms:
 
-    * a glob, matched against the whole name with
-      :func:`fnmatch.fnmatchcase`: ``*`` matches any run of characters, dots
-      included, so ``"encoder.*"`` matches every module below ``encoder`` and
-      ``"*"`` every module;
+    * a glob string matched against the full name with :func:`fnmatch.fnmatchcase`, where ``*``
+      matches any characters including dots (so ``"encoder.*"`` matches every module under
+      ``encoder`` and ``"*"`` matches all modules);
     * a type, or a tuple of types, matched with ``isinstance``;
-    * a predicate, called as ``where(name, module)``.
+    * a predicate called as ``where(name, module)``.
 
-    ``kinds`` maps a kind to its formats (a :class:`GemmFormats` for the
-    three GEMM kinds, an :class:`~mptorch.quant.ActivationFormats` for
-    ``activation``, a :class:`~mptorch.quant.PointwiseFormats` for
-    ``elementwise`` and ``embedding``, a :class:`~mptorch.quant.SoftmaxFormats`
-    for ``softmax``, a :class:`~mptorch.quant.NormFormats` for ``norm``, a
-    :class:`~mptorch.quant.ReductionFormats` for ``reduction``, an
-    :class:`~mptorch.quant.AttentionFormats` for ``attention``), or to
-    ``None`` for plain PyTorch, and
-    ``gemm`` names the three GEMM kinds at once. ``site``
-    restricts the rule to one call site inside a module, such as the first of
-    an attention block's two activation products; ``None`` matches every site.
+    Each kind in ``kinds`` maps to its format object or ``None`` for plain PyTorch. Use
+    :class:`GemmFormats` for ``linear``, ``conv``, and ``matmul`` (or ``gemm`` for all three),
+    :class:`~mptorch.quant.ActivationFormats` for ``activation``, and
+    :class:`~mptorch.quant.PointwiseFormats` for ``elementwise`` and ``embedding``. Use
+    :class:`~mptorch.quant.SoftmaxFormats` for ``softmax``,
+    :class:`~mptorch.quant.NormFormats` for ``norm``,
+    :class:`~mptorch.quant.ReductionFormats` for ``reduction``, and
+    :class:`~mptorch.quant.AttentionFormats` for ``attention``.
+
+    Args:
+        where: Module matcher as a glob string, a type or tuple of types, or a predicate
+            ``(name, module) -> bool``.
+        kinds: Mapping or iterable of ``(kind, formats)`` pairs assigning each kind its format
+            value or ``None``. Default: ``()``.
+        site: Optional call-site string (such as ``"matmul#0"``) restricting the rule to one
+            call site inside a matched module, or ``None`` to match every site. Default:
+            ``None``.
 
     Raises:
-        TypeError: for an unknown kind, a value that is not the kind's
-            formats or ``None``, or a ``where`` of none of the three forms.
-        ValueError: for a ``BlockMac`` given to the ``conv`` kind.
+        TypeError: For an unknown kind, a format value of the wrong type, or an invalid
+            ``where`` matcher.
+        ValueError: For a ``BlockMac`` assigned to ``conv`` or ``gemm``, or ``RoundMode.RO``
+            carrier rounding on ``embedding``.
     """
 
     where: Where
@@ -807,7 +823,10 @@ class Rule:
         object.__setattr__(self, "kinds", _kinds(dict(pairs)))
 
     def matches(self, name: str, module: nn.Module, site: Any = None) -> bool:
-        """Whether this rule applies to ``module``, named ``name``, at ``site``."""
+        """Return whether this rule applies to ``module`` named ``name`` at ``site``.
+
+        ``site`` is an optional call-site string (such as ``"matmul#0"``) or ``None``.
+        """
         if self.site is not None and self.site != site:
             return False
         where = self.where
@@ -826,21 +845,25 @@ class Rule:
 
 
 class Recipe:
-    """Which formats each part of a model computes in.
+    """Ordered collection of rules defining which formats each part of a model uses.
 
-    ``Recipe(**kinds)`` gives every module the formats of each kind named
-    (``linear``, ``conv``, ``matmul``, or ``gemm`` for all three;
-    ``activation``, ``elementwise``, ``embedding``, ``softmax``, ``norm``,
-    ``reduction``, ``attention``), and
-    :meth:`override` adds a rule for some modules. Rules are applied in
-    order, so a later rule wins for the kinds it names, and a kind it does not
-    name keeps what the earlier rules gave it. A kind no rule names, and one
-    set to ``None``, stays plain PyTorch. ``Recipe(rules, **kinds)`` starts
-    from a sequence of :class:`Rule` values, after the keywords' rule.
+    ``Recipe(**kinds)`` sets default formats for every module across the named kinds
+    (``linear``, ``conv``, ``matmul``, or ``gemm`` for all three, plus ``activation``,
+    ``elementwise``, ``embedding``, ``softmax``, ``norm``, ``reduction``, and ``attention``).
+    :meth:`override` appends a rule for matching modules. Rules are evaluated in order: the
+    last matching rule naming a kind wins, while unnamed kinds keep earlier values. Any kind
+    not named, or set to ``None``, remains plain PyTorch.
 
-    A recipe is immutable: :meth:`override` returns a new one. The same
-    recipe can convert several models, and its formats build a new container
-    for every layer.
+    A recipe is immutable: :meth:`override` and :meth:`attention_parts` return new recipes.
+    The same recipe can convert multiple models because each layer receives a fresh format
+    container.
+
+    Args:
+        rules: Positional tuple or list of :class:`Rule` objects applied after any keyword
+            defaults. Default: ``()``.
+        **kinds: Default format values (or ``None``) by kind name, applied to ``"*"``. Accepts
+            the format class for each kind (such as :class:`GemmFormats` or
+            :class:`~mptorch.quant.NormFormats`) or ``None``.
 
     Example::
 
@@ -876,34 +899,32 @@ class Recipe:
         return f"Recipe({list(self.rules)!r})"
 
     def override(self, where: Where, *, site: Any = None, **kinds: Any) -> Recipe:
-        """A new recipe with one more rule, which wins over the earlier ones
-        for the kinds it names (see :class:`Rule` for ``where`` and ``site``)."""
+        """Return a new recipe with one additional rule overriding earlier rules.
+
+        Args:
+            where: Module matcher accepted by :class:`Rule`.
+            site: Optional call-site string (such as ``"matmul#0"``) or ``None``.
+            **kinds: Format objects (or ``None``) keyed by computation kind name.
+        """
         return Recipe((*self.rules, Rule(where, kinds, site)))
 
     def attention_parts(self, where: Where, formats: AttentionFormats) -> Recipe:
-        """A new recipe that gives ``formats`` to the attention at ``where``,
-        however the model spells it.
+        """Return a new recipe applying ``formats`` to attention at ``where`` regardless of form.
 
-        Four rules: the ``attention`` kind, which
-        ``F.scaled_dot_product_attention`` and ``nn.MultiheadAttention``
-        take, and the parts of an eager attention, written out of two
-        matmuls and a softmax as transformers' ``eager_attention_forward``
-        is: ``formats.qk`` for the module's first product of two activations
-        (site ``"matmul#0"``), ``formats.softmax`` for its softmax, and
-        ``formats.pv`` for its second product (site ``"matmul#1"``). A model
-        and its eager twin then compute the same words (see
-        :func:`~mptorch.quant.qattention` for the cases where they cannot).
+        Adds four rules covering both fused and eager attention implementations: the
+        ``attention`` kind for ``F.scaled_dot_product_attention`` and
+        ``nn.MultiheadAttention``, ``formats.qk`` at site ``"matmul#0"``, ``formats.softmax``
+        for ``softmax``, and ``formats.pv`` at site ``"matmul#1"``. An SDPA model and its eager
+        twin then produce bit-identical results (see :func:`~mptorch.quant.qattention` for
+        exceptions).
 
         Raises:
-            TypeError: if ``formats`` is not an :class:`~mptorch.quant.AttentionFormats`.
-            ValueError: if ``formats.scores`` is set: an eager attention
-                multiplies its scores by the scale in a pointwise op, which
-                no rule reaches apart from every other pointwise op of the
-                module (the ``elementwise`` kind) -- round the product with
-                ``qk``'s ``output_quant`` instead, or give the ``attention``
-                kind alone. Or if ``formats.flash`` is set: an eager attention's
-                two products and its softmax are three calls, which no rule
-                can run as one flash loop.
+            TypeError: If ``formats`` is not an :class:`~mptorch.quant.AttentionFormats`.
+            ValueError: If ``formats.scores`` is set, because eager attention scales scores via
+                a pointwise op that cannot be targeted separately from ``elementwise`` (use
+                ``output_quant`` on ``qk`` or set the ``attention`` kind alone). Also raised if
+                ``formats.flash`` is set, since separate eager calls cannot run as one flash
+                loop.
         """
         if not isinstance(formats, AttentionFormats):
             raise TypeError(
@@ -933,9 +954,12 @@ class Recipe:
         )
 
     def resolve(self, name: str, module: nn.Module, kind: str, site: Any = None) -> Any:
-        """The formats ``module``, named ``name``, gets for ``kind`` at ``site``:
-        the value of the last rule that matches and names the kind, or
-        ``None``. A predicate may look at the module, so nothing is cached."""
+        """Resolve the format for ``module`` (named ``name``) for ``kind`` at ``site``.
+
+        Returns the value from the last rule that matches and names ``kind``, or ``None`` if
+        none matches. ``site`` is an optional call-site string or ``None``. Results are not
+        cached because predicate matchers may inspect mutable module state.
+        """
         if kind not in _KINDS:
             raise ValueError(f"a recipe has no kind {kind!r}: the kinds are {', '.join(_KINDS)}")
         for rule in reversed(self.rules):
@@ -945,8 +969,10 @@ class Recipe:
         return None
 
     def plan(self, model: nn.Module, **kwargs: Any) -> "ConvertReport":  # noqa: UP037
-        """What :func:`mptorch.quant.convert_` would do to ``model``, without
-        doing it. It takes ``convert_``'s keyword arguments."""
+        """Return what :func:`mptorch.quant.convert_` would do to ``model`` without modifying it.
+
+        Accepts the same keyword arguments as :func:`mptorch.quant.convert_`.
+        """
         from .conversion import _plan  # imported here: conversion imports this module
 
         return _plan(model, self, **kwargs)

@@ -1,29 +1,26 @@
-"""Converting a model's layers to mptorch's, from a recipe.
+"""Converting a model's layers to MPTorch counterparts from a recipe.
 
-:func:`convert_` walks a model, asks the recipe for each layer's formats, and
-turns each layer it gives formats to into its mptorch counterpart *in place*:
-an ``nn.Linear`` becomes a :class:`~mptorch.quant.QLinear` and an
-``nn.Conv2d`` a :class:`~mptorch.quant.QConv2d`, the same object with its
-class changed (as ``torch.nn.utils.parametrize`` changes the class of the
-modules it wraps) and a new ``formats`` container. Its parameters, buffers,
-hooks and ``state_dict`` keys are unchanged, so an optimizer built before the
-conversion still updates it. :func:`convert` converts a deep copy instead,
-and :func:`unconvert_` turns the layers back.
+:func:`convert_` walks a model, resolves each layer's formats from the recipe, and switches
+each matched layer to its MPTorch counterpart *in place*. An ``nn.Linear`` becomes a
+:class:`~mptorch.quant.QLinear` and an ``nn.Conv2d`` becomes a :class:`~mptorch.quant.QConv2d`.
+Each layer stays the same object with its class changed (as ``torch.nn.utils.parametrize``
+does) and a new ``formats`` container attached. Parameters, buffers, hooks, and ``state_dict``
+keys are unchanged, so an existing optimizer continues updating the model. :func:`convert`
+operates on a deep copy instead, and :func:`unconvert_` restores the PyTorch classes.
 
-Which classes convert, and to what, is a registry of exact classes:
-:func:`register` adds one. The built-in entries are ``nn.Linear`` and
-``nn.Conv1d/2d/3d``, torch's activation modules (``nn.GELU``, ``nn.SiLU``,
-``nn.Sigmoid``, ``nn.Tanh``, ``nn.Hardswish``, ``nn.Hardsigmoid``,
-``nn.ReLU``), ``nn.Embedding``, ``nn.Softmax``, and torch's norms
-(``nn.LayerNorm``, ``nn.RMSNorm``, ``nn.GroupNorm``,
-``nn.BatchNorm1d/2d/3d``), and ``nn.MultiheadAttention``, whose projections
-follow the ``linear`` kind and whose core the ``attention`` kind. A class a
-model defines itself, such as a norm written out of elementwise ops, is
-registered with the forward it simulates
-(``register(cls, kind=..., forward=...)``). A subclass of a registered class, such as a module
-that ``torch.nn.utils.parametrize`` has wrapped, is not converted, since the
-class switch would drop what the subclass adds; the report lists it, and
-``strict=True`` raises instead.
+Conversion is driven by a registry of exact classes, extensible via :func:`register`. Built-in
+entries cover ``nn.Linear``, ``nn.Conv1d/2d/3d``, PyTorch activation modules (``nn.GELU``,
+``nn.SiLU``, ``nn.Sigmoid``, ``nn.Tanh``, ``nn.Hardswish``, ``nn.Hardsigmoid``, ``nn.ReLU``),
+``nn.Embedding``, ``nn.Softmax``, PyTorch norms (``nn.LayerNorm``, ``nn.RMSNorm``,
+``nn.GroupNorm``, ``nn.BatchNorm1d/2d/3d``), and ``nn.MultiheadAttention``. For
+``nn.MultiheadAttention``, projections follow the ``linear`` kind and the attention core
+follows the ``attention`` kind.
+
+Custom modules, such as a norm written from elementwise ops, can be registered with a simulated
+forward pass via ``register(cls, kind=..., forward=...)``. Subclasses of registered classes
+(such as modules wrapped by ``torch.nn.utils.parametrize``) are not converted because switching
+their class would drop subclass behavior. They are reported as kept, or raise when
+``strict=True``.
 """
 
 import copy
@@ -91,55 +88,56 @@ def register(
     forward: Callable[..., Any] | None = None,
     claims: tuple[str, ...] = (),
 ) -> None:
-    """Make :func:`convert_` turn modules of exactly ``cls`` into mptorch's.
+    """Register an exact module class so :func:`convert_` converts it to MPTorch.
 
-    Give exactly one of ``qcls`` and ``forward``:
+    Pass exactly one of ``qcls`` or ``forward``:
 
-    * ``qcls`` must subclass ``cls`` and compute through ``self.formats``: the
-      container that the kind's :class:`GemmFormats` builds
-      (:meth:`GemmFormats.affine` for ``linear``, :meth:`GemmFormats.conv`
-      for ``conv``, :meth:`GemmFormats.matmul` for ``matmul``), or the
-      kind's formats themselves for ``activation`` (an
-      :class:`~mptorch.quant.ActivationFormats`), ``embedding`` (a
-      :class:`~mptorch.quant.PointwiseFormats`), ``softmax`` (a
-      :class:`~mptorch.quant.SoftmaxFormats`), ``norm`` (a
-      :class:`~mptorch.quant.NormFormats`) and ``attention`` (an
-      :class:`~mptorch.quant.AttentionFormats`; ``nn.MultiheadAttention``'s
-      class resolves its projections' formats too, and takes a
-      :class:`~mptorch.quant.QAttentionFormats`).
-    * ``forward(module, formats, *args, **kwargs)`` is the module's forward
-      in mptorch's arithmetic, given that container or those formats, for a
-      class a model defines itself, such as HF's ``LlamaRMSNorm``, a norm
-      written out of elementwise ops::
+    * ``qcls`` must subclass ``cls`` and compute using ``self.formats``. For GEMM kinds,
+      ``self.formats`` is the container built by :class:`GemmFormats`
+      (:meth:`GemmFormats.affine`, :meth:`GemmFormats.conv`, or :meth:`GemmFormats.matmul`).
+      For non-GEMM kinds, it is the format object itself:
+      :class:`~mptorch.quant.ActivationFormats`, :class:`~mptorch.quant.PointwiseFormats`,
+      :class:`~mptorch.quant.SoftmaxFormats`, :class:`~mptorch.quant.NormFormats`, or
+      :class:`~mptorch.quant.AttentionFormats`. The built-in ``nn.MultiheadAttention`` entry
+      resolves its projections too and receives a :class:`~mptorch.quant.QAttentionFormats`.
+    * ``forward(module, formats, *args, **kwargs)`` runs the module's forward pass in MPTorch
+      arithmetic using that container or format object. This supports custom classes such as
+      Hugging Face's ``LlamaRMSNorm``::
 
-          register(LlamaRMSNorm, kind="norm",
-                   forward=lambda m, f, x: qrmsnorm(x, m.weight.shape, m.weight,
-                                                    m.variance_epsilon, f))
+          register(
+              LlamaRMSNorm,
+              kind="norm",
+              forward=lambda m, f, x: qrmsnorm(
+                  x, m.weight.shape, m.weight, m.variance_epsilon, f
+              ),
+          )
 
-      A conversion switches the module to a subclass of ``cls`` that calls
-      it, and :class:`~mptorch.quant.simulate` runs it in place of the
-      module's own forward, which it then passes through.
+      Conversion switches the module to a generated subclass of ``cls`` that invokes ``forward``,
+      and :func:`~mptorch.quant.simulate` runs it in place of the module's own forward pass.
 
-    ``claims`` names the children (by attribute path) that the converted
-    class computes itself, as ``nn.MultiheadAttention`` computes its
-    ``out_proj`` without calling it: a conversion leaves them as they are
-    and gives them no row of their own.
+    Conversion switches the module class, attaches ``formats``, and skips ``__init__``.
+    Re-registering a class replaces its existing entry. Built-in entries cover ``nn.Linear``
+    (``linear``), ``nn.Conv1d/2d/3d`` (``conv``), PyTorch activations (``activation``),
+    ``nn.Embedding`` (``embedding``), ``nn.Softmax`` (``softmax``), PyTorch norms (``norm``),
+    and ``nn.MultiheadAttention`` (``attention``, with ``linear`` projections).
 
-    A conversion switches the module's class and sets ``formats``, and runs
-    no ``__init__``. Registering a class again replaces its entry. The
-    built-in entries are ``nn.Linear`` (``linear``), ``nn.Conv1d``,
-    ``nn.Conv2d`` and ``nn.Conv3d`` (``conv``), torch's activation modules
-    (``activation``), ``nn.Embedding`` (``embedding``), ``nn.Softmax``
-    (``softmax``), torch's norms (``norm``) and ``nn.MultiheadAttention``
-    (``attention``, its projections taking the ``linear`` kind's formats).
+    Args:
+        cls: Exact module class to register.
+        kind: Computation kind name (such as ``"linear"``, ``"conv"``, or ``"norm"``).
+        qcls: Subclass of ``cls`` that computes using ``self.formats``. Mutually exclusive with
+            ``forward``. Default: ``None``.
+        forward: Callable ``(module, formats, *args, **kwargs)`` implementing the simulated
+            forward pass. Mutually exclusive with ``qcls``. Default: ``None``.
+        claims: Tuple of child attribute paths computed directly by the converted class (such as
+            ``("out_proj",)`` on ``nn.MultiheadAttention``). Claimed children are left untouched
+            and omitted from reports. Default: ``()``.
 
     Raises:
-        ValueError: for an unknown kind, ``elementwise`` or ``reduction``,
-            which have no module to convert (only
-            :class:`~mptorch.quant.simulate` reaches them), or both or
-            neither of ``qcls`` and ``forward``.
-        TypeError: if ``qcls`` is not a subclass of ``cls``, ``forward``
-            is not callable, or ``claims`` is not a tuple of strings.
+        ValueError: For an unknown kind, for ``elementwise`` or ``reduction`` (which have no
+            module to convert and are reached only by :func:`~mptorch.quant.simulate`), or if
+            both or neither of ``qcls`` and ``forward`` are provided.
+        TypeError: If ``qcls`` does not subclass ``cls``, ``forward`` is not callable, or
+            ``claims`` is not a tuple of non-empty strings.
     """
     if kind not in _KINDS:
         raise ValueError(f"unknown kind {kind!r}: the kinds are {', '.join(_KINDS)}")
@@ -212,9 +210,7 @@ register(nn.MultiheadAttention, kind="attention", qcls=QMultiheadAttention, clai
 
 
 class ConvertRow(NamedTuple):
-    """One module the conversion considered: where it is, what it is, the
-    formats the recipe gives it, and what was done (``"converted"``, or why
-    it was kept)."""
+    """One module inspected during conversion: name, class, kind, resolved formats, and action."""
 
     name: str
     type: str
@@ -234,13 +230,11 @@ class ConvertRow(NamedTuple):
 
 @dataclass(frozen=True)
 class ConvertReport:
-    """What :func:`convert_` did, or, from :meth:`Recipe.plan`, would do.
+    """Summary of what :func:`convert_` did, or what :meth:`Recipe.plan` would do.
 
-    It has one row per module of a registered class or of a subclass of one,
-    in the model's order, except the modules of a kind past the GEMMs
-    (activations, embeddings, softmaxes, norms) that no rule of the recipe
-    names, so that a
-    recipe for the GEMMs reports its layers alone. ``str(report)`` is a
+    Contains one row per module of a registered class (or subclass) in traversal order. Non-GEMM
+    modules (activations, embeddings, softmaxes, norms) are omitted when no recipe rule names
+    their kind, keeping GEMM-only reports focused. ``str(report)`` formats the report as a
     table.
     """
 
@@ -249,12 +243,12 @@ class ConvertReport:
 
     @property
     def converted(self) -> tuple[ConvertRow, ...]:
-        """The rows of the modules converted (or, in a dry run, to convert)."""
+        """Rows for modules that were converted (or scheduled to convert in a dry run)."""
         return tuple(r for r in self.rows if r.action in (_CONVERTED, _TO_CONVERT))
 
     @property
     def kept(self) -> tuple[ConvertRow, ...]:
-        """The rows of the modules left as they were, each with its reason."""
+        """Rows for modules left unchanged, each with the reason it was kept."""
         return tuple(r for r in self.rows if r.action not in (_CONVERTED, _TO_CONVERT))
 
     def __str__(self) -> str:
@@ -413,45 +407,41 @@ def convert_(
     skip: Any = (),
     strict: bool = False,
 ) -> ConvertReport:
-    """Convert ``model``'s layers in place, as ``recipe`` says.
+    """Convert a model's layers in place according to ``recipe``.
 
-    Each module of a registered class (``nn.Linear``, ``nn.Conv1d/2d/3d``,
-    torch's activations, ``nn.Embedding``, ``nn.Softmax``, torch's norms,
-    ``nn.MultiheadAttention``, and any :func:`register` adds) that the recipe
-    gives formats to becomes its mptorch counterpart: the same object, with
-    its class switched and a new ``formats`` container built from the formats
-    (:meth:`GemmFormats.affine` or :meth:`GemmFormats.conv`; the formats of an
-    activation, an embedding, a softmax or a norm are the recipe's value
-    itself; an ``nn.MultiheadAttention``'s are a
-    :class:`~mptorch.quant.QAttentionFormats` built from its projections'
-    ``linear`` formats and its ``attention`` formats). Its parameters,
-    buffers, hooks and ``state_dict`` keys are unchanged, so an optimizer
-    built before the conversion still updates it. A module reachable under
-    two names converts once. A model is saved through its ``state_dict``: the
-    containers hold closures, which ``pickle`` cannot save, and a recipe
-    rebuilds them.
+    Each module of a registered class (``nn.Linear``, ``nn.Conv1d/2d/3d``, PyTorch activations,
+    ``nn.Embedding``, ``nn.Softmax``, PyTorch norms, ``nn.MultiheadAttention``, and any class
+    added via :func:`register`) that receives formats from ``recipe`` becomes its MPTorch
+    counterpart. The module stays the same object with its class switched and a fresh
+    ``formats`` container attached. Linear and convolution layers receive containers built by
+    :meth:`GemmFormats.affine` or :meth:`GemmFormats.conv`. Activations, embeddings, softmaxes,
+    and norms receive the recipe format value directly, while ``nn.MultiheadAttention`` receives
+    a :class:`~mptorch.quant.QAttentionFormats` built from its ``linear`` and ``attention``
+    formats.
+
+    Parameters, buffers, hooks, and ``state_dict`` keys are unchanged, so an optimizer created
+    before conversion continues to work. A shared module reachable under multiple names is
+    converted once. Save converted models via ``state_dict`` rather than ``pickle`` because
+    format containers hold closures that ``recipe`` rebuilds.
 
     Args:
-        model (nn.Module): the model, or one layer.
-        recipe (Recipe): the formats.
-        kinds (Sequence[str], optional): convert only modules of these kinds.
-            Default: ``None``, every kind.
-        skip: modules to leave as they are, in any form a :class:`Rule`'s
-            ``where`` takes (a name glob, a type, a predicate), or a list or
-            tuple of them. Default: ``()``
-        strict (bool): raise, instead of reporting, when the recipe gives
-            formats to a module that cannot be converted: a subclass of a
-            registered class, a parametrized module among them. A module
-            that is already an mptorch layer is kept either way.
-            Default: ``False``
+        model: Model or single layer to convert in place.
+        recipe: Recipe specifying formats for each computation kind.
+        kinds: Optional sequence or iterable of kind name strings to convert, or ``None`` to
+            convert all kinds. Default: ``None``.
+        skip: Modules to leave unchanged, given as any matcher accepted by :class:`Rule` (a
+            name glob string, a type or tuple of types, or a predicate ``(name, module) ->
+            bool``), or as a list or tuple of such matchers. Default: ``()``.
+        strict: If ``True``, raise instead of reporting when ``recipe`` assigns formats to a
+            non-convertible subclass (such as a parametrized module). Already-converted MPTorch
+            layers are kept either way. Default: ``False``.
 
     Returns:
-        ConvertReport: what was converted, and what was kept and why.
+        Report listing which modules were converted and which were kept.
 
     Raises:
-        ValueError: under ``strict``, for a module that cannot be converted;
-            for a module reachable under two names that the recipe gives
-            different formats; or for an unknown kind.
+        ValueError: Under ``strict=True``, for a module that cannot be converted; for a shared
+            module assigned different formats under two names; or for an unknown kind.
 
     Example::
 
@@ -482,37 +472,35 @@ def convert_(
 
 
 def convert(model: nn.Module, recipe: Recipe, **kwargs: Any) -> tuple[nn.Module, ConvertReport]:
-    """:func:`convert_` on a deep copy of ``model``, which is left as it was.
+    """Run :func:`convert_` on a deep copy of ``model``, leaving the original unchanged.
 
-    The copy keeps tied weights tied, since ``copy.deepcopy`` copies a tensor
-    shared by two modules once. It takes :func:`convert_`'s keyword arguments.
+    Tied weights remain tied because ``copy.deepcopy`` copies each shared tensor once. Accepts
+    the same keyword arguments as :func:`convert_`.
 
     Returns:
-        tuple[nn.Module, ConvertReport]: the converted copy and the report.
+        Pair of ``(converted_model, report)``.
     """
     copied = copy.deepcopy(model)
     return copied, convert_(copied, recipe, **kwargs)
 
 
 def unconvert_(model: nn.Module) -> int:
-    """Turn ``model``'s mptorch layers back into their PyTorch classes, in place.
+    """Restore MPTorch layers in ``model`` back to their PyTorch classes in place.
 
-    Every module whose class is exactly a registered mptorch class
-    (:class:`~mptorch.quant.QLinear`, ``QConv1d/2d/3d``, the activations,
-    :class:`~mptorch.quant.QEmbedding`, :class:`~mptorch.quant.QSoftmax`,
-    the norms, :class:`~mptorch.quant.QMultiheadAttention`, and any
-    :func:`register` added) gets
-    back its PyTorch class, and its ``formats`` are removed. Its parameters
-    and their values are unchanged. A layer built as an mptorch layer, not
-    converted, is turned back too.
+    Every module whose exact class is a registered MPTorch class
+    (:class:`~mptorch.quant.QLinear`, ``QConv1d/2d/3d``, activations,
+    :class:`~mptorch.quant.QEmbedding`, :class:`~mptorch.quant.QSoftmax`, norms,
+    :class:`~mptorch.quant.QMultiheadAttention`, and any class added with :func:`register`)
+    reverts to its PyTorch class and has its ``formats`` attribute removed. Parameters and their
+    values remain unchanged. Layers constructed directly as MPTorch modules are reverted as well.
 
     Returns:
-        int: how many modules were turned back.
+        Number of modules restored to their PyTorch classes.
 
     Raises:
-        TypeError: for a :class:`~mptorch.quant.QPackedLinear`, which holds its
-            weight as codes: call its ``unfreeze_packed_()`` first. Nothing is
-            changed then.
+        TypeError: If the model contains a :class:`~mptorch.quant.QPackedLinear`, whose weight
+            is stored as packed block codes; call ``unfreeze_packed_()`` first. No modules are
+            modified when this raises.
     """
     back = {e.qcls: e.cls for e in _REGISTRY.values()}
     modules = list(model.modules())

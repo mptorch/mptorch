@@ -6,7 +6,7 @@
 // in the same order: the product (or the fused product), then
 // cast_binaryK_rne_fast, here spelled with each lane's constants read from
 // LaneParams instead of a BinaryKParams (cast_lane, the same operations on
-// the same values). So the results are the scalar loop's word for word, and
+// the same values). So the results are bit-identical to the scalar loop's, and
 // a K-block that leaves a NaN in its tile is handed back with its sums
 // restored, for the reason cpu/gemm_rne_tile.h gives.
 //

@@ -47,8 +47,8 @@
 //          (round to odd composes this way), and gives +-Omega (the largest
 //          finite value) past the top of the range.
 //
-// Every primitive returns the results carrier_odd.h specifies, word for word
-// with the host's binary32 primitives (NaN payloads aside), which
+// Every primitive returns the results carrier_odd.h specifies, bit-identical
+// to the host's binary32 primitives (NaN payloads aside), which
 // tests/test_carrier_rounding.py and mps_backend.py's odd-sweep check.
 //
 // Also here, for the odd macs' operations that no format rounds next (the

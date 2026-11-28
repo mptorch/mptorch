@@ -2,7 +2,7 @@
 // round-to-odd primitives (all five op codes, as on the CPU and CUDA) applied
 // elementwise by mps/carrier_odd.metal.
 // tests/test_carrier_rounding.py compares the results with an exact
-// reference and with the CPU's op, word for word. A test-only op, in
+// reference and checks bit-identity with the CPU's op. A test-only op, in
 // binary32 only, since MPS has no float64.
 
 #include "../common/carrier_odd_host.h"

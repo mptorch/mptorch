@@ -1,96 +1,104 @@
 MPTorch
 =======
 
-**MPTorch** is a PyTorch extension that simulates custom number formats and
-mixed-precision arithmetic in deep-learning models, for training as well as
-inference. Recent accelerators compute in narrow formats, such as 8-bit
-floating point, or 4-bit formats whose values share one scale per block.
-MPTorch lets you run a model in such formats on hardware that does not
-support them: a CPU, an NVIDIA GPU or an Apple GPU.
+**MPTorch** is a PyTorch extension for simulating custom number formats and
+mixed-precision arithmetic during both training and inference. Modern
+accelerators compute in narrow formats such as 8-bit floating point or 4-bit
+block-scaled formats. MPTorch lets you study these formats on hardware that
+does not natively support them—including CPUs, NVIDIA GPUs, and Apple GPUs.
 
-It simulates two kinds of rounding:
+MPTorch simulates rounding at two levels:
 
-- **Rounding a tensor** to a format, element by element: a layer's weights,
-  its inputs, or the gradients of the backward pass.
-- **Rounding inside a matrix product or a convolution**: each product and
-  each partial sum of a dot product can be rounded to a format of your
-  choice.
+- **Tensor-level quantization:** Round a tensor element by element (or block
+  by block) to a target format—for example, a layer's inputs, weights, biases,
+  or gradients.
+- **In-kernel arithmetic:** Round intermediate values *inside* matrix
+  multiplications, convolutions, and reductions, controlling how each product
+  and partial sum is rounded.
 
-The values stay in an ordinary PyTorch dtype: float32, float64, float16 or
-bfloat16. Each operation is computed in a wider IEEE 754 format, the
-*carrier* (binary32 or binary64), and its result is then rounded to the
-target format. In most cases the result is exactly what hardware that
-computes in the target format would return (:doc:`concepts`, "The simulation
-model").
+Tensors remain standard PyTorch floating-point dtypes (``float32``,
+``float64``, ``float16``, or ``bfloat16``). Each operation executes in a wider
+IEEE 754 *carrier* format (``binary32`` or ``binary64``) and then rounds to the
+target format. In most cases, this produces the exact result that native
+hardware would return (see :doc:`concepts`, "The simulation model").
 
-Features
----------------------
+Key capabilities
+----------------
 
-- **Floating-point formats.** :class:`~mptorch.BinaryK` is the family of
-  binary floating-point formats of IEEE P3109, the upcoming standard for
-  machine-learning arithmetic: any *K*-bit float with *P* bits of precision,
-  signed or unsigned, with or without infinities. MPTorch goes beyond the
-  standard with custom exponent biases and two other ways of handling the
-  range below the smallest normal number. :class:`~mptorch.SuperFP` is a
-  second family: it keeps a full mantissa only in its top binades, and
-  spends the remaining codes on powers of two below them, which gives it a
-  much wider range for the same number of bits.
-- **Fixed-point formats.** :class:`~mptorch.FixedPoint` has any word length
-  and any number of fractional bits, in two's complement, symmetric or
-  unsigned. Its elementwise quantizer supports every rounding mode (see
-  :ref:`fixed-point`).
-- **Block formats.** In a block format, each block of consecutive elements
-  shares one scale. :class:`~mptorch.BlockFormat` covers the OCP
-  Microscaling (MX) formats, NVIDIA's NVFP4 and block floating point. A
-  scale can cover a 1D block or a 2D tile. The elements and the scales can
-  be BinaryK or SuperFP formats, and the elements can also be fixed point.
-  You also choose how each block's scale is rounded (see
-  :ref:`block-formats`).
-- **Quantizers**: functions that round a tensor to a format, in nine
-  rounding modes. Three of the modes are stochastic, with a configurable
-  number of random bits. Block quantizers can also store a tensor packed in
-  the block format's own bytes (see :doc:`quantizers`).
-- **Custom arithmetic kernels.** Inside a dot product, you choose the format
-  that each product, each addition to the running sum, or each fused
-  multiply-add is rounded to, and the order in which the terms are summed.
-  One matrix-product routine computes all of these, on the CPU, on CUDA
-  GPUs and on Apple GPUs. It runs:
+- **Floating-point formats.** :class:`~mptorch.BinaryK` implements the
+  ``binaryK`` family of IEEE P3109, the draft standard for machine-learning
+  arithmetic: any *K*-bit float with *P* bits of precision, signed or unsigned,
+  with or without infinities. MPTorch also supports custom exponent biases and
+  non-standard subnormal modes. :class:`~mptorch.SuperFP` provides a second
+  family that keeps a full mantissa only in its top binades and spends the
+  remaining codes on powers of two below them, trading mantissa precision for
+  a much wider dynamic range.
+- **Fixed-point formats.** :class:`~mptorch.FixedPoint` supports arbitrary word
+  and fractional lengths in two's complement, symmetric, or unsigned form. Both
+  its elementwise quantizer and its exact-sum fixed-point GEMM kernels support
+  every rounding mode (see :ref:`fixed-point`).
+- **Block-scaled formats.** :class:`~mptorch.BlockFormat` groups consecutive
+  elements (or 2D tiles) under a shared scale. Built-in presets cover the OCP
+  Microscaling (MX) formats, NVIDIA's NVFP4, and block floating point
+  (:func:`~mptorch.bfp`). Elements can be ``BinaryK``, ``SuperFP``, or
+  ``FixedPoint``; scales can be ``BinaryK`` or ``SuperFP`` with seven
+  configurable scale-selection rules (see :ref:`block-formats`).
+- **Quantizers.** Round tensors using nine rounding modes—including three
+  IEEE P3109 stochastic modes with configurable random bit widths—along with
+  per-tensor/row/block scaling (:class:`~mptorch.quant.ScaledQuant`), packed
+  block storage (:class:`~mptorch.quant.BlockPacked`), and straight-through
+  estimation (:class:`~mptorch.quant.Quantizer`) (see :doc:`quantizers`).
+- **Custom numerical kernels.** A unified batched matrix-product routine runs
+  on CPU, CUDA, and Apple GPU (MPS) backends. You configure how each multiply,
+  partial sum, or fused multiply-add is rounded, choose the summation order
+  (``NAIVE``, ``KAHAN``, ``BLOCK``, or ``TREE``), and optionally assign
+  per-element formats via a *palette* of up to eight formats. The same core
+  routine powers:
 
-  - matrix products, with every operand shape that ``torch.matmul`` accepts,
-    and their gradients;
-  - convolutions, without unfolding their inputs;
-  - products of block-format tensors, which are decoded as they are read.
+  - dense matrix multiplications (:func:`~mptorch.quant.qmatmul`) and their
+    gradients, in float or fixed point;
+  - implicit-GEMM 1D/2D/3D convolutions without unfolding inputs;
+  - block-format matrix products decoded on the fly, with optional Hadamard
+    rotations;
+  - rounded reductions (:func:`~mptorch.quant.qsum`,
+    :func:`~mptorch.quant.qmean`).
 
-  A *palette* of up to eight formats lets each output element of one matrix
-  product use its own format (see :doc:`kernels/index`).
-- **Layers for mixed-precision training.** :class:`~mptorch.quant.QLinear`
-  and :class:`~mptorch.quant.QConv1d`/``2d``/``3d`` are subclasses of
-  ``nn.Linear`` and ``nn.Conv1d``/``2d``/``3d`` that take one more argument,
-  ``formats``. :class:`~mptorch.quant.QMatmul` is the same for
-  ``torch.matmul``. Each tensor that flows through a layer (its input,
-  weight and bias, and each gradient) can be rounded to its own format, and
-  each of its matrix products (forward, input gradient, weight gradient) can
-  have its own arithmetic (see :doc:`layers`). To round a tensor between
-  layers, :class:`~mptorch.quant.Quantizer` uses one format in the forward
-  pass and another for the gradient.
-- **Existing models.** A *recipe* gives a model's products, activations,
-  norms, attention and arithmetic their formats, by kind and by module.
-  :func:`~mptorch.quant.convert` switches the model's layers to mptorch's;
-  :class:`~mptorch.quant.simulate` runs the model as it is, function calls
-  included, such as a transformer's attention; and
-  :func:`~mptorch.quant.profile` counts what it computes, by format, in
-  both passes (see :doc:`instrument`).
-- **Wide formats.** The binary64 carrier simulates formats of up to 53 bits
-  of precision and ten exponent bits. A float64 model computes in binary64.
-  ``carrier=torch.float64`` gives a float32, float16 or bfloat16 model the
-  same arithmetic, while its values keep their own dtype (see
-  :doc:`concepts`).
-- **Reproducibility.** ``torch.manual_seed`` makes stochastic rounding
-  reproducible. In the deterministic rounding modes, the CPU and CUDA
-  kernels return bit-identical results. On an Apple GPU every result is the
-  CPU's, stochastic rounding included, except where the GPU flushes a
-  binary32 subnormal number to zero inside a matrix product (see
-  :ref:`apple-gpu`).
+  Dedicated functional ops also cover pointwise math, activations (including
+  piecewise-linear lookup tables), softmax, normalization layers, and standard
+  or FlashAttention-2 scaled dot-product attention (see :doc:`kernels/index`).
+- **Drop-in mixed-precision layers.** :class:`~mptorch.quant.QLinear`,
+  ``QConv1d``/``2d``/``3d``, :class:`~mptorch.quant.QMatmul`, and quantized
+  activation, embedding, normalization, and multi-head attention modules
+  subclass their ``torch.nn`` counterparts and accept a ``formats`` argument
+  (see :doc:`layers`).
+- **Whole-model instrumentation.** Define a :class:`~mptorch.quant.Recipe` to
+  assign formats by operation kind and module pattern. Then swap modules in
+  place with :func:`~mptorch.quant.convert`, intercept functional calls without
+  modifying the model via :func:`~mptorch.quant.simulate`, count MACs and
+  costs with :func:`~mptorch.quant.profile`, and record numeric overflow and
+  underflow events (see :doc:`instrument`).
+- **Wide formats via binary64.** Running in ``float64``—or passing
+  ``carrier=torch.float64`` on narrower tensors—simulates formats with up to 53
+  bits of precision and 10 exponent bits while preserving the tensor's storage
+  dtype (see :doc:`concepts`).
+- **Cross-backend reproducibility.** Setting ``torch.manual_seed`` makes
+  stochastic rounding reproducible. Deterministic modes produce bit-identical
+  results on CPU and CUDA. Apple GPUs match the CPU bit for bit—including
+  stochastic rounding—except where Metal hardware flushes ``binary32``
+  subnormals to zero between roundings (see :ref:`apple-gpu`).
+
+Where to start
+--------------
+
+- **New to MPTorch?** Install the library and run your first example in
+  :doc:`getting_started`, then follow the end-to-end FP8 training walkthrough
+  in :doc:`tutorial`.
+- **Quantizing an existing PyTorch model?** Jump to :doc:`instrument` to use
+  recipes, ``convert``, ``simulate``, and ``profile``.
+- **Need exact format or kernel semantics?** Read :doc:`concepts` for number
+  formats and rounding rules, :doc:`quantizers` for tensor rounding, and
+  :doc:`kernels/index` for dot-product, block, convolution, pointwise, norm,
+  and attention arithmetic.
 
 .. toctree::
    :maxdepth: 2
@@ -108,14 +116,15 @@ Features
 About the examples
 ------------------
 
-Every code block in these pages is a file under ``docs/snippets/``. The
-output shown after it is what that file printed when ``docs/run_snippets.py``
-ran it. To regenerate the outputs on your own machine:
+Every code block in this documentation is a standalone script under
+``docs/snippets/``. The output displayed immediately below each script is
+captured by running ``docs/run_snippets.py``. To regenerate the outputs on your
+machine:
 
 .. code-block:: console
 
-   $ uv run python docs/run_snippets.py            # every snippet
-   $ uv run python docs/run_snippets.py rounding   # those whose name contains "rounding"
+   $ uv run python docs/run_snippets.py            # run every snippet
+   $ uv run python docs/run_snippets.py rounding   # run snippets matching "rounding"
 
 Indices
 -------

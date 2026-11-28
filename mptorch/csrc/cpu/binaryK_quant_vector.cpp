@@ -3,8 +3,8 @@
 //
 // Each loop casts one element per lane through the cast the scalar loop
 // would call (cast_binaryK_rne_fast under RNE) or through its branchless
-// copy (common/cast_binaryK_word.h, the other modes), so the result is the
-// scalar loop's word for word. Two settings belong to this file alone, as
+// copy (common/cast_binaryK_word.h, the other modes), so the result is
+// bit-identical to the scalar loop's. Two settings belong to this file alone,
 // they do to cpu/gemm_rne_tile.cpp and cpu/gemm_word_tile.cpp:
 // no-trapping-math, through the pragma ahead of every include (the casts
 // compare floats, and under -ftrapping-math the vectorizer will not select

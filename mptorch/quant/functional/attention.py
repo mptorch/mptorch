@@ -1,15 +1,15 @@
-"""Attention, each of its parts rounded as its formats say.
+"""Quantized scaled dot-product attention with per-part rounding.
 
-:func:`qattention` is ``F.scaled_dot_product_attention`` written out of the
-pieces mptorch already has, each with its own formats and its own gradient:
-the product ``q @ k^T`` (a :class:`~mptorch.quant.QMatmul`'s Function), the
-scale (:func:`~mptorch.quant.qmul`), the mask, the softmax
-(:func:`~mptorch.quant.qsoftmax`), dropout and the product with ``v``. It is
-the arithmetic of transformers' eager attention, step for step, so a model
-that calls SDPA computes the words its eager twin computes under
-:meth:`~mptorch.quant.Recipe.attention_parts`, gradients included.
+:func:`qattention` implements ``F.scaled_dot_product_attention`` using MPTorch's
+existing primitives, each with its own formats and backward pass: the ``q @ k^T``
+product (the ``Function`` backing :class:`~mptorch.quant.QMatmul`), scaling
+(:func:`~mptorch.quant.qmul`), masking, softmax (:func:`~mptorch.quant.qsoftmax`),
+dropout, and the product with ``v``. It matches the step-by-step arithmetic of
+Transformers eager attention, so SDPA models produce bit-identical results (including
+gradients) to their eager counterparts under
+:meth:`~mptorch.quant.Recipe.attention_parts`.
 
-``docs/source/kernels/attention.rst`` is the user's account.
+See :doc:`/kernels/attention` for the user guide.
 """
 
 import dataclasses
@@ -61,42 +61,42 @@ def _part_types() -> dict[str, type]:
 
 @dataclass(frozen=True, kw_only=True)
 class FlashFormats:
-    """Flash attention: the online softmax of FlashAttention-2, over tiles.
+    """Tiled online-softmax attention following FlashAttention-2.
 
-    Given to :class:`AttentionFormats` as ``flash``, it makes
-    :func:`~mptorch.quant.qattention` compute FA2's order (Algorithms 1 and
-    2 of arXiv:2307.08691) in place of the standard path's. The keys and
-    values are taken ``block_kv`` at a time, the queries ``block_q`` at a
-    time, and for each query tile the softmax runs online: a running maximum
-    ``m``, a running sum ``l`` and a running output ``O``, rescaled by
-    ``alpha = exp(m - m')`` each time the maximum grows to ``m'``, and one
-    division ``O / l`` at the end. The scores are never held whole. The
-    backward is FA2's: the probabilities recomputed from the saved
-    logsumexp ``L = m + log l``, tile by tile.
+    Passed as ``flash`` on :class:`AttentionFormats`, this makes
+    :func:`~mptorch.quant.qattention` follow FlashAttention-2's tiled order
+    (Algorithms 1 and 2 of arXiv:2307.08691). Queries are processed in tiles of
+    ``block_q`` rows and keys/values in tiles of ``block_kv`` rows. Each query tile
+    maintains a running maximum ``m``, running sum ``l``, and running output ``O``,
+    rescaling by ``alpha = exp(m - m')`` whenever ``m`` increases and dividing
+    ``O / l`` once at the end. The full score matrix is never materialized. The
+    backward pass recomputes probabilities tile by tile from the saved logsumexp
+    ``L = m + log(l)``.
 
-    The other parts keep their roles, tile by tile (``kernels/attention.rst``
-    has the table). These three round the steps the standard path does not
-    have, each computed in the carrier and rounded once:
+    The other parts of :class:`AttentionFormats` retain their roles per tile (see the
+    mapping table in :doc:`/kernels/attention`). The three slots below round the
+    online-softmax steps unique to flash attention, each computed in the carrier and
+    rounded once. Each accepts a :class:`~mptorch.quant.Quant`, a
+    :class:`~mptorch.Number` (converted to ``Quant(fmt)``), a callable, or ``None``.
 
     Args:
-        block_q (int): the rows of a query tile. Default: ``64``
-        block_kv (int): the rows of a key and value tile. Default: ``64``
-        rescale: rounds ``alpha``. A format means ``Quant(fmt)``.
-            Default: ``None``
-        combine: rounds each running update: ``alpha * l + rowsum(P)``,
-            ``alpha * O + P @ v``, and in backward each tile's addition to
-            the gradients of ``q``, ``k`` and ``v``. Default: ``None``
-        lse: rounds the saved logsumexp. Default: ``None``
-        carrier (torch.dtype, optional): the carrier of the tiles and the
-            running state: ``None`` for the operands' own (binary32 for
-            float16, bfloat16 and float32, binary64 for float64),
-            ``torch.float64`` for binary64. Default: ``None``
+        block_q: Number of rows per query tile. Default: ``64``.
+        block_kv: Number of rows per key/value tile. Default: ``64``.
+        rescale: Rounds ``alpha = exp(m - m')``. Default: ``None``.
+        combine: Rounds each running update: ``alpha * l + rowsum(P)``,
+            ``alpha * O + P @ v``, and tile-level accumulations into the ``q``, ``k``,
+            and ``v`` gradients in the backward pass. Default: ``None``.
+        lse: Rounds the saved logsumexp tensor. Default: ``None``.
+        carrier: Carrier dtype for tiles and running state: ``None`` uses the
+            operands' default carrier (binary32 for float16/bfloat16/float32,
+            binary64 for float64), while ``torch.float64`` forces binary64.
+            Default: ``None``.
 
     Raises:
-        TypeError: for a block size that is not an ``int``, or a slot that
-            is not a ``Quant``, a format, a callable or ``None``.
-        ValueError: for a block size below 1, or a ``Quant`` whose own
-            carrier is set and differs.
+        TypeError: For a non-``int`` block size, or a slot that is not a ``Quant``,
+            format, callable, or ``None``.
+        ValueError: For a block size below 1, or a ``Quant`` with a conflicting
+            carrier.
 
     Example::
 
@@ -138,43 +138,40 @@ class FlashFormats:
 
 @dataclass(frozen=True, kw_only=True)
 class AttentionFormats:
-    """The formats of an attention block's core: its two products, the
-    scores and the softmax.
+    """Per-part rounding configuration for scaled dot-product attention.
 
-    :func:`~mptorch.quant.qattention` computes ``softmax(q @ k^T * scale +
-    mask) @ v`` from these parts, each a value that already exists for a
-    computation of its own. A part left ``None`` is PyTorch's own step, and
-    with every part ``None`` the attention is
-    ``F.scaled_dot_product_attention``. It is the value of a recipe's
-    ``attention`` kind, which ``F.scaled_dot_product_attention`` and
-    ``nn.MultiheadAttention``'s core take, and
-    :meth:`~mptorch.quant.Recipe.attention_parts` gives the same parts to an eager
-    attention's two products and its softmax.
+    :func:`~mptorch.quant.qattention` computes ``softmax(q @ k^T * scale + mask) @ v``
+    using these parts. Any part left ``None`` delegates to PyTorch; when all parts are
+    ``None``, attention calls ``F.scaled_dot_product_attention`` directly. Used for a
+    recipe's ``attention`` kind (covering SDPA and the core of
+    ``nn.MultiheadAttention``), and unpacked onto eager attention submodules by
+    :meth:`~mptorch.quant.Recipe.attention_parts`.
 
     Args:
-        qk (GemmFormats, optional): the product ``q @ k^T``, as a
-            ``matmul`` kind's formats: ``input_quant`` rounds ``q``,
-            ``weight_quant`` rounds ``k``, ``output_quant`` rounds the
-            product; ``igrad_mac`` computes ``q``'s gradient and ``wgrad_mac``
-            ``k``'s, and ``igrad_quant`` and ``wgrad_quant`` round the scores'
-            gradient for each. Default: ``None``, PyTorch's product
-        scores (PointwiseFormats, optional): the product times the scale, as
-            an ``elementwise`` kind's formats (its rounding, its gradient's,
-            its carrier). Default: ``None``, PyTorch's multiply
-        softmax (SoftmaxFormats, optional): the softmax of the masked scores.
-            Default: ``None``, PyTorch's softmax
-        pv (GemmFormats, optional): the product of the probabilities and
-            ``v``: ``input_quant`` rounds the probabilities (after dropout),
-            ``weight_quant`` rounds ``v``, ``output_quant`` rounds the result;
-            ``igrad_mac`` computes the probabilities' gradient and
-            ``wgrad_mac`` ``v``'s, and the gradient quantizers round the
-            output's gradient for each. Default: ``None``, PyTorch's product
-        flash (FlashFormats, optional): compute FlashAttention-2's order, tile
-            by tile, the other parts rounding each tile's steps.
-            Default: ``None``, the standard path above
+        qk: Formats for ``q @ k^T`` (:class:`~mptorch.quant.GemmFormats` or ``None``).
+            ``input_quant`` rounds ``q``, ``weight_quant`` rounds ``k``, and
+            ``output_quant`` rounds the product. In the backward pass, ``igrad_mac``
+            and ``wgrad_mac`` compute the ``q`` and ``k`` gradients, while
+            ``igrad_quant`` and ``wgrad_quant`` round the incoming score gradient.
+            Default: ``None`` (PyTorch matmul).
+        scores: Formats for score scaling (:class:`~mptorch.quant.PointwiseFormats` or
+            ``None``). Default: ``None`` (PyTorch multiply).
+        softmax: Formats for softmax over masked scores
+            (:class:`~mptorch.quant.SoftmaxFormats` or ``None``). Default: ``None``
+            (PyTorch softmax).
+        pv: Formats for ``p @ v`` (:class:`~mptorch.quant.GemmFormats` or ``None``).
+            ``input_quant`` rounds post-dropout probabilities, ``weight_quant`` rounds
+            ``v``, and ``output_quant`` rounds the output. In the backward pass,
+            ``igrad_mac`` and ``wgrad_mac`` compute the probability and ``v``
+            gradients, with gradient quantizers rounding the incoming output gradient.
+            Default: ``None`` (PyTorch matmul).
+        flash: Optional :class:`FlashFormats` enabling tiled FlashAttention-2
+            execution, where the other parts round each tile's steps. Default:
+            ``None`` (standard materialized path).
 
     Raises:
-        TypeError: for a part that is not its type or ``None``.
+        TypeError: If any part is not an instance of its expected class or ``None``.
+        ValueError: If ``qk`` or ``pv`` carries a palette ``fwd_mac``.
 
     Example::
 
@@ -238,15 +235,15 @@ class AttentionFormats:
     def uniform(
         cls, mac: Any, quant: Any = None, *, grad_mac: Any = _SAME, grad_quant: Any = _SAME
     ) -> AttentionFormats:
-        """Both products as ``GemmFormats.uniform(mac, quant, ...)``, and the
-        softmax as ``SoftmaxFormats.uniform(mac, quant, ...)`` in ``mac``'s
-        carrier; the scores and the result are left unrounded.
+        """Build an ``AttentionFormats`` sharing ``mac`` and ``quant`` across products and softmax.
 
-        ``grad_mac`` and ``grad_quant`` give the gradients their own mac and
-        rounding, as :meth:`~mptorch.quant.GemmFormats.uniform`'s do; ``grad_quant`` also
-        replaces the softmax's backward roundings. A ``BlockMac`` (or a
-        block format) multiplies the two products only, and leaves the
-        softmax PyTorch's, since a block format has no sum of its own.
+        Both ``qk`` and ``pv`` use ``GemmFormats.uniform(mac, quant, ...)``, and
+        ``softmax`` uses ``SoftmaxFormats.uniform(mac, quant, ...)`` in the carrier
+        of ``mac``; score scaling is left unrounded. ``grad_mac`` and ``grad_quant``
+        override backward-pass arithmetic just as in
+        :meth:`~mptorch.quant.GemmFormats.uniform`, with ``grad_quant`` also setting
+        softmax backward roundings. When ``mac`` is a ``BlockMac`` or ``BlockFormat``,
+        only the two matrix products are quantized and softmax stays native PyTorch.
         """
         from ..instrument.recipe import GemmFormats  # imported here: recipe imports this module
 
@@ -293,78 +290,84 @@ def qattention(
     scale: float | None = None,
     enable_gqa: bool = False,
 ) -> torch.Tensor:
-    """``F.scaled_dot_product_attention(q, k, v, ...)``, each part rounded as
-    ``formats`` says.
+    """Compute ``F.scaled_dot_product_attention(q, k, v, ...)`` with per-part rounding.
 
-    It computes, in this order, each step a call of its own:
+    Executes the following sequence of ops:
 
-    1. with ``enable_gqa``, ``k`` and ``v`` repeated over each group of query
-       heads, as transformers' ``repeat_kv`` repeats them (query head ``h``
-       reads key head ``h // G``);
-    2. ``s = q @ k^T``, with ``formats.qk``;
-    3. ``s * scale``, with ``formats.scores``, the scale ``1/sqrt(E)`` by
-       default. The product is scaled after the GEMM, as transformers' eager
-       attention scales it, where PyTorch's math kernel scales ``q`` and
-       ``k`` by ``sqrt(scale)`` each;
-    4. the mask added: a boolean mask (``True`` attends), or
-       ``is_causal``'s, as ``0`` and ``-inf``, a float mask as it is, both in
-       the scores' dtype;
-    5. the softmax, with ``formats.softmax``, in float32 for float16 and
-       bfloat16 scores and then stored in their dtype, as Llama's eager
-       attention computes it. A row the mask leaves without a score is all
-       zeros, as in PyTorch's kernels, and its gradient is zero;
-    6. PyTorch's dropout, when ``dropout_p > 0``, in eval as in training, as
-       SDPA applies it;
-    7. ``p @ v``, with ``formats.pv``.
+    1. If ``enable_gqa`` is ``True``, repeats ``k`` and ``v`` across query head
+       groups matching Transformers' ``repeat_kv`` (query head ``h`` reads key head
+       ``h // G``).
+    2. Computes ``s = q @ k^T`` using ``formats.qk``.
+    3. Multiplies ``s * scale`` using ``formats.scores``, defaulting to
+       ``1 / sqrt(E)``. Scaling happens after the GEMM (matching Transformers eager
+       attention), whereas PyTorch's math kernel scales ``q`` and ``k`` by
+       ``sqrt(scale)`` beforehand.
+    4. Adds the mask in the scores' dtype: boolean masks (``True`` attends) and
+       ``is_causal`` convert to ``0`` and ``-inf``, while float masks add directly.
+    5. Runs softmax using ``formats.softmax`` (in float32 for float16/bfloat16
+       scores, then cast back, matching Llama eager attention). Fully masked rows
+       output zeros with zero gradients, matching PyTorch kernels.
+    6. Applies PyTorch dropout when ``dropout_p > 0`` regardless of training mode,
+       matching SDPA.
+    7. Computes ``p @ v`` using ``formats.pv``.
 
-    With ``formats.flash`` set, it computes FlashAttention-2's order instead,
-    tile by tile, and never holds the scores whole: :class:`FlashFormats`
-    says how, and ``kernels/attention.rst`` which part rounds which step.
-    Under flash, ``dropout_p`` must be 0 and a float ``attn_mask`` gets no
-    gradient.
+    When ``formats.flash`` is set, attention runs in FlashAttention-2's tiled order
+    without materializing the full score matrix (see :class:`FlashFormats` and
+    :doc:`/kernels/attention`). Flash mode requires ``dropout_p == 0`` and does not
+    propagate gradients into a float ``attn_mask``.
 
-    Each step's result is stored in the operands' dtype, as the eager
-    spelling stores it, and each part computes and rounds in its own
-    carrier (a mac's, the scores' and the softmax's formats say which). With
-    ``formats=None``, or every part ``None``, this is PyTorch's SDPA itself.
-    The backward is each step's own: the closed forms of the two products'
-    and the softmax's, each rounded as its formats say, and PyTorch's for
-    the rest.
+    Each step stores its output in the operands' dtype while computing and rounding in
+    its own carrier. With ``formats=None`` (or every part ``None``), this calls
+    PyTorch's SDPA directly. The backward pass uses the closed-form gradients of the
+    two products and softmax under their respective formats, and PyTorch autograd for
+    the remaining steps.
 
-    An SDPA model and its eager twin under
-    :meth:`~mptorch.quant.Recipe.attention_parts` compute the same words,
-    except in four cases: an ``elementwise`` kind on the attention module,
-    which rounds the eager spelling's ``* scaling`` and ``+ mask`` but none
-    of this function's steps; a ``softmax.sub`` format that, under a directed
-    rounding, rounds the eager mask's ``finfo.min`` to a finite value where
-    this function's ``-inf`` stays infinite; GPT-2's softmax, which has no
-    ``dtype``, on float16 or bfloat16 scores; and a float64 Llama, whose
-    eager softmax computes in float32.
+    An SDPA model and its eager counterpart under
+    :meth:`~mptorch.quant.Recipe.attention_parts` produce bit-identical results except
+    in four cases. First, an ``elementwise`` rule on the attention module rounds eager
+    ``* scaling`` and ``+ mask`` but not this function. Second, under directed
+    rounding, ``softmax.sub`` may round an eager mask's ``finfo.min`` to a finite
+    value whereas ``-inf`` stays infinite here. Third, GPT-2's eager softmax omits
+    ``dtype`` on float16/bfloat16 scores. Fourth, float64 Llama's eager softmax
+    explicitly casts to float32.
 
     Args:
-        q, k, v (Tensor): ``[..., L, E]``, ``[..., S, E]`` and ``[..., S, Ev]``,
-            of one float dtype; with ``enable_gqa``, ``[..., H, L, E]`` with
-            ``k`` and ``v`` of ``Hkv`` heads, ``Hkv`` dividing ``H``.
-        formats (AttentionFormats, optional): the parts' formats.
-            Default: ``None``, PyTorch's SDPA
-        attn_mask (Tensor, optional): a boolean mask (``True`` attends) or a
-            float one added to the scores, broadcast to ``[..., L, S]``.
-            Default: ``None``
-        dropout_p (float): the probability of dropping a probability.
-            Default: ``0.0``
-        is_causal (bool): mask the scores above the diagonal, aligned to the
-            top left. Default: ``False``
-        scale (float, optional): the scores' scale. Default: ``1/sqrt(E)``
-        enable_gqa (bool): share each of ``k`` and ``v``'s heads among a group
-            of query heads. Default: ``False``
+        q: Query tensor of shape ``[..., L, E]`` (or ``[..., H, L, E]`` with
+            ``enable_gqa=True``).
+        k: Key tensor of shape ``[..., S, E]`` (or ``[..., Hkv, S, E]`` with
+            ``enable_gqa=True`` where ``Hkv`` divides ``H``), matching the dtype of
+            ``q``.
+        v: Value tensor of shape ``[..., S, Ev]`` (or ``[..., Hkv, S, Ev]`` with
+            ``enable_gqa=True``), matching the dtype of ``q``.
+        formats: Per-part rounding configuration (:class:`AttentionFormats` or
+            ``None``). Default: ``None`` (native PyTorch SDPA).
+        attn_mask: Optional boolean mask (``True`` attends) or additive float mask
+            broadcastable to ``[..., L, S]``. Default: ``None``.
+        dropout_p: Dropout probability applied to attention weights. Default: ``0.0``.
+        is_causal: Apply a causal mask above the top-left-aligned diagonal.
+            Default: ``False``.
+        scale: Score scaling factor. Default: ``None`` (``1 / sqrt(E)``).
+        enable_gqa: Repeat ``k`` and ``v`` heads across groups of query heads.
+            Default: ``False``.
 
     Returns:
-        Tensor: ``[..., L, Ev]``, in the operands' dtype.
+        Tensor: Attention output of shape ``[..., L, Ev]`` in the operands' dtype.
 
     Raises:
-        TypeError: if ``formats`` is not an ``AttentionFormats``.
-        RuntimeError: for ``attn_mask`` with ``is_causal``, as SDPA raises,
-            or with ``enable_gqa`` for head counts that do not divide.
+        TypeError: If ``formats`` is not an ``AttentionFormats`` or ``None``.
+        RuntimeError: If both ``attn_mask`` and ``is_causal=True`` are given, or if
+            ``enable_gqa=True`` has head counts that do not divide evenly.
+
+    Example::
+
+        >>> import torch
+        >>> from mptorch import BinaryK
+        >>> from mptorch.quant import AttentionFormats, Quant, SplitMac, qattention
+        >>> p8 = BinaryK(8, 4)
+        >>> af = AttentionFormats.uniform(SplitMac(p8, BinaryK(16, 11)), Quant(p8))
+        >>> q, k, v = torch.randn(1, 2, 4, 8), torch.randn(1, 2, 4, 8), torch.randn(1, 2, 4, 8)
+        >>> qattention(q, k, v, af).shape
+        torch.Size([1, 2, 4, 8])
     """
     with torch._C.DisableTorchFunction():  # the op, not the calls it makes
         if formats is not None and not isinstance(formats, AttentionFormats):

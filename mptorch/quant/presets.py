@@ -1,17 +1,15 @@
-"""Ready-made recipes: one format everywhere, FP8 training, and MX block formats.
+"""Ready-made recipes for uniform precision, FP8 training, and MX block formats.
 
-Each function returns a :class:`~mptorch.quant.Recipe`, which ``override``
-then adjusts for the parts of a model that need something else, such as a
-classifier head left in float32. None of them sets the ``matmul`` kind for
-the whole model: that kind is every product of two activations, which in a
-transformer means its attention's scores and weighted sums, and whatever
-else the model's own code multiplies. A recipe that means to round some of
-them names them, by module or by site, or gives an attention its formats with
-:meth:`~mptorch.quant.Recipe.attention_parts`.
+Each preset returns a :class:`~mptorch.quant.Recipe` that can be refined with
+:meth:`~mptorch.quant.Recipe.override` (for example, keeping a classifier head
+in ``float32``). None of these presets configures the ``matmul`` kind globally,
+because ``matmul`` covers every activation-by-activation product in a model;
+target those selectively by module or site, or configure attention directly
+with :meth:`~mptorch.quant.Recipe.attention_parts`.
 
-The formats a model is converted to are named in :mod:`mptorch` itself
-(``E4M3``, ``MXFP8_E4M3`` and the others, from ``mptorch.number.presets``);
-these are recipes built from them.
+Individual number format constants (``E4M3``, ``MXFP8_E4M3``, etc.) live in
+:mod:`mptorch` (via :mod:`mptorch.number.presets`); this module builds full
+model recipes from them.
 """
 
 from collections.abc import Sequence
@@ -54,30 +52,26 @@ def uniform(
     rounding: RoundMode = RoundMode.RNE,
     kinds: Sequence[str] = ("linear", "conv"),
 ) -> Recipe:
-    """One format for every operand, gradient and product of the given kinds.
+    """Apply one format uniformly across every selected op kind.
 
-    Every GEMM pass multiplies in ``SplitMac(fmt, acc, rounding=rounding)``,
-    and every operand and output gradient is rounded by ``Quant(fmt,
-    rounding)``; the bias and the output are not rounded. The other kinds
-    round every slot with that ``Quant``: an activation's gate, result and
-    gradient (``ActivationFormats.uniform``), a pointwise op's or an
-    embedding's result and gradients (``PointwiseFormats.uniform``), and
-    each step of a softmax, a norm or a mean (``SoftmaxFormats.uniform``,
-    ``NormFormats.uniform``, ``ReductionFormats.uniform``), whose sums run in
-    the GEMMs' ``SplitMac``, and an attention's two products and softmax
-    (``AttentionFormats.uniform``).
+    Every GEMM pass multiplies with ``SplitMac(fmt, acc, rounding=rounding)``
+    and quantizes operands and output gradients with ``Quant(fmt, rounding)``,
+    leaving biases and outputs unrounded. Non-GEMM kinds apply the same
+    ``Quant`` to every slot: activations (``ActivationFormats.uniform``),
+    pointwise ops and embeddings (``PointwiseFormats.uniform``), softmax,
+    norms, and reductions (whose inner sums use the same ``SplitMac``), and
+    attention (``AttentionFormats.uniform``).
 
     Args:
-        fmt (Number): the format.
-        acc (Number, optional): the accumulate format. Default: ``None``,
-            which leaves the running sums in the carrier.
-        rounding (RoundMode): the rounding mode of every rounding.
-            Default: ``RoundMode.RNE``
-        kinds (Sequence[str]): the kinds the recipe sets: any of ``linear``,
-            ``conv``, ``matmul``, ``activation``, ``elementwise``,
-            ``embedding``, ``softmax``, ``norm``, ``reduction`` and
-            ``attention``.
-            Default: ``("linear", "conv")``
+        fmt: Target simulated number format.
+        acc: Accumulate format for reductions and GEMMs. Defaults to ``None``
+            (accumulate in the carrier).
+        rounding: Rounding mode applied everywhere. Defaults to
+            ``RoundMode.RNE``.
+        kinds: Op kinds to populate in the returned recipe. Any subset of
+            ``linear``, ``conv``, ``matmul``, ``activation``, ``elementwise``,
+            ``embedding``, ``softmax``, ``norm``, ``reduction``, and
+            ``attention``. Defaults to ``("linear", "conv")``.
 
     Example::
 
@@ -117,28 +111,25 @@ def _scaled_to_largest(fmt: Number) -> ScaledQuant:
 
 
 def fp8(fwd: Number = E4M3, bwd: Number = E5M2, acc: Number | None = None) -> Recipe:
-    """FP8 training: E4M3 operands, E5M2 gradients, each scaled per tensor.
+    """FP8 training recipe: E4M3 forward operands and E5M2 backward gradients, scaled per tensor.
 
-    Every operand the forward pass reads is rounded to ``fwd`` and every
-    output gradient to ``bwd``, through a :class:`~mptorch.quant.ScaledQuant`
-    of the whole tensor, as Transformer Engine's current scaling does. For
-    OCP's two layouts (``mptorch.E4M3`` and ``mptorch.E5M2``) the
-    format saturates (``SaturationMode.SAT_FINITE``) and the scale targets
-    OCP's largest values, 448 and 57344; any other format is scaled to its
-    own ``max_finite`` and keeps its saturation mode. The product of two
-    8-bit values (at most 4 significant bits each) is exact in the carrier, so
-    every pass multiplies in ``FusedMac(acc)``: each step's one rounding is
-    the sum's, to ``acc``, which is what an FP8 tensor core does. A
-    ``SplitMac`` with a multiply format wide enough to hold every product
-    gives the same results, more slowly. The bias and the output are not
-    rounded. The recipe sets ``linear`` and ``conv``.
+    Forward operands are quantized to ``fwd`` and backward output gradients to
+    ``bwd`` using per-tensor :class:`~mptorch.quant.ScaledQuant` (current
+    scaling, as in Transformer Engine). For OCP's ``E4M3`` and ``E5M2``
+    layouts, saturation is set to ``SaturationMode.SAT_FINITE`` and targets
+    OCP's maxima (448 and 57344); other formats keep their own ``max_finite``
+    and saturation mode.
+
+    Because the product of two 8-bit floats is exact in the carrier, every
+    GEMM pass runs ``FusedMac(acc)``—rounding once per step to ``acc``,
+    matching FP8 tensor cores. Biases and outputs stay unrounded. Configures
+    ``linear`` and ``conv`` kinds.
 
     Args:
-        fwd (Number): the forward operands' format. Default: ``E4M3``
-        bwd (Number): the output gradient's format. Default: ``E5M2``
-        acc (Number, optional): the accumulate format. Default: ``None``,
-            which leaves the running sums in the carrier, as an FP8 tensor
-            core accumulates in float32.
+        fwd: Forward operand format. Defaults to ``E4M3``.
+        bwd: Backward output-gradient format. Defaults to ``E5M2``.
+        acc: Accumulate format. Defaults to ``None`` (accumulate in the
+            carrier, matching float32 tensor-core accumulation).
 
     Example::
 
@@ -161,33 +152,30 @@ def mx(
     rounding: RoundMode = RoundMode.RNE,
     rotation: Hadamard | None = None,
 ) -> Recipe:
-    """MX training: every Linear product a block GEMM over OCP MX formats.
+    """MX block-format training recipe for linear layers.
 
-    The forward pass multiplies the input and the weight packed in ``fwd``,
-    and the two gradient passes multiply the output gradient, packed in
-    ``bwd``, by the weight and by the input, packed in ``fwd``: each operand
-    is packed along the dimension its pass sums over, as
-    :func:`~mptorch.quant.block_gemm_formats` describes. The recipe sets
-    ``linear`` only, since a convolution has no block-format arithmetic.
+    The forward pass multiplies input and weight packed in ``fwd``. Both
+    backward passes multiply the output gradient (packed in ``bwd``) by the
+    weight or input (packed in ``fwd``), packing each operand along the
+    contraction axis (see :func:`~mptorch.quant.block_gemm_formats`). Sets
+    ``linear`` only, as convolutions have no block-format kernels.
 
-    ``rotation`` rotates the input and the weight along their input features
-    before they are packed, and the gradients back
-    (:class:`~mptorch.quant.GemmFormats`). On GPT-2 small, over WikiText-2's
-    first 32,768 tokens, ``Hadamard(128)`` took the perplexity from 27.83 to
-    27.01 under MXFP8 E4M3 and from 123.2 to 39.2 under MXFP4 E2M1, against
-    26.76 in float32 (``kernels/block.rst``). It does not help NVFP4.
+    ``rotation`` applies a Walsh-Hadamard rotation to inputs and weights along
+    the input-feature dimension before packing, and rotates gradients back
+    (see :class:`~mptorch.quant.GemmFormats` and :doc:`/kernels/block`). On
+    GPT-2 small over the first 32,768 WikiText-2 tokens, ``Hadamard(128)``
+    reduces perplexity from 27.83 to 27.01 in MXFP8 E4M3 and from 123.2 to
+    39.2 in MXFP4 E2M1 (vs. 26.76 in float32). It does not improve NVFP4.
 
     Args:
-        fwd (BlockFormat): the format of the input and the weight.
-            Default: ``MXFP8_E4M3``
-        bwd (BlockFormat): the format of the output gradient.
-            Default: ``MXFP8_E5M2``
-        acc (BinaryK, optional): the accumulate format. Default: ``None``,
-            which leaves the running sums in the carrier.
-        rounding (RoundMode): the rounding mode of the sum.
-            Default: ``RoundMode.RNE``
-        rotation (Hadamard, optional): the rotation of the forward product's
-            operands. Default: ``None``
+        fwd: Block format for inputs and weights. Defaults to ``MXFP8_E4M3``.
+        bwd: Block format for output gradients. Defaults to ``MXFP8_E5M2``.
+        acc: Accumulate format. Defaults to ``None`` (accumulate in the
+            carrier).
+        rounding: Rounding mode for the running sum. Defaults to
+            ``RoundMode.RNE``.
+        rotation: Optional Walsh-Hadamard rotation for forward operands.
+            Defaults to ``None``.
 
     Example::
 

@@ -1,27 +1,22 @@
-"""Palettes in recipes: a format per output neuron, channel or column, chosen by a map.
+"""Palettes in recipes: a format per output neuron, channel, or column chosen by a map.
 
-A :class:`~mptorch.quant.GemmFormats` whose ``fwd_mac`` holds a
-:class:`~mptorch.quant.Palette` computes each output neuron of a linear
-layer (each output channel of a convolution, each output column of a
-matmul) in the palette entry its *map* gives: one entry index per neuron,
-channel or column. Its ``output_quant`` may give each entry a rounding of
-its own, applied after the bias, as the products' palette is. The gradient
-passes keep a single format each.
+A :class:`~mptorch.quant.GemmFormats` whose ``fwd_mac`` holds a :class:`~mptorch.quant.Palette`
+assigns a palette entry to each output neuron of a linear layer, output channel of a
+convolution, or output column of a matmul via a *map*. Its ``output_quant`` may give each entry
+a distinct rounding applied after the bias. The gradient passes keep a single format each.
 
-The map is the layer's state, not the recipe's: it comes from a
-calibration, a threshold or a seeded draw once the model exists, and a
-study may set several in turn. :func:`set_palette_maps_` writes maps into a
-converted model's layers or into a :class:`~mptorch.quant.simulate`, and
-:func:`palette_maps` reads them back. A map follows the layer through
-``.to()``, and it is not part of the ``state_dict``, which stays the float
-model's: save ``palette_maps(model)`` beside the checkpoint.
+The map belongs to the layer rather than the recipe: it comes from calibration, a threshold, or
+a seeded draw once the model exists, and a study may swap maps between runs.
+:func:`set_palette_maps_` writes maps into a converted model or a
+:class:`~mptorch.quant.Simulation` instance, and :func:`palette_maps` reads them back. Maps
+follow the layer through ``.to()`` and stay out of ``state_dict``, which remains the float
+model's checkpoint; save ``palette_maps(model)`` alongside it.
 
-Until its map is set, a palette layer's map is ``None``, which allocates
-nothing, and every output computes in entry 0, by entry 0's single-format
-kernel: the words of a map of zeros. (A stochastic output rounding is the
-exception: a map of zeros also rounds with the other entries, and so draws
-more random bits.) A layer whose formats hold no palette carries none of
-this.
+Until set, a palette layer's map is ``None``, which allocates nothing. Every output then
+computes in entry 0 through its single-format kernel, producing results bit-identical to a map
+of zeros. Stochastic output rounding is the sole exception because a zero map still evaluates
+the other entries and consumes extra random bits. Layers without palettes carry none of this
+state.
 """
 
 from collections.abc import Callable, Mapping
@@ -250,50 +245,63 @@ def _simulate_slots(sim: Any) -> dict[str, tuple[_PaletteMap, int | None, torch.
 
 def _slots(target: Any) -> dict[str, tuple[_PaletteMap, int | None, torch.device]]:
     # imported here: simulation imports this module
-    from .simulation import simulate
+    from .simulation import Simulation
 
-    if isinstance(target, simulate):
+    if isinstance(target, Simulation):
         return _simulate_slots(target)
     if isinstance(target, nn.Module):
         return _layer_slots(getattr(target, "_orig_mod", target))
-    raise TypeError(f"target is a model or a simulate, got {type(target).__name__}")
+    raise TypeError(f"target is a model or a Simulation, got {type(target).__name__}")
 
 
 def _alias(target: Any, name: str) -> str:
-    """A simulate's name for a module reached under several names: the first."""
+    """A Simulation's name for a module reached under several names: the first."""
     aliases = getattr(getattr(target, "_state", None), "aliases", {})
     scope, sep, rest = name.partition("#")
     return aliases.get(scope, scope) + sep + rest
 
 
 def set_palette_maps_(target: Any, maps: Mapping[str, torch.Tensor | None]) -> None:
-    """Set the maps of a model's palette layers, or of a ``simulate``'s.
+    """Set palette maps on a converted model or a :class:`~mptorch.quant.Simulation` instance.
 
-    Each map gives each output neuron of a linear layer (each output channel
-    of a convolution, each output column of a matmul) the index of its
-    palette entry: a 1D integer tensor, or a bool tensor that means entry 1
-    where ``True`` and entry 0 elsewhere. ``None`` unsets a map, which then
-    computes every output in entry 0. A map is checked once, here: its
-    length against the layer's width where the layer knows it (a matmul's is
-    checked when it runs) and its entries against the palette's length. It
-    is stored as ``int32`` on the layer's device (a ``simulate``'s on its
-    module's), so set maps after moving the model, and set them all before
-    compiling it: a compiled model recompiles when an unset map is set, and
-    keeps its graph when a map is replaced by one of the same shape.
+    Each map assigns a palette entry index to every output neuron (linear), output channel
+    (convolution), or output column (matmul). Provide a 1D integer tensor, or a bool tensor
+    where ``True`` selects entry 1 and ``False`` selects entry 0. Passing ``None`` unsets a
+    map, reverting all outputs to entry 0.
+
+    Lengths and entry indices are validated here (matmul widths are checked at call time). Maps
+    are stored as ``int32`` tensors on the layer's device (or the module's device under
+    :class:`~mptorch.quant.Simulation`). Set maps after moving the model and before calling
+    ``torch.compile``: setting an unset map triggers recompilation, whereas replacing a map of
+    the same shape updates it in place and preserves the compiled graph.
 
     Args:
-        target: a model whose palette layers were converted, or a
-            ``simulate`` of a recipe with palettes.
-        maps (Mapping[str, Tensor | None]): each layer's map, by the layer's
-            name; for a ``simulate``, a matmul's maps are named
-            ``"module#matmul#0"`` for the sites a rule names and
-            ``"module#matmul"`` for the module's other sites, which share it.
+        target: Converted :class:`torch.nn.Module` with palette layers, or a
+            :class:`~mptorch.quant.Simulation` instance created from a palette recipe.
+        maps: Mapping from layer names to map tensors (or ``None`` to unset). Under
+            :class:`~mptorch.quant.Simulation`, matmul maps use ``"module#matmul#0"`` for
+            rule-named sites and ``"module#matmul"`` for all other sites in that module.
 
     Raises:
-        KeyError: for a name that is not a palette layer's.
-        ValueError: for a map of the wrong length or with an entry out of the
-            palette's range.
-        TypeError: for a map that is not an integer or bool tensor.
+        KeyError: If a name does not match any palette layer on ``target``.
+        ValueError: If a map has the wrong length or contains an out-of-range palette index.
+        TypeError: If ``target`` is unsupported or a map is not an integer or bool tensor.
+
+    Example::
+
+        >>> import torch
+        >>> from torch import nn
+        >>> from mptorch import BinaryK
+        >>> from mptorch.quant import (
+        ...     GemmFormats, Palette, Recipe, SplitMac, convert_, palette_maps, set_palette_maps_,
+        ... )
+        >>> p8, p16 = BinaryK(8, 4), BinaryK(16, 11)
+        >>> mac = SplitMac(Palette((p8, p16)), p16)
+        >>> model = nn.Sequential(nn.Linear(4, 4))
+        >>> _ = convert_(model, Recipe(linear=GemmFormats(fwd_mac=mac)))
+        >>> set_palette_maps_(model, {"0": torch.tensor([0, 1, 0, 1])})
+        >>> palette_maps(model)["0"].tolist()
+        [0, 1, 0, 1]
     """
     slots = _slots(target)
     for name, value in maps.items():
@@ -301,7 +309,7 @@ def set_palette_maps_(target: Any, maps: Mapping[str, torch.Tensor | None]) -> N
         if slot is None:
             raise KeyError(
                 f"{name!r} is not a palette layer of this target: its palette layers are "
-                f"{', '.join(sorted(slots)) or 'none'}. For a simulate, a matmul site's map is "
+                f"{', '.join(sorted(slots)) or 'none'}. For a Simulation, a matmul site's map is "
                 "named 'module#matmul#n' for a site a Rule names, and 'module#matmul' for the rest"
             )
         container, width, device = slot
@@ -349,9 +357,18 @@ def _checked_map(name: str, value: Any, n: int, width: int | None) -> torch.Tens
 
 
 def palette_maps(target: Any) -> dict[str, torch.Tensor]:
-    """The maps set on a model's palette layers, or on a ``simulate``'s, by
-    name: each a 1D ``int32`` CPU tensor, ready to save beside a checkpoint
-    and to give back to :func:`set_palette_maps_`. Unset maps are left out."""
+    """Return the maps currently set on a converted model or a :class:`~mptorch.quant.Simulation`.
+
+    Each entry is a 1D ``int32`` CPU tensor ready to save alongside a checkpoint and pass back
+    to :func:`set_palette_maps_`. Unset maps are omitted.
+
+    Args:
+        target: Converted :class:`torch.nn.Module` with palette layers, or a
+            :class:`~mptorch.quant.Simulation` instance created from a palette recipe.
+
+    Returns:
+        Dictionary mapping palette layer names to 1D ``int32`` CPU tensors.
+    """
     return {
         name: container.prec_idx.reshape(-1).cpu()
         for name, (container, _, _) in _slots(target).items()

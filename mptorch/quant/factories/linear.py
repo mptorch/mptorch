@@ -1,27 +1,26 @@
-"""Factories that make a ``QLinear``'s matrix products run in quantized GEMMs.
+"""Factories that run ``QLinear`` matrix products in quantized GEMMs.
 
-Each factory returns a :class:`~mptorch.quant.QAffineFormats` whose three
-math hooks call a quantized GEMM op (``factories/_hooks.py`` says how
-``CustomArithLinear`` calls them):
+Each factory returns a :class:`~mptorch.quant.QAffineFormats` whose three math
+hooks call a quantized GEMM op (``factories/_hooks.py`` defines how
+``CustomArithLinear`` invokes them):
 
-* the eight factories of the simulated formats (:func:`binaryK_gemm_formats`,
-  its ``_fma`` and superfp versions, the two cross-family ones and the two
-  fixed-point ones). They differ only in which op their hooks call, so they
-  share ``_gemm_formats`` and differ only in the arguments they resolve;
-* :func:`block_gemm_formats`, which makes a ``QLinear`` multiply block-format
-  operands.
+* The eight simulated-format factories: :func:`binaryK_gemm_formats`, its
+  ``_fma`` and superfp counterparts, the two cross-family factories, and the
+  two fixed-point factories. They share ``_gemm_formats`` and differ only in
+  the arguments they resolve and the op their hooks invoke.
+* :func:`block_gemm_formats`, which configures ``QLinear`` to multiply
+  block-format operands.
 
-Each factory resolves its formats once, when it is called, into a
-``_GemmSpec``. A layer's formats are fixed for its lifetime, and redoing that
-work (the ``acc_*`` fallbacks, the default exponent biases and the carrier
-checks) on every forward and backward pass would cost 2.3 to 6.4 microseconds
-per call (measured by ``dev/benchmarks/timing/python_call_overhead.py``),
-more than the rest of the Python call path.
+Each factory resolves its formats once at construction time into a
+``_GemmSpec``. A layer's formats stay fixed for its lifetime, so resolving
+``acc_*`` fallbacks, default exponent biases, and carrier checks up front avoids
+2.3 to 6.4 microseconds of Python overhead per forward pass and backward pass
+(measured by ``dev/benchmarks/timing/python_call_overhead.py``).
 
-The factories set only the math hooks. The caller adds the elementwise
-operand quantizers (``weight_quant``, ``input_quant`` and the other
-``*_quant`` slots) to the returned container, so the rounding of the
-operands and the arithmetic of the dot product can be chosen independently.
+The factories set only the math hooks. The caller attaches elementwise operand
+quantizers (``weight_quant``, ``input_quant``, and the other ``*_quant`` slots)
+to the returned container, keeping operand rounding and dot-product arithmetic
+independent.
 """
 
 from dataclasses import replace
@@ -125,95 +124,100 @@ def binaryK_gemm_formats(
 ) -> QAffineFormats:
     """Build a ``QAffineFormats`` whose matrix products run in a binaryK GEMM.
 
-    The returned container sets ``fwd_math``, ``bwd_igrad_math`` and
-    ``bwd_wgrad_math``, so a Linear layer's forward product and both of its
-    gradient products run through :func:`~mptorch.quant.binaryK_matmul`,
-    which takes these same arguments. Every product is rounded to the
-    multiply format (the ``mul_*`` arguments). When ``accumulate_quant`` is
-    set, every partial sum is rounded to the accumulate format (the ``acc_*``
-    arguments).
+    The returned container sets ``fwd_math``, ``bwd_igrad_math``, and
+    ``bwd_wgrad_math``. A ``QLinear`` layer's forward pass product and both
+    backward pass gradient products run through
+    :func:`~mptorch.quant.binaryK_matmul`, which accepts these same arguments.
+    Every product is rounded to the multiply format (the ``mul_*`` arguments).
+    When ``accumulate_quant`` is set, every partial sum is rounded to the
+    accumulate format (the ``acc_*`` arguments).
 
-    The formats are resolved once, here, so each pass costs only the op. Each
-    pass checks the formats against the carrier of the tensors it runs on
-    (binary64 for a float64 layer and binary32 otherwise, unless ``carrier``
-    names one), and warns with :class:`mptorch.FormatRangeWarning` about any
-    part of their range that the carrier cannot hold.
+    Formats are resolved once at construction time, so each pass pays only the
+    op cost. Each pass checks its formats against the tensor carrier (binary64
+    for float64 layers and binary32 otherwise, unless ``carrier`` overrides it)
+    and emits :class:`mptorch.FormatRangeWarning` for any range the carrier
+    cannot represent.
 
     Args:
-        mul_K (int): total width in bits of the multiply format.
-        mul_P (int): precision of the multiply format: its significand bits,
-            including the implicit leading bit.
-        mul_bias (int, optional): exponent bias of the multiply format.
-            ``None`` takes IEEE P3109's, ``2**(K-P-1)`` if signed and
-            ``2**(K-P)`` if unsigned. Default: ``None``
-        mul_is_signed (bool): whether the multiply format has a sign bit.
+        mul_K: Total width in bits of the multiply format.
+        mul_P: Precision of the multiply format (significand bits, including
+            the implicit leading bit).
+        mul_bias: Exponent bias of the multiply format. ``None`` uses the IEEE
+            P3109 default: ``2**(K - P - 1)`` if signed and ``2**(K - P)`` if
+            unsigned. Default: ``None``
+        mul_is_signed: Whether the multiply format has a sign bit.
             Default: ``True``
-        mul_prng_bits (int): number of random bits drawn to round a product
-            stochastically; read only under a stochastic rounding mode
-            (``RoundMode.SR``, ``SR_B`` or ``SR_C``). Default: ``0``
-        accumulate_quant (bool): whether the running sum is rounded to the
-            accumulate format after every step. ``False`` leaves it in the
+        mul_prng_bits: Random bits drawn to round a product stochastically;
+            used only under stochastic rounding (``RoundMode.SR``, ``SR_B``, or
+            ``SR_C``). Default: ``0``
+        accumulate_quant: Whether partial sums are rounded to the accumulate
+            format after every step. ``False`` keeps the running sum in the
             carrier and ignores the ``acc_*`` widths. Default: ``True``
-        acc_K (int, optional): total width of the accumulate format. ``None``
-            takes ``mul_K``. Default: ``None``
-        acc_P (int, optional): precision of the accumulate format. ``None``
-            takes ``mul_P``. Default: ``None``
-        acc_bias (int, optional): exponent bias of the accumulate format.
-            ``None`` takes P3109's for ``acc_K`` and ``acc_P``. Default: ``None``
-        acc_is_signed (bool, optional): whether the accumulate format has a
-            sign bit. ``None`` takes ``mul_is_signed``. Default: ``None``
-        acc_prng_bits (int): number of random bits drawn to round a partial
-            sum stochastically. Default: ``0``
-        accumulate_algorithm (AccumulateAlgorithm): how the products are
-            summed: ``NAIVE``, ``KAHAN``, ``BLOCK`` or ``TREE``, as for
+        acc_K: Total width of the accumulate format. ``None`` uses ``mul_K``.
+            Default: ``None``
+        acc_P: Precision of the accumulate format. ``None`` uses ``mul_P``.
+            Default: ``None``
+        acc_bias: Exponent bias of the accumulate format. ``None`` uses the
+            IEEE P3109 default for ``acc_K`` and ``acc_P``. Default: ``None``
+        acc_is_signed: Whether the accumulate format has a sign bit. ``None``
+            uses ``mul_is_signed``. Default: ``None``
+        acc_prng_bits: Random bits drawn to round a partial sum stochastically.
+            Default: ``0``
+        accumulate_algorithm: Summation algorithm: ``NAIVE``, ``KAHAN``,
+            ``BLOCK``, or ``TREE``, as for
             :func:`mptorch.quant.binaryK_matmul`.
             Default: ``AccumulateAlgorithm.NAIVE``
-        rounding_mode (RoundMode): the rounding mode of every format the GEMM
-            rounds to. There is a single mode because the kernels take it as
-            a compile-time template parameter. Default: ``RoundMode.RNE``
-        saturation_mode (SaturationMode): what the multiply format does on
-            overflow. Default: ``SaturationMode.SAT_NONE``
-        subnormals_mode (SubnormalsMode): what the multiply format has below
-            its smallest normal number. Default: ``SubnormalsMode.SUBNORMALS``
-        acc_saturation_mode (SaturationMode, optional): what the accumulate
-            format does on overflow. ``None`` takes ``saturation_mode``.
+        rounding_mode: Rounding mode shared by every format the GEMM rounds to.
+            A single mode applies because kernels take it as a compile-time
+            template parameter. Default: ``RoundMode.RNE``
+        saturation_mode: Overflow behavior of the multiply format.
+            Default: ``SaturationMode.SAT_NONE``
+        subnormals_mode: Behavior of the multiply format below its smallest
+            normal number. Default: ``SubnormalsMode.SUBNORMALS``
+        acc_saturation_mode: Overflow behavior of the accumulate format.
+            ``None`` uses ``saturation_mode``. Default: ``None``
+        acc_subnormals_mode: Subnormal behavior of the accumulate format.
+            ``None`` uses ``subnormals_mode``. Default: ``None``
+        block_size: Block size for ``BLOCK`` and ``TREE`` summation, as for
+            :func:`mptorch.quant.binaryK_matmul`. Default: ``None``
+        outer_K: Total width of the outer format that ``BLOCK`` and ``TREE``
+            round block sums to. ``None`` leaves block sums unrounded.
             Default: ``None``
-        acc_subnormals_mode (SubnormalsMode, optional): what the accumulate
-            format has below its smallest normal number. ``None`` takes
-            ``subnormals_mode``. Default: ``None``
-        block_size (int, optional): the block size of ``BLOCK`` and ``TREE``,
-            as for :func:`mptorch.quant.binaryK_matmul`. Default: ``None``
-        outer_K (int, optional): total width of the outer format, which
-            ``BLOCK`` and ``TREE`` round the sum of the blocks to. The outer
-            format's other arguments are ``outer_P``, ``outer_bias``,
-            ``outer_is_signed``, ``outer_prng_bits``,
-            ``outer_saturation_mode`` and ``outer_subnormals_mode``, all as
-            documented for :func:`mptorch.quant.binaryK_matmul`.
-            Default: ``None``, which leaves the sum of the blocks unrounded.
-        carrier (torch.dtype, optional): the float arithmetic the GEMM rounds
-            in. ``None`` follows the layer's dtype (binary64 for float64,
-            binary32 for the others). ``torch.float64`` also runs a float32 or
-            half-precision layer in binary64, and narrows each result back to
-            the layer's dtype. ``torch.float32`` on a float64 layer raises
-            when the layer is called. Default: ``None``
-        carrier_rounding (RoundMode): ``RoundMode.RO`` rounds each operation
-            in the carrier to odd instead of to nearest, in every pass of the
-            layer, as for :func:`mptorch.quant.binaryK_matmul`.
-            Default: ``RoundMode.RNE``
+        outer_P: Precision of the outer format, as for
+            :func:`mptorch.quant.binaryK_matmul`. Default: ``None``
+        outer_bias: Exponent bias of the outer format. ``None`` uses the IEEE
+            P3109 default for ``outer_K`` and ``outer_P``. Default: ``None``
+        outer_is_signed: Whether the outer format has a sign bit. ``None``
+            falls back to the accumulate format's sign. Default: ``None``
+        outer_prng_bits: Random bits drawn to round an outer sum
+            stochastically. Default: ``0``
+        outer_saturation_mode: Overflow behavior of the outer format. ``None``
+            falls back to the accumulate format's saturation mode.
+            Default: ``None``
+        outer_subnormals_mode: Subnormal behavior of the outer format. ``None``
+            falls back to the accumulate format's subnormals mode.
+            Default: ``None``
+        carrier: Float arithmetic the GEMM rounds in. ``None`` follows the
+            layer dtype (binary64 for float64, binary32 otherwise).
+            ``torch.float64`` runs narrower layers in binary64 and narrows
+            results back. ``torch.float32`` on a float64 layer raises when
+            called. Default: ``None``
+        carrier_rounding: ``RoundMode.RO`` rounds each carrier operation to odd
+            instead of nearest in every pass, as for
+            :func:`mptorch.quant.binaryK_matmul`. Default: ``RoundMode.RNE``
 
     Returns:
-        QAffineFormats: with the three ``*_math`` hooks set and every
-        ``*_quant`` slot left ``None``.
+        A :class:`~mptorch.quant.QAffineFormats` with the three ``*_math``
+        hooks set and every ``*_quant`` slot left ``None``.
 
     Raises:
-        ValueError: for a format that no carrier can hold (more than 53 bits
-            of precision, an exponent field wider than 30 bits, a bias that
-            puts ``1 - bias`` or ``2**exp_bits - 1 - bias`` outside -2^30 to
-            2^30, or too many stochastic-rounding bits to fit in the
-            significand), a
-            ``carrier`` other than ``torch.float32``, ``torch.float64`` or
-            ``None``, or a ``carrier_rounding`` other than ``RNE`` or ``RO``.
-        TypeError: for a ``carrier`` that is not a ``torch.dtype``.
+        ValueError: If a format cannot fit in any carrier (precision > 53 bits,
+            exponent field > 30 bits, ``1 - bias`` or
+            ``2**exp_bits - 1 - bias`` outside ``[-2**30, 2**30]``, or too many
+            stochastic-rounding bits for the significand). Also raised if
+            ``carrier`` is not ``torch.float32``, ``torch.float64``, or
+            ``None``, or if ``carrier_rounding`` is not ``RNE`` or ``RO``.
+        TypeError: If ``carrier`` is not a ``torch.dtype`` or ``None``.
 
     Example::
 
@@ -339,61 +343,67 @@ def binaryK_gemm_formats_fma(
     carrier: torch.dtype | None = None,
     carrier_rounding: RoundMode = RoundMode.RNE,
 ) -> QAffineFormats:
-    """The fused multiply-add version of :func:`binaryK_gemm_formats`.
+    """Fused multiply-add version of :func:`binaryK_gemm_formats`.
 
-    Each step of the dot product is one fused multiply-add,
-    ``round_fma(s + a * b)``, rounded once to the fused format (the ``fma_*``
-    arguments; :func:`~mptorch.quant.binaryK_matmul_fma`), in place of a
-    rounded product followed by a separately rounded sum. Otherwise it works
-    as :func:`binaryK_gemm_formats` does: the formats are resolved when it is
-    called, and each pass checks them against its carrier and warns.
+    Each dot-product step runs one fused multiply-add, ``round_fma(s + a * b)``,
+    rounded once to the fused format (via
+    :func:`~mptorch.quant.binaryK_matmul_fma`), replacing a separate product and
+    sum rounding. Formats are resolved once at construction time, and each pass
+    checks them against its carrier and warns as in
+    :func:`binaryK_gemm_formats`.
 
     Args:
-        fma_K (int): total width in bits of the fused format.
-        fma_P (int): precision of the fused format, including the implicit
-            leading bit.
-        fma_bias (int, optional): exponent bias; ``None`` takes IEEE P3109's.
-            Default: ``None``
-        fma_is_signed (bool): whether the fused format has a sign bit.
+        fma_K: Total width in bits of the fused format.
+        fma_P: Precision of the fused format, including the implicit leading
+            bit.
+        fma_bias: Exponent bias of the fused format. ``None`` uses the IEEE
+            P3109 default. Default: ``None``
+        fma_is_signed: Whether the fused format has a sign bit.
             Default: ``True``
-        fma_quant (bool): whether each fused step is rounded to the fused
-            format. ``False`` leaves the running sum in the carrier.
-            Default: ``True``
-        fma_prng_bits (int): number of random bits drawn to round a step
-            stochastically; read only under a stochastic rounding mode
-            (``RoundMode.SR``, ``SR_B`` or ``SR_C``). Default: ``0``
-        accumulate_algorithm (AccumulateAlgorithm): how the steps are summed:
-            ``NAIVE``, ``KAHAN`` or ``BLOCK``, as for
-            :func:`mptorch.quant.binaryK_matmul`. ``TREE`` raises, since it
-            adds products in pairs and a fused multiply-add has no separate
-            product. Default: ``AccumulateAlgorithm.NAIVE``
-        rounding_mode (RoundMode): the rounding mode of each fused step (and
-            of the outer format). Default: ``RoundMode.RNE``
-        saturation_mode (SaturationMode): what the fused format does on
-            overflow. Default: ``SaturationMode.SAT_NONE``
-        subnormals_mode (SubnormalsMode): what the fused format has below its
-            smallest normal number. Default: ``SubnormalsMode.SUBNORMALS``
-        block_size (int, optional): the block size of ``BLOCK``, as for
+        fma_quant: Whether each fused step is rounded to the fused format.
+            ``False`` leaves the running sum in the carrier. Default: ``True``
+        fma_prng_bits: Random bits drawn to round a step stochastically; used
+            only under stochastic rounding (``RoundMode.SR``, ``SR_B``, or
+            ``SR_C``). Default: ``0``
+        accumulate_algorithm: Summation algorithm: ``NAIVE``, ``KAHAN``, or
+            ``BLOCK``, as for :func:`mptorch.quant.binaryK_matmul`. ``TREE``
+            raises because a fused multiply-add has no separate product.
+            Default: ``AccumulateAlgorithm.NAIVE``
+        rounding_mode: Rounding mode of each fused step and the outer format.
+            Default: ``RoundMode.RNE``
+        saturation_mode: Overflow behavior of the fused format.
+            Default: ``SaturationMode.SAT_NONE``
+        subnormals_mode: Behavior of the fused format below its smallest normal
+            number. Default: ``SubnormalsMode.SUBNORMALS``
+        block_size: Block size for ``BLOCK`` summation, as for
             :func:`mptorch.quant.binaryK_matmul`. Default: ``None``
-        outer_K (int, optional): total width of the outer format, which
-            ``BLOCK`` rounds the sum of the blocks to. The outer format's
-            other arguments are ``outer_P``, ``outer_bias``,
-            ``outer_is_signed``, ``outer_prng_bits``,
-            ``outer_saturation_mode`` and ``outer_subnormals_mode``, all as
-            documented for :func:`mptorch.quant.binaryK_matmul`.
-            Default: ``None``, which leaves the sum of the blocks unrounded.
-        carrier (torch.dtype, optional): as for :func:`binaryK_gemm_formats`.
+        outer_K: Total width of the outer format that ``BLOCK`` rounds block
+            sums to. ``None`` leaves block sums unrounded. Default: ``None``
+        outer_P: Precision of the outer format, as for
+            :func:`mptorch.quant.binaryK_matmul`. Default: ``None``
+        outer_bias: Exponent bias of the outer format. ``None`` uses the IEEE
+            P3109 default for ``outer_K`` and ``outer_P``. Default: ``None``
+        outer_is_signed: Whether the outer format has a sign bit. ``None``
+            falls back to ``fma_is_signed``. Default: ``None``
+        outer_prng_bits: Random bits drawn to round an outer sum
+            stochastically. Default: ``0``
+        outer_saturation_mode: Overflow behavior of the outer format. ``None``
+            falls back to ``saturation_mode``. Default: ``None``
+        outer_subnormals_mode: Subnormal behavior of the outer format. ``None``
+            falls back to ``subnormals_mode``. Default: ``None``
+        carrier: Float carrier, as for :func:`binaryK_gemm_formats`.
             Default: ``None``
-        carrier_rounding (RoundMode): ``RoundMode.RO`` rounds each operation
-            in the carrier to odd, in every pass of the layer, as for
-            :func:`mptorch.quant.binaryK_matmul_fma`. Default: ``RoundMode.RNE``
+        carrier_rounding: ``RoundMode.RO`` rounds each carrier operation to odd
+            in every pass, as for :func:`mptorch.quant.binaryK_matmul_fma`.
+            Default: ``RoundMode.RNE``
 
     Returns:
-        QAffineFormats: with the three ``*_math`` hooks set.
+        A :class:`~mptorch.quant.QAffineFormats` with the three ``*_math``
+        hooks set.
 
     Raises:
-        ValueError: as for :func:`binaryK_gemm_formats`, and for ``TREE``.
-        TypeError: as for :func:`binaryK_gemm_formats`.
+        ValueError: As for :func:`binaryK_gemm_formats`, plus for ``TREE``.
+        TypeError: As for :func:`binaryK_gemm_formats`.
 
     Example::
 
@@ -502,77 +512,85 @@ def superfp_gemm_formats(
     carrier: torch.dtype | None = None,
     carrier_rounding: RoundMode = RoundMode.RNE,
 ) -> QAffineFormats:
-    """The superfp version of :func:`binaryK_gemm_formats`.
+    """SuperFP version of :func:`binaryK_gemm_formats`.
 
-    The matrix products run through :func:`~mptorch.quant.superfp_matmul`.
-    Products are rounded to the superfp multiply format (the ``mul_*``
-    arguments). When ``accumulate_quant`` is set, partial sums are rounded to
-    the superfp accumulate format (the ``acc_*`` arguments). A superfp format
-    has a full mantissa only in the top ``normal_binades`` binades of its
-    range, and uses the rest of its codes for *supernormals*: powers of two
-    with no mantissa, which extend the range downward. It has no subnormals,
-    so there is no ``subnormals_mode``. :func:`superfp_gemm_formats_fma` is
+    Matrix products run through :func:`~mptorch.quant.superfp_matmul`. Products
+    are rounded to the SuperFP multiply format (the ``mul_*`` arguments). When
+    ``accumulate_quant`` is set, partial sums are rounded to the SuperFP
+    accumulate format (the ``acc_*`` arguments).
+
+    A SuperFP format keeps a full mantissa only in its top ``normal_binades``
+    binades and uses the remaining codes for *supernormals* (powers of two with
+    no mantissa) to extend its range downward. Because it has no subnormals,
+    there is no ``subnormals_mode``. See :func:`superfp_gemm_formats_fma` for
     the fused multiply-add version.
 
     Args:
-        mul_man_bits (int): mantissa bits of the multiply format.
-        mul_exp_bits (int): exponent bits of the multiply format.
-        mul_normal_binades (int): number of binades with a full mantissa in
-            the multiply format.
-        mul_bias (int): exponent bias of the multiply format. It is required,
-            since superfp has no standard default.
-        mul_is_signed (bool): whether the multiply format has a sign bit.
+        mul_man_bits: Mantissa bits of the multiply format.
+        mul_exp_bits: Exponent bits of the multiply format.
+        mul_normal_binades: Number of binades with a full mantissa in the
+            multiply format.
+        mul_bias: Exponent bias of the multiply format. Required because
+            SuperFP has no standard default.
+        mul_is_signed: Whether the multiply format has a sign bit.
             Default: ``True``
-        mul_prng_bits (int): number of random bits drawn to round a product
-            stochastically. Default: ``0``
-        accumulate_quant (bool): whether partial sums are rounded to the
-            accumulate format. Default: ``True``
-        acc_man_bits (int, optional): mantissa bits of the accumulate format.
-            ``None`` takes ``mul_man_bits``. Default: ``None``
-        acc_exp_bits (int, optional): exponent bits of the accumulate format.
-            ``None`` takes ``mul_exp_bits``. Default: ``None``
-        acc_normal_binades (int, optional): binades with a full mantissa in
-            the accumulate format. ``None`` takes ``mul_normal_binades``.
-            Default: ``None``
-        acc_bias (int, optional): exponent bias of the accumulate format.
-            ``None`` takes ``mul_bias``. Default: ``None``
-        acc_is_signed (bool, optional): whether the accumulate format has a
-            sign bit. ``None`` takes ``mul_is_signed``. Default: ``None``
-        acc_prng_bits (int): number of random bits drawn to round a partial
-            sum stochastically. Default: ``0``
-        accumulate_algorithm (AccumulateAlgorithm): how the products are
-            summed: ``NAIVE``, ``KAHAN``, ``BLOCK`` or ``TREE``, as for
+        mul_prng_bits: Random bits drawn to round a product stochastically.
+            Default: ``0``
+        accumulate_quant: Whether partial sums are rounded to the accumulate
+            format. Default: ``True``
+        acc_man_bits: Mantissa bits of the accumulate format. ``None`` uses
+            ``mul_man_bits``. Default: ``None``
+        acc_exp_bits: Exponent bits of the accumulate format. ``None`` uses
+            ``mul_exp_bits``. Default: ``None``
+        acc_normal_binades: Binades with a full mantissa in the accumulate
+            format. ``None`` uses ``mul_normal_binades``. Default: ``None``
+        acc_bias: Exponent bias of the accumulate format. ``None`` uses
+            ``mul_bias``. Default: ``None``
+        acc_is_signed: Whether the accumulate format has a sign bit. ``None``
+            uses ``mul_is_signed``. Default: ``None``
+        acc_prng_bits: Random bits drawn to round a partial sum stochastically.
+            Default: ``0``
+        accumulate_algorithm: Summation algorithm: ``NAIVE``, ``KAHAN``,
+            ``BLOCK``, or ``TREE``, as for
             :func:`mptorch.quant.binaryK_matmul`.
             Default: ``AccumulateAlgorithm.NAIVE``
-        rounding_mode (RoundMode): the rounding mode of every format the GEMM
-            rounds to. Default: ``RoundMode.RNE``
-        saturation_mode (SaturationMode): what the multiply format does on
-            overflow. Default: ``SaturationMode.SAT_NONE``
-        acc_saturation_mode (SaturationMode, optional): what the accumulate
-            format does on overflow. ``None`` takes ``saturation_mode``.
+        rounding_mode: Rounding mode shared by every format the GEMM rounds to.
+            Default: ``RoundMode.RNE``
+        saturation_mode: Overflow behavior of the multiply format.
+            Default: ``SaturationMode.SAT_NONE``
+        acc_saturation_mode: Overflow behavior of the accumulate format.
+            ``None`` uses ``saturation_mode``. Default: ``None``
+        block_size: Block size for ``BLOCK`` and ``TREE`` summation, as for
+            :func:`mptorch.quant.binaryK_matmul`. Default: ``None``
+        outer_man_bits: Mantissa bits of the outer format that ``BLOCK`` and
+            ``TREE`` round block sums to. ``None`` leaves block sums unrounded.
             Default: ``None``
-        block_size (int, optional): the block size of ``BLOCK`` and ``TREE``,
-            as for :func:`mptorch.quant.binaryK_matmul`. Default: ``None``
-        outer_man_bits (int, optional): mantissa bits of the outer format,
-            which ``BLOCK`` and ``TREE`` round the sum of the blocks to. The
-            outer format's other arguments are ``outer_exp_bits``,
-            ``outer_normal_binades``, ``outer_bias``, ``outer_is_signed``,
-            ``outer_prng_bits`` and ``outer_saturation_mode``, all as
-            documented for :func:`mptorch.quant.superfp_matmul`.
-            Default: ``None``, which leaves the sum of the blocks unrounded.
-        carrier (torch.dtype, optional): as for :func:`binaryK_gemm_formats`.
+        outer_exp_bits: Exponent bits of the outer format, as for
+            :func:`mptorch.quant.superfp_matmul`. Default: ``None``
+        outer_normal_binades: Binades with a full mantissa in the outer format.
             Default: ``None``
-        carrier_rounding (RoundMode): ``RoundMode.RO`` rounds each operation
-            in the carrier to odd, in every pass of the layer, as for
-            :func:`mptorch.quant.superfp_matmul`. Default: ``RoundMode.RNE``
+        outer_bias: Exponent bias of the outer format. Default: ``None``
+        outer_is_signed: Whether the outer format has a sign bit. ``None``
+            falls back to the accumulate format's sign. Default: ``None``
+        outer_prng_bits: Random bits drawn to round an outer sum
+            stochastically. Default: ``0``
+        outer_saturation_mode: Overflow behavior of the outer format. ``None``
+            falls back to the accumulate format's saturation mode.
+            Default: ``None``
+        carrier: Float carrier, as for :func:`binaryK_gemm_formats`.
+            Default: ``None``
+        carrier_rounding: ``RoundMode.RO`` rounds each carrier operation to odd
+            in every pass, as for :func:`mptorch.quant.superfp_matmul`.
+            Default: ``RoundMode.RNE``
 
     Returns:
-        QAffineFormats: with the three ``*_math`` hooks set.
+        A :class:`~mptorch.quant.QAffineFormats` with the three ``*_math``
+        hooks set.
 
     Raises:
-        ValueError: as for :func:`binaryK_gemm_formats`, and for a
-            ``normal_binades`` that leaves no codes for supernormals.
-        TypeError: as for :func:`binaryK_gemm_formats`.
+        ValueError: As for :func:`binaryK_gemm_formats`, or if
+            ``normal_binades`` leaves no codes for supernormals.
+        TypeError: As for :func:`binaryK_gemm_formats`.
 
     Example::
 
@@ -697,57 +715,63 @@ def superfp_gemm_formats_fma(
     carrier: torch.dtype | None = None,
     carrier_rounding: RoundMode = RoundMode.RNE,
 ) -> QAffineFormats:
-    """The superfp version of :func:`binaryK_gemm_formats_fma`.
+    """SuperFP version of :func:`binaryK_gemm_formats_fma`.
 
-    Each step of the dot product is one fused multiply-add, rounded once to
-    the superfp fused format (:func:`~mptorch.quant.superfp_matmul_fma`).
-    The arguments are the multiply-format arguments of
-    :func:`superfp_gemm_formats` with the prefix ``fma_``, plus ``fma_quant``,
-    as in :func:`binaryK_gemm_formats_fma`.
+    Each dot-product step runs one fused multiply-add, rounded once to the
+    SuperFP fused format (via :func:`~mptorch.quant.superfp_matmul_fma`).
+    Arguments match the multiply-format arguments of
+    :func:`superfp_gemm_formats` with an ``fma_`` prefix, plus ``fma_quant``,
+    mirroring :func:`binaryK_gemm_formats_fma`.
 
     Args:
-        fma_man_bits (int): mantissa bits of the fused format.
-        fma_exp_bits (int): exponent bits of the fused format.
-        fma_normal_binades (int): number of binades with a full mantissa in
-            the fused format.
-        fma_bias (int): exponent bias of the fused format (required).
-        fma_is_signed (bool): whether the fused format has a sign bit.
+        fma_man_bits: Mantissa bits of the fused format.
+        fma_exp_bits: Exponent bits of the fused format.
+        fma_normal_binades: Number of binades with a full mantissa in the fused
+            format.
+        fma_bias: Exponent bias of the fused format (required).
+        fma_is_signed: Whether the fused format has a sign bit.
             Default: ``True``
-        fma_quant (bool): whether each fused step is rounded to the fused
-            format. ``False`` leaves the running sum in the carrier.
-            Default: ``True``
-        fma_prng_bits (int): number of random bits drawn to round a step
-            stochastically. Default: ``0``
-        accumulate_algorithm (AccumulateAlgorithm): how the steps are summed:
-            ``NAIVE``, ``KAHAN`` or ``BLOCK``, as for
-            :func:`mptorch.quant.binaryK_matmul`. ``TREE`` raises, since a
-            fused multiply-add has no separate product to add in pairs.
+        fma_quant: Whether each fused step is rounded to the fused format.
+            ``False`` leaves the running sum in the carrier. Default: ``True``
+        fma_prng_bits: Random bits drawn to round a step stochastically.
+            Default: ``0``
+        accumulate_algorithm: Summation algorithm: ``NAIVE``, ``KAHAN``, or
+            ``BLOCK``, as for :func:`mptorch.quant.binaryK_matmul`. ``TREE``
+            raises because a fused multiply-add has no separate product.
             Default: ``AccumulateAlgorithm.NAIVE``
-        rounding_mode (RoundMode): the rounding mode of each fused step (and
-            of the outer format). Default: ``RoundMode.RNE``
-        saturation_mode (SaturationMode): what the fused format does on
-            overflow. Default: ``SaturationMode.SAT_NONE``
-        block_size (int, optional): the block size of ``BLOCK``, as for
+        rounding_mode: Rounding mode of each fused step and the outer format.
+            Default: ``RoundMode.RNE``
+        saturation_mode: Overflow behavior of the fused format.
+            Default: ``SaturationMode.SAT_NONE``
+        block_size: Block size for ``BLOCK`` summation, as for
             :func:`mptorch.quant.binaryK_matmul`. Default: ``None``
-        outer_man_bits (int, optional): mantissa bits of the outer format,
-            which ``BLOCK`` rounds the sum of the blocks to. The outer
-            format's other arguments are ``outer_exp_bits``,
-            ``outer_normal_binades``, ``outer_bias``, ``outer_is_signed``,
-            ``outer_prng_bits`` and ``outer_saturation_mode``, all as
-            documented for :func:`mptorch.quant.superfp_matmul`.
-            Default: ``None``, which leaves the sum of the blocks unrounded.
-        carrier (torch.dtype, optional): as for :func:`binaryK_gemm_formats`.
+        outer_man_bits: Mantissa bits of the outer format that ``BLOCK`` rounds
+            block sums to. ``None`` leaves block sums unrounded.
             Default: ``None``
-        carrier_rounding (RoundMode): ``RoundMode.RO`` rounds each operation
-            in the carrier to odd, in every pass of the layer, as for
-            :func:`mptorch.quant.superfp_matmul_fma`. Default: ``RoundMode.RNE``
+        outer_exp_bits: Exponent bits of the outer format, as for
+            :func:`mptorch.quant.superfp_matmul`. Default: ``None``
+        outer_normal_binades: Binades with a full mantissa in the outer format.
+            Default: ``None``
+        outer_bias: Exponent bias of the outer format. Default: ``None``
+        outer_is_signed: Whether the outer format has a sign bit. ``None``
+            falls back to ``fma_is_signed``. Default: ``None``
+        outer_prng_bits: Random bits drawn to round an outer sum
+            stochastically. Default: ``0``
+        outer_saturation_mode: Overflow behavior of the outer format. ``None``
+            falls back to ``saturation_mode``. Default: ``None``
+        carrier: Float carrier, as for :func:`binaryK_gemm_formats`.
+            Default: ``None``
+        carrier_rounding: ``RoundMode.RO`` rounds each carrier operation to odd
+            in every pass, as for :func:`mptorch.quant.superfp_matmul_fma`.
+            Default: ``RoundMode.RNE``
 
     Returns:
-        QAffineFormats: with the three ``*_math`` hooks set.
+        A :class:`~mptorch.quant.QAffineFormats` with the three ``*_math``
+        hooks set.
 
     Raises:
-        ValueError: as for :func:`superfp_gemm_formats`, and for ``TREE``.
-        TypeError: as for :func:`binaryK_gemm_formats`.
+        ValueError: As for :func:`superfp_gemm_formats`, plus for ``TREE``.
+        TypeError: As for :func:`binaryK_gemm_formats`.
 
     Example::
 
@@ -857,25 +881,24 @@ def binaryK_superfp_gemm_formats(
     carrier: torch.dtype | None = None,
     carrier_rounding: RoundMode = RoundMode.RNE,
 ) -> QAffineFormats:
-    """A version of :func:`binaryK_gemm_formats` with binaryK products and superfp sums.
+    """Build ``QAffineFormats`` with binaryK products and SuperFP sums.
 
-    The matrix products run through
-    :func:`~mptorch.quant.binaryK_superfp_matmul`, which documents every
-    argument. Products are rounded to the binaryK multiply format (the
-    ``mul_*`` arguments) and partial sums to the superfp accumulate format
-    (the ``acc_*`` arguments). The accumulate format is required: for an
-    unrounded sum, use :func:`binaryK_gemm_formats` with
-    ``accumulate_quant=False``. Under ``BLOCK`` or ``TREE`` the outer format
-    is a superfp format too. ``carrier_rounding=RoundMode.RO`` rounds each
-    operation in the carrier to odd, in every pass, as for
-    :func:`~mptorch.quant.binaryK_superfp_matmul`.
+    Matrix products run through :func:`~mptorch.quant.binaryK_superfp_matmul`,
+    which documents every argument. Products round to the binaryK multiply
+    format (``mul_*``), and partial sums round to the SuperFP accumulate format
+    (``acc_*``). The accumulate format is required; for an unrounded sum, use
+    :func:`binaryK_gemm_formats` with ``accumulate_quant=False``. Under
+    ``BLOCK`` or ``TREE``, the outer format is also SuperFP. Setting
+    ``carrier_rounding=RoundMode.RO`` rounds each carrier operation to odd in
+    every pass.
 
     Returns:
-        QAffineFormats: with the three ``*_math`` hooks set.
+        A :class:`~mptorch.quant.QAffineFormats` with the three ``*_math``
+        hooks set.
 
     Raises:
-        ValueError: as for :func:`superfp_gemm_formats`.
-        TypeError: as for :func:`binaryK_gemm_formats`.
+        ValueError: As for :func:`superfp_gemm_formats`.
+        TypeError: As for :func:`binaryK_gemm_formats`.
 
     Example::
 
@@ -1003,25 +1026,24 @@ def superfp_binaryK_gemm_formats(
     carrier: torch.dtype | None = None,
     carrier_rounding: RoundMode = RoundMode.RNE,
 ) -> QAffineFormats:
-    """A version of :func:`superfp_gemm_formats` with superfp products and binaryK sums.
+    """Build ``QAffineFormats`` with SuperFP products and binaryK sums.
 
-    The matrix products run through
-    :func:`~mptorch.quant.superfp_binaryK_matmul`, which documents every
-    argument. Products are rounded to the superfp multiply format (the
-    ``mul_*`` arguments) and partial sums to the binaryK accumulate format
-    (the ``acc_*`` arguments). The accumulate format is required: for an
-    unrounded sum, use :func:`superfp_gemm_formats` with
-    ``accumulate_quant=False``. Under ``BLOCK`` or ``TREE`` the outer format
-    is a binaryK format too. ``carrier_rounding=RoundMode.RO`` rounds each
-    operation in the carrier to odd, in every pass, as for
-    :func:`~mptorch.quant.superfp_binaryK_matmul`.
+    Matrix products run through :func:`~mptorch.quant.superfp_binaryK_matmul`,
+    which documents every argument. Products round to the SuperFP multiply
+    format (``mul_*``), and partial sums round to the binaryK accumulate format
+    (``acc_*``). The accumulate format is required; for an unrounded sum, use
+    :func:`superfp_gemm_formats` with ``accumulate_quant=False``. Under
+    ``BLOCK`` or ``TREE``, the outer format is also binaryK. Setting
+    ``carrier_rounding=RoundMode.RO`` rounds each carrier operation to odd in
+    every pass.
 
     Returns:
-        QAffineFormats: with the three ``*_math`` hooks set.
+        A :class:`~mptorch.quant.QAffineFormats` with the three ``*_math``
+        hooks set.
 
     Raises:
-        ValueError: as for :func:`superfp_gemm_formats`.
-        TypeError: as for :func:`binaryK_gemm_formats`.
+        ValueError: As for :func:`superfp_gemm_formats`.
+        TypeError: As for :func:`binaryK_gemm_formats`.
 
     Example::
 
@@ -1148,52 +1170,53 @@ def fixedpoint_gemm_formats(
     carrier: torch.dtype | None = None,
     output_quant: object = None,
 ) -> QAffineFormats:
-    """Layer formats whose three passes run :func:`mptorch.quant.fixedpoint_matmul`.
+    """Build ``QAffineFormats`` whose three passes run :func:`mptorch.quant.fixedpoint_matmul`.
 
-    Every pass rounds each product to the multiply format and each exact sum
-    to the accumulate format. When the accumulate format has more magnitude
-    bits than the layer's dtype holds (24 for float32), the product is
-    computed in float64, and the forward pass rounds it once with
-    ``output_quant``, after the bias, before storing it in the layer's dtype.
-    Without ``output_quant`` such a forward raises, and so does a gradient
-    pass, which is stored in the gradient's dtype: use float64 layers for a
-    wide accumulator there.
+    Every pass rounds each product to the multiply format and each exact sum to
+    the accumulate format. When the accumulate format exceeds the magnitude bits
+    of the layer dtype (24 for float32), the product runs in float64. The
+    forward pass then rounds the result once with ``output_quant`` after adding
+    the bias before storing it in the layer dtype. Without ``output_quant``, a
+    wide forward pass raises. Gradient passes also raise for a wide accumulator
+    because gradients are stored in the layer dtype; use float64 layers instead.
 
     Args:
-        mul_wl (int): the multiply format's word length.
-        mul_fl (int): the multiply format's fractional length.
-        mul_is_signed (bool): see :func:`mptorch.quant.fixedpoint_matmul`.
-            Default: ``True``
-        mul_symmetric (bool): see :func:`mptorch.quant.fixedpoint_matmul`.
-            Default: ``False``
-        mul_prng_bits (int): see :func:`mptorch.quant.fixedpoint_matmul`.
-            Default: 0
-        acc_wl (int): the accumulate format's word length.
-        acc_fl (int): the accumulate format's fractional length.
-        acc_is_signed (bool): see :func:`mptorch.quant.fixedpoint_matmul`.
-            Default: ``True``
-        acc_symmetric (bool): see :func:`mptorch.quant.fixedpoint_matmul`.
-            Default: ``False``
-        acc_prng_bits (int): see :func:`mptorch.quant.fixedpoint_matmul`.
-            Default: 0
-        rounding_mode (RoundMode): the mode of both roundings, in every pass.
+        mul_wl: Word length of the multiply format.
+        mul_fl: Fractional length of the multiply format.
+        mul_is_signed: Whether the multiply format is signed, as for
+            :func:`mptorch.quant.fixedpoint_matmul`. Default: ``True``
+        mul_symmetric: Whether the multiply format uses a symmetric range, as
+            for :func:`mptorch.quant.fixedpoint_matmul`. Default: ``False``
+        mul_prng_bits: Stochastic rounding bits for products, as for
+            :func:`mptorch.quant.fixedpoint_matmul`. Default: ``0``
+        acc_wl: Word length of the accumulate format.
+        acc_fl: Fractional length of the accumulate format.
+        acc_is_signed: Whether the accumulate format is signed, as for
+            :func:`mptorch.quant.fixedpoint_matmul`. Default: ``True``
+        acc_symmetric: Whether the accumulate format uses a symmetric range, as
+            for :func:`mptorch.quant.fixedpoint_matmul`. Default: ``False``
+        acc_prng_bits: Stochastic rounding bits for partial sums, as for
+            :func:`mptorch.quant.fixedpoint_matmul`. Default: ``0``
+        rounding_mode: Rounding mode shared by both formats in every pass.
             Default: ``RoundMode.RNE``
-        overflow (Overflow): what the sum does past the accumulate format's
-            range. Default: ``Overflow.SATURATE``
-        carrier (torch.dtype, optional): see
-            :func:`mptorch.quant.fixedpoint_matmul`. Default: ``None``
-        output_quant (Quant or Number or callable, optional): the forward
-            result's rounding, after the bias: a bare format means
-            ``Quant(fmt)``. Default: ``None``
+        overflow: Overflow behavior past the accumulate format range.
+            Default: ``Overflow.SATURATE``
+        carrier: Float carrier, as for :func:`mptorch.quant.fixedpoint_matmul`.
+            Default: ``None``
+        output_quant: Output rounding applied after the bias in the forward
+            pass. Accepts a :class:`~mptorch.quant.Quant`, a
+            :class:`~mptorch.Number` (wrapped as ``Quant(fmt)``), a callable,
+            or ``None``. Default: ``None``
 
     Returns:
-        QAffineFormats: with ``fwd_math``, ``bwd_igrad_math`` and
-        ``bwd_wgrad_math`` set and every ``*_quant`` slot left ``None``.
+        A :class:`~mptorch.quant.QAffineFormats` with ``fwd_math``,
+        ``bwd_igrad_math``, and ``bwd_wgrad_math`` set and every ``*_quant``
+        slot left ``None``.
 
     Raises:
-        ValueError: in the cases :func:`mptorch.quant.fixedpoint_matmul`
-            lists, when the formats are resolved; and, at the call, for a wide
-            result without ``output_quant`` or in a gradient pass.
+        ValueError: For invalid format configurations listed in
+            :func:`mptorch.quant.fixedpoint_matmul`, or at call time for a wide
+            result without ``output_quant`` or during a gradient pass.
 
     Example::
 
@@ -1237,32 +1260,37 @@ def fixedpoint_gemm_formats_fma(
     carrier: torch.dtype | None = None,
     output_quant: object = None,
 ) -> QAffineFormats:
-    """The fused counterpart of :func:`fixedpoint_gemm_formats`: every pass runs
-    :func:`mptorch.quant.fixedpoint_matmul_fma`, one rounding per step.
+    """Fused counterpart of :func:`fixedpoint_gemm_formats`.
+
+    Every pass runs :func:`mptorch.quant.fixedpoint_matmul_fma`, performing one
+    rounding per multiply-add step.
 
     Args:
-        fma_wl (int): the format's word length.
-        fma_fl (int): the format's fractional length.
-        fma_is_signed (bool): see :func:`mptorch.quant.fixedpoint_matmul_fma`.
-            Default: ``True``
-        fma_symmetric (bool): see :func:`mptorch.quant.fixedpoint_matmul_fma`.
-            Default: ``False``
-        fma_prng_bits (int): see :func:`mptorch.quant.fixedpoint_matmul_fma`.
-            Default: 0
-        rounding_mode (RoundMode): the step's rounding mode, in every pass.
+        fma_wl: Word length of the fused format.
+        fma_fl: Fractional length of the fused format.
+        fma_is_signed: Whether the fused format is signed, as for
+            :func:`mptorch.quant.fixedpoint_matmul_fma`. Default: ``True``
+        fma_symmetric: Whether the fused format uses a symmetric range, as for
+            :func:`mptorch.quant.fixedpoint_matmul_fma`. Default: ``False``
+        fma_prng_bits: Stochastic rounding bits per step, as for
+            :func:`mptorch.quant.fixedpoint_matmul_fma`. Default: ``0``
+        rounding_mode: Rounding mode of each step in every pass.
             Default: ``RoundMode.RNE``
-        overflow (Overflow): what the sum does past the format's range.
+        overflow: Overflow behavior past the format range.
             Default: ``Overflow.SATURATE``
-        carrier (torch.dtype, optional): see
+        carrier: Float carrier, as for
             :func:`mptorch.quant.fixedpoint_matmul_fma`. Default: ``None``
-        output_quant (Quant or Number or callable, optional): as for
+        output_quant: Output rounding applied after the bias in the forward
+            pass. Accepts a :class:`~mptorch.quant.Quant`, a
+            :class:`~mptorch.Number`, a callable, or ``None``, as for
             :func:`fixedpoint_gemm_formats`. Default: ``None``
 
     Returns:
-        QAffineFormats: as for :func:`fixedpoint_gemm_formats`.
+        A :class:`~mptorch.quant.QAffineFormats`, as for
+        :func:`fixedpoint_gemm_formats`.
 
     Raises:
-        ValueError: as for :func:`fixedpoint_gemm_formats`.
+        ValueError: As for :func:`fixedpoint_gemm_formats`.
     """
     spec = _fixedpoint_fma_spec(
         fma_wl=fma_wl,
@@ -1291,73 +1319,72 @@ def block_gemm_formats(
     carrier: torch.dtype | None = None,
     tensor_scale_epilogue: bool = False,
 ) -> QAffineFormats:
-    """Build a ``QAffineFormats`` whose three Linear products are block GEMMs.
+    """Build a ``QAffineFormats`` whose three linear products run as block GEMMs.
 
-    Each hook packs the tensors it multiplies along the dimension it sums
-    over, each in the format of its role:
+    Each hook packs the tensors it multiplies along its reduction dimension,
+    using the format for each operand's role:
 
-    - The forward product ``x @ w^T`` packs the input along its features in
-      ``input``'s format, and the weight along its input features in
-      ``weight``'s.
-    - The input gradient ``g @ w`` packs the output gradient along its
-      features in ``grad``'s format (``input``'s by default), and the weight
-      along its output features.
-    - The weight gradient ``g^T @ x`` packs both along the batch dimension.
+    - The forward pass product ``x @ w^T`` packs the input along its features
+      using ``input`` and the weight along its input features using ``weight``.
+    - The input gradient ``g @ w`` packs the output gradient along its features
+      using ``grad`` (defaulting to ``input``) and the weight along its output
+      features.
+    - The weight gradient ``g^T @ x`` packs both tensors along the batch
+      dimension.
 
-    The arithmetic (``acc``, ``fused``, ``rounding`` and the accumulate
-    algorithm) is that of :func:`mptorch.quant.block_matmul`, and all three
-    passes share it. Each pass computes its result in the carrier (float32
-    for binary32, float64 for binary64) and stores it in the layer's dtype.
+    All three passes share the dot-product arithmetic (``acc``, ``fused``,
+    ``rounding``, and ``accumulate_algorithm``) of
+    :func:`mptorch.quant.block_matmul`. Each pass computes its result in the
+    carrier (float32 for binary32, float64 for binary64) and stores it in the
+    layer dtype.
 
-    A weight that arrives already packed, from
-    ``weight_quant = BlockQuant(fmt, axis=1).pack``, is used as it is. The
+    A weight arriving already packed from
+    ``weight_quant = BlockQuant(fmt, axis=1).pack`` is used directly. The
     ``pack`` method caches its result until the weight changes, so the weight
-    is packed once per optimizer step instead of once per hook, and only once
-    in inference.
+    is packed once per optimizer step during training and only once during
+    inference.
 
     With square tiles (``dataclasses.replace(fmt, block_rows=fmt.block_size)``,
-    such as NVFP4 with 16 x 16 weight tiles) the input gradient reads that
-    packing transposed, so the forward and backward passes see the same
-    quantized weight. A 1D or non-square weight format quantizes differently
-    along the other axis, so a weight packed in such a format raises in the
-    input gradient. To train with one, leave ``weight_quant`` unset.
+    such as NVFP4 with 16 x 16 weight tiles), the input gradient reads that
+    packing transposed so the forward pass and backward pass see identical
+    quantized weights. A 1D or non-square packed weight quantizes differently
+    along the other axis and raises during the input gradient; leave
+    ``weight_quant`` unset when training with such formats.
 
     For inference, :meth:`mptorch.quant.QLinear.freeze_packed_` replaces the
-    layer's float weight with its codes in ``weight``'s format, and the layer
-    then holds only the codes (:class:`mptorch.quant.QPackedLinear`).
+    float weight with its packed codes in place, turning the layer into a
+    :class:`mptorch.quant.QPackedLinear`.
 
     Args:
-        input (BlockFormat or BlockQuant): the input's format (a
-            ``BlockQuant`` also sets its rounding and tensor scale).
-        weight (BlockFormat or BlockQuant): the weight's format.
-        grad (BlockFormat or BlockQuant, optional): the output gradient's
-            format. Default: ``None``, which takes ``input``'s.
-        acc (BinaryK, optional): the accumulate format. Default: ``None``,
-            which leaves the sum in the carrier.
-        fused (bool): whether each step is a fused multiply-add rounded to
-            ``acc``. Default: ``False``
-        rounding (RoundMode): the rounding mode of the sum. Default:
-            ``RoundMode.RNE``
-        accumulate_algorithm (AccumulateAlgorithm): how the products are
-            summed, as for :class:`mptorch.quant.SplitMac`.
+        input: Input operand format; a ``BlockQuant`` also configures rounding
+            and tensor scale.
+        weight: Weight operand format.
+        grad: Output gradient operand format. Default: ``None``, which reuses
+            ``input``.
+        acc: Accumulate format. Default: ``None``, leaving partial sums in the
+            carrier.
+        fused: Whether each step is a fused multiply-add rounded to ``acc``.
+            Default: ``False``
+        rounding: Rounding mode of the sum. Default: ``RoundMode.RNE``
+        accumulate_algorithm: Summation algorithm, as for
+            :class:`mptorch.quant.SplitMac`.
             Default: ``AccumulateAlgorithm.NAIVE``
-        block_size (int, optional): the block size of ``BLOCK`` and ``TREE``.
+        block_size: Block size for ``BLOCK`` and ``TREE`` summation.
             Default: ``None``
-        outer (BinaryK, optional): the outer format of ``BLOCK`` and
-            ``TREE``. Default: ``None``
-        carrier (torch.dtype, optional): ``torch.float64`` packs and
-            multiplies in binary64 whatever the layer's dtype, as for
-            :class:`mptorch.quant.BlockMac` (a ``BlockQuant`` that names its
-            own carrier keeps it). Default: ``None``, which follows the
-            layer's dtype: binary64 for a float64 layer, binary32 otherwise.
-        tensor_scale_epilogue (bool): whether to apply the operands'
-            per-tensor scales to each GEMM's result instead of while decoding
-            the elements, as NVIDIA's NVFP4 GEMMs do
-            (:func:`mptorch.quant.block_matmul`). Default: ``False``
+        outer: Outer format for ``BLOCK`` and ``TREE`` summation.
+            Default: ``None``
+        carrier: Float carrier. ``torch.float64`` packs and multiplies in
+            binary64 regardless of layer dtype, as for
+            :class:`mptorch.quant.BlockMac` (a ``BlockQuant`` with its own
+            carrier keeps it). ``None`` follows the layer dtype (binary64 for
+            float64, binary32 otherwise). Default: ``None``
+        tensor_scale_epilogue: Whether to apply per-tensor scales to each GEMM
+            result rather than during element decoding, matching NVIDIA NVFP4
+            GEMMs (:func:`mptorch.quant.block_matmul`). Default: ``False``
 
     Returns:
-        QAffineFormats: with the three math hooks set and every ``*_quant``
-        slot left ``None``.
+        A :class:`~mptorch.quant.QAffineFormats` with the three math hooks set
+        and every ``*_quant`` slot left ``None``.
 
     Example::
 

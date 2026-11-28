@@ -1,8 +1,8 @@
 // _carrier_odd on an Apple GPU: carrier_odd_metal.h's round-to-odd
 // primitives (fma, add, mul, div and sqrt) applied elementwise, so that the
-// tests can see, word for word against the CPU, what the format casts that
-// follow them in a GEMM would erase (zero signs, the largest finite value,
-// subnormal parity). A test-only op, binary32 only.
+// tests can verify bit-identity against the CPU for details that format casts
+// in a GEMM would erase (zero signs, the largest finite value, subnormal
+// parity). A test-only op, binary32 only.
 //
 // Compiled after prelude.metal, odd.metal and a line the backend writes
 // (mps/carrier_odd_entry.cpp): MPT_ODD_OP, 0 for fma, 1 for add, 2 for mul,

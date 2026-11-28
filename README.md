@@ -1,17 +1,29 @@
 # MPTorch
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 
-# Overview
-MPTorch is a wrapper framework built atop PyTorch that is designed to simulate the use of custom/mixed precision arithmetic in PyTorch, especially for DNN training.
+## Overview
 
-It reimplements the underlying computations of commonly used layers (e.g. linear/matrix multiplication and 1D/2D/3D convolutions) so that the inputs, weights, biases and gradients of each operator can be quantized to a user-specified, per-tensor floating-point format. Quantization is opt-in per tensor: any format left unspecified simply falls back to plain PyTorch behavior.
+**MPTorch** is a PyTorch extension for simulating custom number formats and mixed-precision arithmetic in deep-learning models, for both training and inference. It lets you evaluate narrow and experimental arithmetic—such as IEEE P3109 floats, OCP FP8/MX formats, NVIDIA NVFP4, supernormal floats, and fixed point—on standard CPUs, NVIDIA GPUs (CUDA), and Apple GPUs (MPS).
 
-Its main format family, `BinaryK`, is the binaryK family of IEEE P3109, the upcoming Standard for Arithmetic Formats for Machine Learning ([Fitzgibbon, Wintersteiger and Sarnoff, arXiv:2606.04028](https://arxiv.org/abs/2606.04028)): a K-bit float with P bits of precision, signed or unsigned. An explicit exponent bias also reaches formats outside the standard, such as the layouts of the OCP 8-bit E4M3 and E5M2.
+MPTorch simulates rounding at two complementary levels:
 
-MPTorch is still in its early stages of development, but it is already capable of training neural networks using custom floating-point formats that are specified at the layer level (and for every operator's inputs, outputs and gradients) for both forward and backward pass computations.
+- **Tensor-level quantization:** Quantize inputs, weights, biases, activations, and gradients elementwise or by block using nine rounding modes (including three IEEE P3109 stochastic modes), per-tensor/row/block scaling (`ScaledQuant`), packed block storage (`BlockPacked`), and straight-through estimators (`Quantizer`).
+- **In-kernel arithmetic:** Control how each product, partial sum, or fused multiply-add is rounded *inside* matrix multiplications, implicit-GEMM 1D/2D/3D convolutions, block-format GEMMs (with optional Hadamard rotations), reductions, norms, pointwise ops, and standard or FlashAttention-2 attention.
+
+Quantization is opt-in per tensor and per pass: any format left unset falls back to plain PyTorch behavior.
+
+### Supported format families
+
+- **`BinaryK`** — The `binaryK` family of floating-point formats from the upcoming IEEE P3109 draft Standard for Arithmetic Formats for Machine Learning (see, for instance, [Fitzgibbon, Wintersteiger and Sarnoff, arXiv:2606.04028](https://arxiv.org/abs/2606.04028)): any *K*-bit float with *P* bits of precision, signed or unsigned, in extended or finite domains. Explicit exponent biases and extra subnormal modes also cover layouts outside P3109, such as OCP E4M3 and E5M2.
+- **`SuperFP`** — Supernormal floats that keep a full mantissa in their top binades and use the remaining codes for powers of two below them, trading mantissa precision for dynamic range.
+- **`FixedPoint`** — Arbitrary word and fractional lengths in two's complement, symmetric, or unsigned form, with both elementwise quantizers and exact-sum fixed-point GEMMs.
+- **`BlockFormat`** — Shared-scale block and 2D tile formats with built-in presets for OCP MX (`MXFP8_E4M3`, `MXFP8_E5M2`, `MXFP6_E2M3`, `MXFP6_E3M2`, `MXFP4_E2M1`), NVIDIA `NVFP4`, and block floating point (`bfp`).
+
+You can build models directly from drop-in layers (`QLinear`, `QConv1d/2d/3d`, `QMatmul`, `QLayerNorm`, `QRMSNorm`, `QMultiheadAttention`, etc.) or instrument existing PyTorch and Hugging Face models without rewriting them using `Recipe`, `convert`, `simulate`, and `profile`.
 
 ## Basic usage example
-The code is supposed to be straightforward to write for users familiar with PyTorch. The following example illustrates how a simple MLP can be built and trained on MNIST with a custom, narrow floating-point format applied to its weights, activations and gradients:
+
+The API is designed to feel natural to PyTorch users. The following example trains a small MLP on MNIST with an 8-bit IEEE P3109 format (`Binary8p4se`) applied to weights, activations, biases, and gradients:
 
 ```python
 import torch
@@ -39,26 +51,18 @@ transform = transforms.Compose(
     ]
 )
 
-"""download dataset: MNIST"""
-train_dataset = datasets.MNIST(
-    "./data", train=True, transform=transform, download=True
-)
-train_loader = DataLoader(
-    train_dataset, batch_size=batch_size, shuffle=True
-)
-test_dataset = datasets.MNIST(
-    "./data", train=False, transform=transform, download=False
-)
-test_loader = DataLoader(
-    test_dataset, batch_size=int(batch_size), shuffle=False
-)
+"""Download dataset: MNIST"""
+train_dataset = datasets.MNIST("./data", train=True, transform=transform, download=True)
+train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
+test_dataset = datasets.MNIST("./data", train=False, transform=transform, download=False)
+test_loader = DataLoader(test_dataset, batch_size=int(batch_size), shuffle=False)
 
 """
 Specify the quantization function shared by every signal
-(weights, activations, biases and gradients) in the layers below.
-`binaryK_quantize` simulates a binaryK format of the IEEE P3109 draft
-standard: K bits in total, P of them precision (the implicit leading bit
-included), e.g. K=8, P=4 is P3109's 8-bit Binary8p4, with E4M3's field widths.
+(weights, activations, biases, and gradients) in the layers below.
+`binaryK_quantize` simulates a binaryK format from the IEEE P3109 draft
+standard: K bits in total with P bits of precision (including the implicit
+leading bit), e.g. K=8, P=4 is P3109's 8-bit Binary8p4se.
 """
 K, P = 8, 4
 quant_fp = lambda x: qpt.binaryK_quantize(x, K=K, P=P, rounding_mode=RoundMode.RNE)
@@ -73,6 +77,8 @@ layer_formats = qpt.QAffineFormats(
 )
 
 """Construct the model"""
+
+
 class Reshape(torch.nn.Module):
     def forward(self, x):
         return x.view(-1, 28 * 28)
@@ -112,71 +118,100 @@ for epoch in range(num_epochs):
             data, target = data.to(device), target.to(device)
             correct += (model(data).argmax(dim=1) == target).sum().item()
     print(f"epoch {epoch}: test accuracy = {correct / len(test_dataset):.4f}")
-
 ```
 
-`QAffineFormats` also accepts `fwd_math`, `bwd_igrad_math` and `bwd_wgrad_math` callables for cases where the forward/backward arithmetic itself (not just the tensors going into it) needs to be simulated with a custom, non-default routine; leaving them unset (as above) falls back to plain PyTorch's `F.linear`/`F.conv*d` and autograd.
+`QAffineFormats` also accepts `fwd_math`, `bwd_igrad_math`, and `bwd_wgrad_math` callables when you want to simulate custom arithmetic *inside* each matrix product or convolution; leaving them unset uses standard PyTorch `F.linear` / `F.conv*d`. To apply a precision recipe to an existing `nn.Module` without manually replacing layers, see `convert`, `simulate`, and `profile` in the documentation.
 
 ## Documentation
 
-The full documentation -- an explanation of the formats and rounding modes with the equations they follow, a guide per API tier, and a tutorial that trains a network in the 8-bit floating-point formats of current GPUs -- lives under `docs/` and builds with Sphinx, which `uv sync` installs (see [Installation](#installation)):
-```
+The full documentation—covering number formats and rounding equations, quantizers, numerical kernels, layers, whole-model instrumentation, and an FP8 training tutorial—lives under `docs/` and builds with Sphinx (installed by `uv sync`):
+
+```bash
 uv run sphinx-build -b html docs/source docs/_build/html
 ```
-Every code block in it is a script under `docs/snippets/` whose recorded output is shown next to it; `uv run python docs/run_snippets.py` regenerates them.
+
+Every code block in the documentation comes from an executable script under `docs/snippets/` paired with its recorded output. Run `uv run python docs/run_snippets.py` to regenerate all outputs.
 
 ## Installation
 
-Requirements:
+### Requirements
 
-- [uv](https://docs.astral.sh/uv/getting-started/installation/), which installs everything else, Python included
-- GCC >= 10 on Linux (the extension is compiled with `-std=c++20`)
+- [uv](https://docs.astral.sh/uv/getting-started/installation/), which installs Python (3.14+), PyTorch, and all other dependencies
+- A C++20 compiler: GCC >= 10 on Linux, or Apple Clang on macOS
 - CUDA >= 12.0 on Linux (only needed to build the CUDA kernels)
-- Apple clang on macOS (OpenMP comes from the runtime bundled with PyTorch). The Apple GPU (MPS) kernels are built with the rest and compiled for the GPU at first use, so Xcode is not needed
+- On macOS, no extra tools are required: OpenMP comes from the runtime bundled with PyTorch, and Apple GPU (MPS) Metal kernels compile on first use without Xcode
 
-From the base directory, run
-```
+### Setup
+
+From the repository root, run:
+
+```bash
 uv sync
 ```
-It downloads the Python that `.python-version` names (3.14) into uv's own directory, creates `.venv` with it, and installs the packages pinned in `uv.lock`: PyTorch, and the tools for the tests, the linters, the documentation and the examples. It then compiles MPTorch against that PyTorch and installs it in editable mode. Commands run in the environment through `uv run`:
-```
+
+This downloads Python 3.14 (pinned in `.python-version`), creates `.venv`, installs the locked packages from `uv.lock` (PyTorch plus test, linter, docs, and example tools), compiles the C++/CUDA/MPS extension against that PyTorch build, and installs MPTorch in editable mode.
+
+Run commands inside the environment via `uv run`:
+
+```bash
 uv run pytest tests/
 uv run python my_script.py
 ```
-`source .venv/bin/activate` makes the environment the shell's instead.
 
-To update, pull and sync again:
-```
+Alternatively, activate the environment in your shell with `source .venv/bin/activate`. To install Hugging Face `transformers` and `datasets` (used by the GPT-2 and Llama instrumentation examples), run `uv sync --group hf`.
+
+To update after pulling changes:
+
+```bash
 git pull
 uv sync
 ```
-`uv run` syncs before it runs a command, so `uv run ...` alone also brings the environment up to date. Both rebuild the extension when `pyproject.toml`, `setup.py` or a file under `mptorch/csrc/` changed. The compiled objects are kept under `build/`, so a rebuild compiles only the files the change reaches, and takes seconds when nothing changed. Delete `build/` to start from scratch. If [ccache](https://ccache.dev) is installed, PyTorch's extension builder uses it without further setup, and a build from scratch then reuses whatever it has compiled before.
 
-`torch` and `torchvision` come from PyTorch's CUDA 13.2 wheel index on Linux and from PyPI on macOS, and everything else from PyPI. `uv lock --upgrade-package torch --upgrade-package torchvision` followed by `uv sync` moves to the newest `torch` and recompiles the whole extension against it; `uv lock --upgrade` moves every package. The CUDA toolkit that compiles the extension has to match the CUDA version of the `torch` build. To use a toolkit other than 13.x, point `[[tool.uv.index]]` in `pyproject.toml` at the matching PyTorch index (for instance `https://download.pytorch.org/whl/cu129` for CUDA 12.9).
+`uv run` also syncs before running a command. Both rebuild the extension automatically when `pyproject.toml`, `setup.py`, or any file under `mptorch/csrc/` changes. Compiled objects are cached under `build/`, so incremental rebuilds compile only affected files and finish in seconds when nothing has changed. Delete `build/` for a clean rebuild. If [ccache](https://ccache.dev) (or `sccache`) is installed, PyTorch's extension builder uses it automatically.
 
-`uv sync` makes the environment match the lock exactly, so it uninstalls a package installed by hand. `uv add --group examples <package>` adds one to `pyproject.toml` and the lock instead; `uv sync --inexact` leaves extra packages installed. `uv run` never uninstalls anything.
+On Linux, `torch` and `torchvision` come from PyTorch's CUDA 13.2 wheel index (and from PyPI on macOS). To use a different CUDA toolkit version, update `[[tool.uv.index]]` in `pyproject.toml` to the matching PyTorch index (for example, `https://download.pytorch.org/whl/cu129` for CUDA 12.9). To upgrade PyTorch and rebuild against it, run `uv lock --upgrade-package torch --upgrade-package torchvision && uv sync`.
+
+Because `uv sync` matches `uv.lock` exactly, add extra packages with `uv add --group examples <package>` or pass `uv sync --inexact` to keep manually installed packages. `uv run` never uninstalls packages.
 
 ### Build options
 
-By default, the CUDA extension is built whenever `torch.cuda.is_available()` and `CUDA_HOME` are set, and on macOS the MPS kernels whenever PyTorch was built with MPS. On an `"mps"` tensor every op returns the CPU's result bit for bit, stochastic rounding included, up to the GPU's flush of binary32 subnormals (see the documentation's "On an Apple GPU"). Environment variables select other builds: `USE_CUDA=0` leaves out the CUDA kernels, `USE_MPS=0` the MPS ones, and `DEBUG=1` builds with debug symbols and no optimization. `uv sync` and `uv run` rebuild when one of these variables changes, so export it for the whole session rather than setting it on a single command:
-```
+By default, CUDA kernels are built whenever `torch.cuda.is_available()` is true and `CUDA_HOME` is set, and on macOS MPS kernels are built whenever PyTorch includes MPS support. On an `"mps"` tensor, every operation matches the CPU bit for bit—including stochastic rounding—except where the Apple GPU flushes `binary32` subnormals to zero inside a matrix product (see "On an Apple GPU" in the documentation).
+
+Environment variables customize the build:
+
+- `USE_CUDA=0` — omit CUDA kernels
+- `USE_MPS=0` — omit Apple GPU (MPS) kernels on macOS
+- `MPTORCH_NO_ODD=1` — omit round-to-odd carrier kernels (`carrier_rounding=RoundMode.RO`) for a faster build
+- `MPTORCH_ODD_ACCUMULATED=1` — include round-to-odd carrier kernels for `KAHAN`, `BLOCK`, and `TREE` accumulation
+- `MPTORCH_COUNTING=1` — include counted GEMM kernels for numeric event tracking (`simulate(..., events=True)`)
+- `MPTORCH_NO_FP64=1` — omit `binary64` GEMM, convolution, and block kernels for a faster build
+- `MPTORCH_COMPRESS_FATBIN=0` — keep `nvcc`'s default device-code compression instead of `--compress-mode=size`
+- `USE_NINJA=0` — compile serially with `distutils` instead of `ninja`
+- `DEBUG=1` — build with debug symbols and no optimization
+
+`uv sync` and `uv run` rebuild whenever any of these variables change. Export them for the whole shell session rather than setting them on a single command:
+
+```bash
 export USE_CUDA=0
 uv sync
 ```
-After `USE_CUDA=0 uv sync`, a plain `uv run` finds `USE_CUDA` unset and rebuilds with the CUDA kernels.
+
+Otherwise, a subsequent plain `uv run` sees `USE_CUDA` unset and rebuilds with CUDA again.
 
 ### Running the tests
 
-```
+```bash
 uv run pytest tests/
 ```
-On a machine without a CUDA device, the CUDA tests are skipped automatically, and so are the MPS tests without an Apple GPU.
+
+CUDA and MPS tests are automatically skipped on machines without the corresponding GPU.
 
 ## Acknowledgements
-This project is based on the same logic that is used
-in [QPyTorch](https://github.com/Tiiiger/QPyTorch) and [CPD](https://github.com/drcut/CPD).
+
+This project builds on ideas from [QPyTorch](https://github.com/Tiiiger/QPyTorch) and [CPD](https://github.com/drcut/CPD).
 
 ## Team
+
 - [@sfilip](https://github.com/sfilip)
 - [@ubc-guy](https://github.com/ubc-guy)
 - [@samiBENALI](https://github.com/samiBENALI)

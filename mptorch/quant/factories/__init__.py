@@ -1,12 +1,12 @@
-"""The factories that fill a layer's format container with quantized GEMMs.
+"""Factories that populate a layer's format container with quantized GEMMs.
 
-Each factory returns the container a layer reads its arithmetic from (a
-``QAffineFormats`` for ``QLinear`` and the convolutions, a ``QMatmulFormats``
-for ``QMatmul``), its math hooks calling the kernel ops of
-:mod:`mptorch.quant.ops`. They are named after the operation whose layer they
-configure, as :mod:`mptorch.quant.modules` and :mod:`mptorch.quant.functional`
-name theirs. Every public name is importable from :mod:`mptorch.quant`, and
-this package re-exports none.
+Each factory returns the container a layer reads its arithmetic from: a
+``QAffineFormats`` for ``QLinear`` and the convolutions, or a
+``QMatmulFormats`` for ``QMatmul``. Their math hooks call the kernel ops in
+:mod:`mptorch.quant.ops`. Factories are named after the operation whose layer
+they configure, matching :mod:`mptorch.quant.modules` and
+:mod:`mptorch.quant.functional`. Every public name is importable from
+:mod:`mptorch.quant`, and this package re-exports none.
 """
 
 # One module per operation:

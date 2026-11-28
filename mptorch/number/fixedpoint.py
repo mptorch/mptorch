@@ -1,12 +1,8 @@
-"""Fixed-point formats, and checks that a carrier and a storage dtype can hold one.
+"""Fixed-point formats and carrier/storage compatibility checks.
 
-:class:`FixedPoint` describes the format. It has no exponent field, so its
-checks use neither `_carrier`'s `_Extent` nor `_storage`'s GEMM rule: they
-compare its precision and the two ends of its range with the carrier's
-directly. Its storage rules are the elementwise one and the computed
-result's (`_fixedpoint_value_set_findings`). The end of the module holds the
-rules of the fixed-point GEMM: whether the carrier or the integer
-accumulator computes a call, what each refuses, and when a result is wide.
+:class:`FixedPoint` defines a fixed-point format. The ``check_fixedpoint*``
+functions validate a format against its rounding carrier and output storage
+dtype.
 """
 
 import warnings
@@ -52,26 +48,24 @@ class FixedPoint(Number):
     :class:`BinaryK`.
 
     Args:
-        wl (int): word length in bits, including the sign bit: at least 2 if
-            signed, 1 if unsigned.
-        fl (int): fractional length; the step between values is ``2**-fl``.
-        is_signed (bool): whether the format has a sign bit. Default: ``True``.
-        symmetric (bool): drop the most negative code, so that the range is
-            symmetric about zero; signed formats only. Default: ``False``.
-        prng_bits (int): number of random bits drawn below the step by the
-            stochastic rounding modes; ignored by the other modes. Default: 0.
+        wl: Word length in bits, including the sign bit (at least 2 if signed,
+            1 if unsigned).
+        fl: Fractional length; adjacent values are spaced by ``2**-fl``.
+        is_signed: Whether the format has a sign bit. Defaults to ``True``.
+        symmetric: Drop the most negative code so the range is symmetric
+            around zero (signed formats only). Defaults to ``False``.
+        prng_bits: Random bits drawn below the step by stochastic rounding
+            modes; ignored by deterministic modes. Defaults to ``0``.
 
     Raises:
-        ValueError: for a ``wl`` that is too short, a symmetric unsigned
-            format, a ``prng_bits`` below 0 or above 52 (the most a binary64
-            draw holds), or a format that binary64 cannot simulate: more than
-            53 magnitude bits, a largest value below binary64's smallest
-            normal, or an end of the range beyond binary64's largest finite
-            value. Each call checks the format against its own carrier (see
-            :class:`FormatRangeWarning`): an elementwise quantizer rounds in
-            the carrier's significand, so it also needs ``mag_bits +
-            prng_bits`` within the carrier's precision, which a fixed-point
-            GEMM's integer accumulator does not.
+        ValueError: If ``wl`` is too small, ``symmetric=True`` is combined
+            with ``is_signed=False``, ``prng_bits`` is outside ``0 .. 52``, or
+            binary64 cannot simulate the format (more than 53 magnitude bits,
+            or range endpoints outside binary64). Each operation validates
+            against its own carrier (see :class:`FormatRangeWarning`).
+            Elementwise quantizers require ``mag_bits + prng_bits`` to fit in
+            the carrier's significand, whereas fixed-point GEMMs using the
+            integer accumulator do not.
 
     Example::
 
@@ -164,23 +158,25 @@ def check_fixedpoint(
     Behaves as :func:`check_binaryK`.
 
     Args:
-        wl (int): word length, the sign bit included.
-        fl (int): fractional length; the step between values is ``2**-fl``.
-        is_signed (bool): whether the format has a sign bit. Default: ``True``.
-        symmetric (bool): whether the most negative code is dropped.
-            Default: ``False``.
-        prng_bits (int): random bits drawn for stochastic rounding. Default: 0.
-        carrier (torch.dtype): ``torch.float32`` or ``torch.float64``.
-            Default: ``torch.float32``.
-        warn (bool): whether to issue the warning. Default: ``True``.
-        stacklevel (int): passed to ``warnings.warn``, as for
-            :func:`check_binaryK`. Default: 3.
+        wl: Word length in bits, including the sign bit.
+        fl: Fractional length; the step between values is ``2**-fl``.
+        is_signed: Whether the format has a sign bit. Defaults to ``True``.
+        symmetric: Whether to drop the most negative code. Defaults to
+            ``False``.
+        prng_bits: Random bits drawn for stochastic rounding. Defaults to
+            ``0``.
+        carrier: Rounding carrier, ``torch.float32`` or ``torch.float64``.
+            Defaults to ``torch.float32``.
+        warn: Whether to emit :class:`~mptorch.FormatRangeWarning`. Defaults
+            to ``True``.
+        stacklevel: Stack level passed to ``warnings.warn``, as for
+            :func:`check_binaryK`. Defaults to ``3``.
 
     Raises:
-        ValueError: for an invalid layout (see :class:`~mptorch.FixedPoint`), more
-            magnitude bits than the carrier's significand has (``prng_bits``
-            included), a largest value below the carrier's smallest normal, or
-            an end of the range beyond the carrier's largest finite value.
+        ValueError: For an invalid layout (see :class:`~mptorch.FixedPoint`),
+            ``mag_bits + prng_bits`` exceeding the carrier significand, a
+            maximum value below the carrier's smallest normal, or a range
+            endpoint beyond the carrier's largest finite value.
     """
     error, warning = _fixedpoint_findings(wl, fl, is_signed, symmetric, prng_bits, carrier)
     if error is not None:
@@ -220,19 +216,16 @@ def check_fixedpoint_storage(
 ) -> None:
     """The fixed-point counterpart of :func:`check_binaryK_storage`.
 
-    It takes the format's parameters as :func:`check_fixedpoint` does, and the
-    same ``storage`` and ``elementwise`` keywords as
-    :func:`check_binaryK_storage`. ``elementwise=False`` is the rule for a
-    computed result, which can be any of the format's values: a pointwise
-    op's, or a fixed-point GEMM's accumulate or fused format (a wide one's
-    result is float64 and is not checked: the forward pass's output rounding
-    stores it).
+    Accepts the format parameters of :func:`check_fixedpoint` together with
+    ``storage`` and ``elementwise`` as in :func:`check_binaryK_storage`.
+    ``elementwise=False`` checks computed results (pointwise ops and
+    fixed-point GEMM accumulators); wide GEMM results stay in ``float64`` and
+    are rounded by the forward pass's output quantizer instead.
 
     Raises:
-        ValueError: if the fixed-point format's largest value is below the
-            storage dtype's smallest positive value, so that none of its
-            nonzero values can be stored, or, under ``elementwise=False``,
-            if it has more significant bits than the storage dtype.
+        ValueError: If the format's largest value is below the smallest
+            positive value of ``storage``, or (under ``elementwise=False``) if
+            the format has more significant bits than ``storage``.
     """
     _report_per_call(
         *_fixedpoint_storage_findings(wl, fl, is_signed, symmetric, storage, elementwise)

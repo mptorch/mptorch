@@ -1,41 +1,38 @@
 """Pointwise arithmetic that rounds its result to a simulated format.
 
-Each op computes in a carrier, binary32 or binary64, and then rounds once
-(``docs/source/kernels/pointwise.rst`` is the user's account):
+Each operation computes in a binary32 or binary64 carrier and then rounds once
+(see :doc:`/kernels/pointwise`):
 
 * ``qadd``, ``qsub``, ``qmul``, ``qdiv``: two tensors of one float dtype, or a
-  tensor and a Python number, broadcast as torch broadcasts them;
-* ``qsqrt``, ``qrsqrt``, ``qexp`` and ``qpow`` (a number exponent).
+  tensor and a Python number, broadcast using standard PyTorch broadcasting rules.
+* ``qsqrt``, ``qrsqrt``, ``qexp``, and ``qpow`` (with a numeric exponent).
 
-The activations (``mptorch.quant.functional.activation``) and ``qembedding``
-(``mptorch.quant.functional.embedding``) round as these do, and take their
-slot checks and carrier from this module, as ``pwl``, ``norm`` and ``reduce``
-do.
+The activation ops in :mod:`mptorch.quant.functional.activation` and ``qembedding`` in
+:mod:`mptorch.quant.functional.embedding` follow the same rounding model. Along with
+``pwl``, ``norm``, and ``reduce``, they share the slot checks and carrier helpers from
+this module.
 
-What a step rounds to is its *slot*: a :class:`~mptorch.quant.Quant`, another
-callable, or ``None``. A step whose slot is ``None`` is torch's own
-computation in the tensor's dtype, so with every slot ``None`` an op is
-exactly torch's function. A step with a slot computes in the carrier: float32
-for float32, float16 and bfloat16 tensors, which are widened first, and
-float64 for float64 tensors or under ``carrier=torch.float64``. The slot then
-rounds the carrier's result, and the result is stored in the tensor's dtype.
-So the carrier rounds first, to nearest, and the format second: the result is
-the format's rounding of the exact value when the carrier's result is exact,
-and the documentation's table says when that is. ``carrier_rounding=
-RoundMode.RO`` makes the elementary ops' carrier step exact for every format
-within its bounds (:func:`_odd_reason`).
+Each step's rounding is controlled by a *slot*: a :class:`~mptorch.quant.Quant`,
+another callable, or ``None``. A ``None`` slot delegates directly to PyTorch in the
+tensor's dtype, so leaving every slot ``None`` reproduces the native PyTorch op.
+When a slot is set, float32, float16, and bfloat16 tensors are widened to float32,
+while float64 tensors (or calls with ``carrier=torch.float64``) compute in float64.
+The slot then rounds the carrier value, and the result is cast back to the input dtype.
 
-With a ``Quant`` slot of a binaryK, superfp or fixed-point format, on the CPU
-and CUDA, ``qadd``, ``qsub``, ``qmul``, ``qdiv`` and ``qsqrt`` run the step and
-the rounding as one fused op (``_fused_op``, ``csrc/common/pointwise.h``),
-which gives the two passes' words; ``functional/pwl.py`` does the same for a
-table.
+Because the carrier rounds to nearest first, the final output equals the format's
+rounding of the exact result whenever the carrier step is exact. Setting
+``carrier_rounding=RoundMode.RO`` makes the carrier step exact for elementary ops
+within the bounds documented in :doc:`/kernels/pointwise`.
 
-Each op is an autograd Function. Its backward is the derivative of the
-unrounded function, torch's own formula, computed in the carrier and rounded
-once by the gradient slot; the forward roundings pass the gradient through
-unchanged. With no gradient slot it is torch's formula in the gradient's
-dtype, which is the gradient torch's autograd gives.
+For a ``Quant`` slot using a ``BinaryK``, ``SuperFP``, or ``FixedPoint`` format on
+CPU, CUDA, or MPS, ``qadd``, ``qsub``, ``qmul``, ``qdiv``, and ``qsqrt`` execute as a
+single fused kernel (``csrc/common/pointwise.h``) that is bit-identical to the
+two-pass path. :mod:`mptorch.quant.functional.pwl` provides the same fusion for tables.
+
+Each op is an autograd ``Function``. Its backward pass evaluates PyTorch's derivative
+of the unrounded function in the carrier and rounds once with the gradient slot,
+passing gradients straight through forward-pass roundings. When the gradient slot is
+``None``, it uses PyTorch's formula in the gradient dtype.
 """
 
 import inspect
@@ -120,38 +117,44 @@ def _label(q: Any) -> str:
 
 @dataclass(frozen=True, kw_only=True)
 class PointwiseFormats:
-    """The formats of a pointwise op: its result's rounding and its gradients'.
+    """Rounding configuration for a pointwise op's forward result and gradients.
 
-    It is the value of a recipe's ``elementwise`` kind, which rounds a
-    model's additions, subtractions, products, quotients, square roots,
-    reciprocal square roots, exponentials and powers, and of its
-    ``embedding`` kind, which rounds an embedding's rows and its weight's
-    gradient. The elementary ops take the same four values as keywords. A
-    slot left ``None`` does not round; with both ``None`` an op is torch's
-    function.
+    Used for a recipe's ``elementwise`` kind (rounding additions, subtractions,
+    products, quotients, roots, exponentials, and powers) and its ``embedding`` kind
+    (rounding gathered rows and weight gradients). Elementary ops accept the same four
+    keyword arguments. A slot left ``None`` skips rounding; with both slots ``None``,
+    the op reduces to the native PyTorch function.
 
     Args:
-        quant: rounds the result. A format means ``Quant(fmt)``.
-            Default: ``None``
-        grad_quant: rounds each gradient. A format means ``Quant(fmt)``.
-            Default: ``None``
-        carrier (torch.dtype, optional): where the op computes and rounds:
-            ``None`` for the tensors' own carrier (binary32, or binary64 for
-            float64 tensors), ``torch.float64`` for binary64 whatever their
-            dtype. A ``Quant`` in a slot leaves its own ``carrier`` unset.
-            Default: ``None``
-        carrier_rounding (RoundMode): ``RoundMode.RNE``, the carrier's
-            nearest result, or ``RoundMode.RO``, the exact result rounded to
-            odd, which makes the rounding of an addition, subtraction,
-            product, quotient or square root the format's rounding of the
-            exact value (``docs/source/kernels/pointwise.rst`` states the
-            bounds). Default: ``RoundMode.RNE``
+        quant: Rounds the forward-pass result. Accepts a :class:`~mptorch.quant.Quant`,
+            a :class:`~mptorch.Number` (converted to ``Quant(fmt)``), a callable, or
+            ``None``. Default: ``None``.
+        grad_quant: Rounds each backward-pass gradient. Accepts a
+            :class:`~mptorch.quant.Quant`, a :class:`~mptorch.Number` (converted to
+            ``Quant(fmt)``), a callable, or ``None``. Default: ``None``.
+        carrier: Carrier dtype used for computation and rounding. ``None`` uses the
+            operand's default carrier (binary32 for float32/float16/bfloat16, binary64
+            for float64), while ``torch.float64`` forces binary64 for all dtypes.
+            Leave a slot ``Quant`` carrier unset. Default: ``None``.
+        carrier_rounding: Rounding mode for the carrier step: ``RoundMode.RNE`` (round
+            to nearest even) or ``RoundMode.RO`` (round to odd). ``RoundMode.RO`` makes
+            additions, subtractions, products, quotients, and square roots match single
+            rounding of the exact value within the bounds in
+            :doc:`/kernels/pointwise`. Default: ``RoundMode.RNE``.
 
     Raises:
-        TypeError: for a module in a slot (a recipe shares its formats, and
-            with them a module's state), or a slot that is not callable.
-        ValueError: for a ``Quant`` whose own carrier is set and differs, an
-            unknown carrier, or a ``carrier_rounding`` other than RNE or RO.
+        TypeError: For an ``nn.Module`` in a slot (recipes share format objects and
+            cannot hold module state) or a non-callable slot value.
+        ValueError: For a ``Quant`` with a conflicting carrier, an unsupported carrier
+            dtype, or a ``carrier_rounding`` other than ``RNE`` or ``RO``.
+
+    Example::
+
+        >>> from mptorch import BinaryK
+        >>> from mptorch.quant import PointwiseFormats
+        >>> pf = PointwiseFormats.uniform(BinaryK(8, 4))
+        >>> pf.label()
+        'quant Quant(BinaryK(K=8, P=4, bias=8), RNE)'
     """
 
     quant: Any = None
@@ -176,8 +179,13 @@ class PointwiseFormats:
         carrier: torch.dtype | None = None,
         carrier_rounding: RoundMode = _RNE,
     ) -> PointwiseFormats:
-        """One rounding for the result and the gradients; ``grad_quant``
-        replaces the gradients' (``None`` leaves them unrounded)."""
+        """Build a ``PointwiseFormats`` using one rounding for results and gradients.
+
+        Pass ``grad_quant`` to override the backward-pass rounding (or ``None`` to
+        leave gradients unrounded). Both ``quant`` and ``grad_quant`` accept a
+        :class:`~mptorch.quant.Quant`, a :class:`~mptorch.Number`, a callable, or
+        ``None``.
+        """
         return cls(
             quant=quant,
             grad_quant=quant if grad_quant is _SAME else grad_quant,
@@ -670,27 +678,26 @@ def _binary(op: str, a, b, quant, grad_quant, carrier, carrier_rounding) -> torc
 
 _SLOTS_DOC = """
     Args:
-        quant: rounds the result: a :class:`~mptorch.quant.Quant` (its own
-            ``carrier`` left unset), another callable, or ``None``.
-            Default: ``None``
-        grad_quant: rounds the gradient of each tensor operand, computed in
-            the carrier with torch's formula. Default: ``None``
-        carrier (torch.dtype, optional): ``None`` computes in binary32
-            (float32, float16 and bfloat16 tensors, widened first) or binary64
-            (float64 tensors); ``torch.float64`` in binary64 whatever the
-            dtype, the result narrowed with one rounding afterwards.
-            Default: ``None``
-        carrier_rounding (RoundMode): ``RoundMode.RNE``, or ``RoundMode.RO``
-            for the exact result rounded to odd, which the format then rounds
-            correctly within the bounds of
-            ``docs/source/kernels/pointwise.rst`` (on the CPU and CUDA, any
-            float operands; elsewhere float32, float16 and bfloat16 ones).
-            Default: ``RoundMode.RNE``
+        quant: Rounds the forward-pass result. Accepts a
+            :class:`~mptorch.quant.Quant` (with its own ``carrier`` unset), another
+            callable, or ``None``. Default: ``None``.
+        grad_quant: Rounds the gradient of each tensor operand, computed in the
+            carrier with PyTorch's formula. Accepts a :class:`~mptorch.quant.Quant`,
+            another callable, or ``None``. Default: ``None``.
+        carrier: Carrier dtype for computation and rounding. ``None`` uses binary32
+            for float32, float16, and bfloat16 tensors (widened first) or binary64
+            for float64 tensors. ``torch.float64`` forces binary64 for all dtypes,
+            narrowing the result in one rounding step. Default: ``None``.
+        carrier_rounding: Carrier rounding mode, either ``RoundMode.RNE`` or
+            ``RoundMode.RO``. ``RoundMode.RO`` rounds the exact value to odd so the
+            format rounds correctly within the bounds in :doc:`/kernels/pointwise`
+            (any float operands on CPU/CUDA; float32, float16, and bfloat16
+            elsewhere). Default: ``RoundMode.RNE``.
 
     Raises:
-        TypeError: for operands of two dtypes or of no float dtype, or a
-            format in a slot (pass ``Quant(fmt)``).
-        ValueError: for a slot ``Quant`` with another carrier, or a format
+        TypeError: For operands of two dtypes or of no float dtype, or a bare format
+            in a slot (pass ``Quant(fmt)``).
+        ValueError: For a slot ``Quant`` with a conflicting carrier, or a format
             outside the round-to-odd bounds.
 """
 
@@ -704,13 +711,21 @@ def qadd(
     carrier: torch.dtype | None = None,
     carrier_rounding: RoundMode = _RNE,
 ) -> torch.Tensor:
-    """``x + y``, computed in the carrier and rounded once by ``quant``.
+    """Compute ``x + y`` in the carrier and round once with ``quant``.
 
-    The carrier rounds the sum to nearest first (unless ``carrier_rounding``
-    is ``RoundMode.RO``), which is exact when the operands' exponents differ
-    by at most the carrier's precision less theirs, less one (for the carry).
-    A Python number operand is converted to the carrier, as torch converts
-    it. With both slots ``None`` this is ``x + y``.
+    Unless ``carrier_rounding`` is ``RoundMode.RO``, the carrier rounds the sum to
+    nearest first. That step is exact when the operands' exponents differ by at most
+    the carrier precision minus their precision minus one (for the carry). A Python
+    number operand is converted to the carrier following PyTorch rules. With both
+    slots ``None``, this returns ``x + y``.
+
+    Example::
+
+        >>> import torch
+        >>> from mptorch import BinaryK
+        >>> from mptorch.quant import Quant, qadd
+        >>> qadd(torch.tensor([1.0, 2.0]), torch.tensor([0.1, 0.2]), Quant(BinaryK(8, 4)))
+        tensor([1.1250, 2.2500])
     """
     return _binary("add", x, y, quant, grad_quant, carrier, carrier_rounding)
 
@@ -724,9 +739,11 @@ def qsub(
     carrier: torch.dtype | None = None,
     carrier_rounding: RoundMode = _RNE,
 ) -> torch.Tensor:
-    """``x - y``, computed in the carrier and rounded once by ``quant``; the
-    carrier's step is :func:`qadd`'s. With both slots ``None`` this is
-    ``x - y``."""
+    """Compute ``x - y`` in the carrier and round once with ``quant``.
+
+    Uses the same carrier step and exactness bounds as :func:`qadd`. With both slots
+    ``None``, this returns ``x - y``.
+    """
     return _binary("sub", x, y, quant, grad_quant, carrier, carrier_rounding)
 
 
@@ -739,11 +756,11 @@ def qmul(
     carrier: torch.dtype | None = None,
     carrier_rounding: RoundMode = _RNE,
 ) -> torch.Tensor:
-    """``x * y``, computed in the carrier and rounded once by ``quant``.
+    """Compute ``x * y`` in the carrier and round once with ``quant``.
 
-    The carrier's product is exact when the operands' precisions sum to at
-    most the carrier's: always in binary64 for float32, float16 and bfloat16
-    operands. With both slots ``None`` this is ``x * y``.
+    The carrier product is exact whenever the operands' precisions sum to at most the
+    carrier precision (always true in binary64 for float32, float16, and bfloat16
+    operands). With both slots ``None``, this returns ``x * y``.
     """
     return _binary("mul", x, y, quant, grad_quant, carrier, carrier_rounding)
 
@@ -757,15 +774,14 @@ def qdiv(
     carrier: torch.dtype | None = None,
     carrier_rounding: RoundMode = _RNE,
 ) -> torch.Tensor:
-    """``x / y``, computed in the carrier and rounded once by ``quant``.
+    """Compute ``x / y`` in the carrier and round once with ``quant``.
 
-    The carrier rounds the quotient to nearest first. In binary64 that is on
-    the exact quotient's side of every number of at most 53 - p bits, for
-    operands of p bits, so the format's rounding is the exact value's when
-    its rounding boundaries are no wider. A number divisor or dividend
-    becomes a 0-dim tensor of the carrier, since torch's CUDA division by a
-    number multiplies by its reciprocal. With both slots ``None`` this is
-    ``x / y``.
+    The carrier rounds the quotient to nearest first. In binary64, that quotient lies
+    on the exact quotient's side of every value with at most ``53 - p`` bits (for
+    ``p``-bit operands), so formats with narrower rounding boundaries match exact
+    rounding. A scalar dividend or divisor is promoted to a 0D carrier tensor because
+    PyTorch's CUDA scalar division multiplies by a reciprocal. With both slots
+    ``None``, this returns ``x / y``.
     """
     return _binary("div", x, y, quant, grad_quant, carrier, carrier_rounding)
 
@@ -921,15 +937,14 @@ def qsqrt(
     carrier: torch.dtype | None = None,
     carrier_rounding: RoundMode = _RNE,
 ) -> torch.Tensor:
-    """``torch.sqrt(x)``, computed in the carrier and rounded once by ``quant``.
+    """Compute ``torch.sqrt(x)`` in the carrier and round once with ``quant``.
 
-    The carrier rounds the root to nearest first, correctly rounded: with a
-    ``Quant`` slot on the CPU and CUDA the fused op computes it in either
-    carrier, and otherwise a binary32 root is computed through float64 on
-    the CPU, whose eager root is not correctly rounded. In binary64 the root
-    is on the exact root's side of every number of at most 25 bits, so the
-    format's rounding is the exact value's when its rounding boundaries are
-    no wider. With both slots ``None`` this is ``torch.sqrt(x)``.
+    The carrier step is correctly rounded to nearest. With a ``Quant`` slot on CPU or
+    CUDA, the fused kernel handles either carrier; otherwise a binary32 CPU root runs
+    through float64 because PyTorch's eager CPU root is not correctly rounded. In
+    binary64, the root lies on the exact root's side of every value with at most 25
+    bits, so formats with narrower rounding boundaries match exact rounding. With both
+    slots ``None``, this returns ``torch.sqrt(x)``.
     """
     return _unary("sqrt", x, None, quant, grad_quant, carrier, carrier_rounding)
 
@@ -942,12 +957,12 @@ def qrsqrt(
     carrier: torch.dtype | None = None,
     carrier_rounding: RoundMode = _RNE,
 ) -> torch.Tensor:
-    """``torch.rsqrt(x)``, computed in the carrier and rounded once by ``quant``.
+    """Compute ``torch.rsqrt(x)`` in the carrier and round once with ``quant``.
 
-    The carrier's result is torch's, which is not correctly rounded (and
-    differs between the CPU, CUDA and MPS), so the format rounds a value
-    that may already be off by an ulp of the carrier. ``RoundMode.RO`` is
-    not offered. With both slots ``None`` this is ``torch.rsqrt(x)``.
+    The carrier result comes from PyTorch, which is not correctly rounded and differs
+    across CPU, CUDA, and MPS, so the format rounds a value that may already be off by
+    one carrier ULP. ``RoundMode.RO`` is not supported. With both slots ``None``, this
+    returns ``torch.rsqrt(x)``.
     """
     return _unary("rsqrt", x, None, quant, grad_quant, carrier, carrier_rounding)
 
@@ -960,10 +975,10 @@ def qexp(
     carrier: torch.dtype | None = None,
     carrier_rounding: RoundMode = _RNE,
 ) -> torch.Tensor:
-    """``torch.exp(x)``, computed in the carrier and rounded once by ``quant``.
+    """Compute ``torch.exp(x)`` in the carrier and round once with ``quant``.
 
-    The carrier's result is torch's, as for :func:`qrsqrt`. With both slots
-    ``None`` this is ``torch.exp(x)``.
+    Uses PyTorch's carrier evaluation, as in :func:`qrsqrt`. With both slots ``None``,
+    this returns ``torch.exp(x)``.
     """
     return _unary("exp", x, None, quant, grad_quant, carrier, carrier_rounding)
 
@@ -977,12 +992,11 @@ def qpow(
     carrier: torch.dtype | None = None,
     carrier_rounding: RoundMode = _RNE,
 ) -> torch.Tensor:
-    """``torch.pow(x, exponent)`` for a number exponent, computed in the
-    carrier and rounded once by ``quant``.
+    """Compute ``torch.pow(x, exponent)`` in the carrier and round once with ``quant``.
 
-    The carrier's result is torch's, as for :func:`qrsqrt` (torch computes
-    an exponent of 2 as a product, and 0.5 as a square root). With both slots
-    ``None`` this is ``torch.pow(x, exponent)``.
+    Accepts a numeric ``exponent`` and uses PyTorch's carrier evaluation, as in
+    :func:`qrsqrt` (PyTorch evaluates exponent 2 as a product and 0.5 as a square
+    root). With both slots ``None``, this returns ``torch.pow(x, exponent)``.
     """
     return _unary("pow", x, exponent, quant, grad_quant, carrier, carrier_rounding)
 

@@ -1,11 +1,7 @@
-"""IEEE P3109's binaryK formats, and checks that a carrier and a storage dtype can hold one.
+"""IEEE P3109 binaryK floating-point formats and carrier/storage checks.
 
-:class:`BinaryK` describes the format. Its checks compare it with the carrier
-a call rounds in and with the storage dtype of the call's result, using
-code shared with the other families (`_carrier` for the carrier, `_storage`
-for the storage dtype). The part specific to binaryK is `_binaryK_extent`, which
-computes the format's range from its parameters; the lowest value the carrier
-allows depends on the subnormals mode.
+:class:`BinaryK` defines a binaryK format. The ``check_binaryK*`` functions
+validate a format against its rounding carrier and output storage dtype.
 """
 
 import warnings
@@ -71,44 +67,40 @@ class BinaryK(FloatFormat):
     once, when the object is built.
 
     Args:
-        K (int): total bits, including the sign bit.
-        P (int): bits of precision, including the implicit leading bit, so
-            ``P - 1`` mantissa bits are stored; ``1 <= P <= K``.
-        bias (int, optional): exponent bias. Default: P3109's, ``2**(K-P-1)``
-            if signed and ``2**(K-P)`` if unsigned, which puts 1.0 at the
-            middle code. Any other bias gives a format outside the standard;
-            OCP's E4M3 bit layout, for example, is ``BinaryK(8, 4, bias=7)``.
-        is_signed (bool): whether the format has a sign bit. Default: ``True``.
-        prng_bits (int): number of random bits drawn by the stochastic
-            rounding modes (:attr:`RoundMode.SR`, ``SR_B``, ``SR_C``);
-            ignored by the other modes. Default: 0.
-        saturation (SaturationMode): what happens on overflow. Default:
+        K: Total bit width, including the sign bit.
+        P: Bits of precision including the implicit leading bit (``P - 1``
+            stored mantissa bits), with ``1 <= P <= K``.
+        bias: Exponent bias. Defaults to ``None``, which uses P3109's default
+            bias (``2**(K - P - 1)`` signed, ``2**(K - P)`` unsigned) so that
+            1.0 sits at the middle code. Any other bias produces a custom
+            non-P3109 format (for example, OCP E4M3 is
+            ``BinaryK(8, 4, bias=7)``).
+        is_signed: Whether the format has a sign bit. Defaults to ``True``.
+        prng_bits: Random bits drawn by stochastic rounding modes
+            (:attr:`RoundMode.SR`, ``SR_B``, ``SR_C``); ignored by
+            deterministic modes. Defaults to ``0``.
+        saturation: Overflow behavior and domain. Defaults to
             ``SaturationMode.SAT_NONE``.
-        domain (Domain, optional): whether the format has infinities.
-            ``Domain.FINITE`` allows only ``SAT_FINITE``, and
-            ``Domain.EXTENDED`` with ``SAT_FINITE`` is stored as
-            ``SaturationMode.SAT_FINITE_EXTENDED``. Default: ``None``, meaning
-            that the domain follows from ``saturation``: finite for
-            ``SAT_FINITE``, extended otherwise. The object stores the
-            resolved domain.
-        subnormals (SubnormalsMode): what the format has below its smallest
-            normal number. Modes other than ``SUBNORMALS`` give formats
-            outside the standard. Default: ``SubnormalsMode.SUBNORMALS``.
+        domain: Whether the format has infinities. ``Domain.FINITE`` allows
+            only ``SAT_FINITE``, and ``Domain.EXTENDED`` with ``SAT_FINITE``
+            is stored as ``SaturationMode.SAT_FINITE_EXTENDED``. Defaults to
+            ``None`` (inferred from ``saturation``: finite for ``SAT_FINITE``,
+            extended otherwise).
+        subnormals: Subnormal handling below the smallest normal number. Modes
+            other than ``SUBNORMALS`` produce non-P3109 formats. Defaults to
+            ``SubnormalsMode.SUBNORMALS``.
 
     Raises:
-        ValueError: if ``P`` is not in ``1 .. K``, or for the finite domain
-            with a saturation mode other than ``SAT_FINITE``. Otherwise only
-            for a format that neither carrier can simulate: more than 53 bits
-            of precision, ``P - 1 + prng_bits`` above 52, an exponent field
-            wider than 30 bits, a bias that puts ``1 - bias`` or
-            ``2**exp_bits - 1 - bias`` outside -2^30 to 2^30 (the kernels
-            compute them in a 32-bit int), a negative ``prng_bits``, or no
-            finite normal value that binary64 can hold. Building the format never warns:
-            whether binary32 or binary64 arithmetic carries it is decided by
-            each call, which checks the format against its own carrier (see
-            :class:`FormatRangeWarning`).
-        TypeError: if ``saturation`` is not a ``SaturationMode`` or
-            ``domain`` is not a ``Domain``.
+        ValueError: If ``P`` is outside ``1 .. K``, if ``Domain.FINITE`` is
+            paired with a saturation mode other than ``SAT_FINITE``, or if
+            neither carrier can simulate the format. Unsimulable cases include
+            ``P > 53``, ``P - 1 + prng_bits > 52``, an exponent field wider
+            than 30 bits, exponent bounds outside ``[-2**30, 2**30]``,
+            negative ``prng_bits``, or no finite normal value representable in
+            binary64. Construction never warns; each operation checks the
+            format against its own carrier (see :class:`FormatRangeWarning`).
+        TypeError: If ``saturation`` is not a ``SaturationMode`` or ``domain``
+            is not a ``Domain`` or ``None``.
 
     Example::
 
@@ -203,40 +195,38 @@ def check_binaryK(
 ) -> None:
     """Check whether a carrier can hold a binaryK format.
 
-    A format that cannot work in the carrier raises an error. A format whose
-    range merely exceeds the carrier's is quantized partially but not wrongly,
-    and gets a :class:`~mptorch.FormatRangeWarning`. :class:`~mptorch.BinaryK` calls this with
-    ``carrier=torch.float64`` and ``warn=False``, which raises only for what
-    no carrier can do and never warns, because the carrier is chosen by each
-    call; the call checks the format against its own carrier with
+    Raises :exc:`ValueError` if the format cannot work in ``carrier``. Emits
+    :class:`~mptorch.FormatRangeWarning` (when ``warn=True``) if the format's
+    range exceeds the carrier's but still rounds accurately over the
+    representable overlap. :class:`~mptorch.BinaryK` calls this with
+    ``carrier=torch.float64`` and ``warn=False`` at construction time, while
+    individual ops validate against their active carrier via
     :func:`check_binaryK_carrier`.
 
     Args:
-        K (int): total bits of the format.
-        P (int): bits of precision, the implicit leading bit included.
-        bias (int): the resolved exponent bias, never ``None``.
-        is_signed (bool): whether the format has a sign bit. Default: ``True``.
-        saturation (SaturationMode): overflow behaviour and domain.
-            Default: ``SaturationMode.SAT_NONE``.
-        subnormals (SubnormalsMode): what lies below the smallest normal.
-            Default: ``SubnormalsMode.SUBNORMALS``.
-        prng_bits (int): random bits drawn for stochastic rounding. Default: 0.
-        carrier (torch.dtype): ``torch.float32`` for binary32 or
-            ``torch.float64`` for binary64. Default: ``torch.float32``.
-        warn (bool): whether to issue the warning. Default: ``True``.
-        stacklevel (int): passed to ``warnings.warn``, so that the warning
-            points at the caller's code. Default: 3, the caller of this
-            function's caller.
+        K: Total bit width of the format.
+        P: Bits of precision, including the implicit leading bit.
+        bias: Resolved exponent bias (never ``None``).
+        is_signed: Whether the format has a sign bit. Defaults to ``True``.
+        saturation: Overflow behavior and domain. Defaults to
+            ``SaturationMode.SAT_NONE``.
+        subnormals: Subnormal handling below the smallest normal. Defaults to
+            ``SubnormalsMode.SUBNORMALS``.
+        prng_bits: Random bits drawn for stochastic rounding. Defaults to
+            ``0``.
+        carrier: Rounding carrier, ``torch.float32`` (binary32) or
+            ``torch.float64`` (binary64). Defaults to ``torch.float32``.
+        warn: Whether to emit :class:`~mptorch.FormatRangeWarning`. Defaults
+            to ``True``.
+        stacklevel: Stack level passed to ``warnings.warn`` so warnings point
+            to caller code. Defaults to ``3``.
 
     Raises:
-        ValueError: for a format that cannot work in the carrier: a ``P``
-            below 1 or above ``K`` (``K + 1`` unsigned), more precision than
-            the carrier has, more stochastic-rounding bits than fit in the
-            carrier's significand next to the mantissa, an exponent field
-            wider than 30 bits, a bias that puts ``1 - bias`` or
-            ``2**exp_bits - 1 - bias`` outside -2^30 to 2^30 (the kernels
-            compute them in a 32-bit int), a negative ``prng_bits``, or no
-            finite normal value that the carrier can hold.
+        ValueError: If the format cannot work in ``carrier``: invalid ``P``,
+            precision exceeding the carrier, ``P - 1 + prng_bits`` overflowing
+            the carrier significand, exponent width above 30 bits, exponent
+            bounds outside ``[-2**30, 2**30]``, negative ``prng_bits``, or no
+            finite normal representable in ``carrier``.
     """
     error, warning = _binaryK_findings(
         K, P, bias, is_signed, saturation, subnormals, prng_bits, carrier
@@ -258,17 +248,16 @@ def check_binaryK_carrier(
     *,
     carrier: torch.dtype,
 ) -> None:
-    """:func:`check_binaryK` as run on each call of a quantizer or GEMM.
+    """:func:`check_binaryK` variant called inside quantizers and GEMMs.
 
-    It finds the same problems, but attributes the warning to the first
-    stack frame outside mptorch and torch, which is the user's line that made
-    the call, however deeply the check runs inside them (in a layer's
-    backward pass, for example). The arguments are those of
-    :func:`check_binaryK` without ``warn`` and ``stacklevel``, and
-    ``carrier`` is required.
+    Performs the same validation as :func:`check_binaryK`, but attributes
+    warnings to the first stack frame outside MPTorch and PyTorch. This
+    ensures warnings point to the user call site even from deep inside a
+    layer's backward pass. Accepts the same arguments as :func:`check_binaryK`
+    (without ``warn`` and ``stacklevel``), with ``carrier`` required.
 
     Raises:
-        ValueError: as :func:`check_binaryK`.
+        ValueError: Under the same conditions as :func:`check_binaryK`.
     """
     _report_per_call(
         *_binaryK_findings(K, P, bias, is_signed, saturation, subnormals, prng_bits, carrier)
@@ -286,44 +275,41 @@ def check_binaryK_storage(
     storage: torch.dtype,
     elementwise: bool = False,
 ) -> None:
-    """Check whether the storage dtype of a result can hold a binaryK format's results.
+    """Check whether a narrower storage dtype can hold a binaryK format's results.
 
-    ``storage``, the storage dtype, is the dtype of the result tensor, which
-    is narrower than the carrier the cast rounds in: ``torch.float16`` or
-    ``torch.bfloat16`` under binary32, and those or ``torch.float32`` under
-    binary64. Writing the result to it rounds the result a second time, to a
-    value of the storage dtype. This check does not repeat the carrier check
-    of :func:`check_binaryK_carrier`.
+    ``storage`` is the output tensor's dtype when it is narrower than the
+    rounding carrier (``torch.float16`` or ``torch.bfloat16`` under binary32,
+    plus ``torch.float32`` under binary64). Storing a value outside
+    ``storage`` rounds it a second time. This check does not repeat
+    :func:`check_binaryK_carrier`.
 
-    There are two rules, because which results can fall outside the storage
-    dtype depends on what was rounded (``mptorch/number/_storage.py`` derives
-    both). A quantizer's inputs are already values of the storage dtype, and
-    only three edge cases of the binaryK format's range can turn one into a
-    result the storage dtype does not hold. A GEMM's sums can take every value
-    of the binaryK format, so all of them must be values of the storage dtype.
-    The storage dtype is chosen by the call, not by the binaryK format, so
-    ``mptorch.quant.ops`` runs this check on each call, on the format whose
-    values the result holds, and attributes the warning to the first stack
-    frame outside mptorch and torch.
+    Two rules apply depending on ``elementwise``:
+
+    * ``elementwise=True`` (quantizers): inputs already lie in ``storage``, so
+      only range-boundary edge cases can produce unrepresentable results.
+    * ``elementwise=False`` (GEMMs): sums can take any value of the format, so
+      the entire format value set is checked against ``storage``.
+
+    Warnings are attributed to the first stack frame outside MPTorch and
+    PyTorch.
 
     Args:
-        K (int): total bits of the format.
-        P (int): bits of precision, the implicit leading bit included.
-        bias (int): the resolved exponent bias.
-        is_signed (bool): whether the format has a sign bit. Default: ``True``.
-        saturation (SaturationMode): overflow behaviour and domain.
-            Default: ``SaturationMode.SAT_NONE``.
-        subnormals (SubnormalsMode): what lies below the smallest normal.
-            Default: ``SubnormalsMode.SUBNORMALS``.
-        storage (torch.dtype): the storage dtype, the dtype of the result tensor.
-        elementwise (bool): ``True`` for a quantizer, ``False`` for a GEMM.
-            Default: ``False``.
+        K: Total bit width of the format.
+        P: Bits of precision, including the implicit leading bit.
+        bias: Resolved exponent bias.
+        is_signed: Whether the format has a sign bit. Defaults to ``True``.
+        saturation: Overflow behavior and domain. Defaults to
+            ``SaturationMode.SAT_NONE``.
+        subnormals: Subnormal handling below the smallest normal. Defaults to
+            ``SubnormalsMode.SUBNORMALS``.
+        storage: Output tensor dtype to check against.
+        elementwise: ``True`` for elementwise quantizers, ``False`` for GEMMs.
+            Defaults to ``False``.
 
     Raises:
-        ValueError: if the storage dtype can store none of the binaryK
-            format's nonzero values (the format's largest value is below the
-            storage dtype's smallest positive value), or, for a GEMM, if the
-            format has more precision than the storage dtype.
+        ValueError: If ``storage`` cannot hold any nonzero value of the
+            format, or (for ``elementwise=False``) if the format has more
+            precision than ``storage``.
     """
     _report_per_call(
         *_binaryK_storage_findings(

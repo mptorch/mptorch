@@ -1,14 +1,14 @@
-"""Whole-model tools: recipes, converting a model, simulating it, and counting its arithmetic.
+"""Whole-model tools: recipes, model conversion, simulation, and arithmetic profiling.
 
-A :class:`~mptorch.quant.Recipe` names the formats of each kind of
-computation in a model; :func:`~mptorch.quant.convert_` gives them to a
-model's layers, :class:`~mptorch.quant.simulate` runs a model in them without
-converting it, and :func:`~mptorch.quant.profile` counts its products and
-sums by format (``docs/source/instrument.rst`` is the user's account). The
-modules are named for what they do (``conversion``, ``simulation``,
-``profiling``), so that the functions they define, which ``mptorch.quant``
-exports, do not shadow them. Every public name is importable from
-:mod:`mptorch.quant`, and this package re-exports none.
+A :class:`~mptorch.quant.Recipe` specifies the formats for each kind of computation in a model.
+:func:`~mptorch.quant.convert_` applies those formats to a model's layers in place,
+:func:`~mptorch.quant.simulate` runs a model under them without modifying its modules, and
+:func:`~mptorch.quant.profile` counts products and sums by format. See :doc:`/instrument` for
+the user guide.
+
+The submodules are named for their role (``conversion``, ``simulation``, ``profiling``) so that
+the public functions exported by :mod:`mptorch.quant` do not shadow them. Every public name is
+importable from :mod:`mptorch.quant`, and this package re-exports none.
 """
 
 # One module per tool:

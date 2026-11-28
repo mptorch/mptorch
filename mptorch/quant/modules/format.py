@@ -1,12 +1,12 @@
-"""The two format containers that configure a quantized layer.
+"""Format containers that configure quantized layers.
 
-Both are ``nn.Module`` subclasses holding optional callables, and in both a
-``None`` slot means that step is plain PyTorch. A quantizer slot holds a
-``Tensor -> Tensor`` callable applied to one operand or gradient before the
-math runs. A math slot holds a callable that replaces one of the layer's
-GEMMs (or convolutions) with custom arithmetic. The autograd Function that
-reads the container (``CustomArithLinear``, ``CustomArithConvNd`` or
-``CustomArithMatmul``) decides what arguments each math slot is called with.
+Both containers subclass ``nn.Module`` and hold optional callables. A ``None``
+slot means that step uses standard PyTorch execution. A quantizer slot holds a
+``Tensor -> Tensor`` callable applied to an operand or gradient before math
+runs. A math slot holds a callable replacing one of the layer's GEMMs or
+convolutions with custom arithmetic. The autograd ``Function`` reading the
+container (``CustomArithLinear``, ``CustomArithConvNd``, or
+``CustomArithMatmul``) determines the arguments passed to each math slot.
 """
 
 from collections.abc import Callable
@@ -23,78 +23,73 @@ if TYPE_CHECKING:
 class QAffineFormats(nn.Module):
     """Quantizers and custom math for an affine layer (Linear, Conv1d/2d/3d).
 
-    Every slot is optional, and ``None`` means plain PyTorch for that step.
-    Quantization is therefore opt-in for each tensor and each pass: with a
-    ``QAffineFormats()`` that has nothing set, ``QLinear`` behaves exactly as
-    ``nn.Linear``.
+    Every slot is optional, and ``None`` uses standard PyTorch for that step.
+    Quantization is opt-in per tensor and per pass: with an empty
+    ``QAffineFormats()``, ``QLinear`` behaves identically to ``nn.Linear``.
 
-    The forward pass quantizes the input, the weight and the bias through
-    their ``*_quant`` slots, then runs ``fwd_math`` (or the plain op). The
-    backward pass quantizes the incoming gradient *separately* for the
-    input-gradient GEMM (``igrad_quant``) and the weight-gradient GEMM
-    (``wgrad_quant``), because the two may need different formats. It then
-    runs ``bwd_igrad_math`` and ``bwd_wgrad_math`` (or PyTorch's defaults).
+    The forward pass quantizes the input, weight, and bias via their
+    ``*_quant`` slots, then invokes ``fwd_math`` (or the standard PyTorch op).
+    The backward pass quantizes the incoming gradient *separately* for the
+    input-gradient GEMM (``igrad_quant``) and weight-gradient GEMM
+    (``wgrad_quant``), since each may need a different format. It then invokes
+    ``bwd_igrad_math`` and ``bwd_wgrad_math`` (or PyTorch defaults).
 
-    The class is an ``nn.Module``, so a quantizer that is itself an
-    ``nn.Module`` (a QAT observer with running statistics) is registered
-    with the parent model and appears in its ``state_dict``.
+    Because this class subclasses ``nn.Module``, any ``nn.Module`` quantizer
+    (such as a QAT observer with running statistics) is registered with the
+    parent model and included in its ``state_dict``.
 
-    Backward needs the quantized input (for the weight gradient) and the
-    quantized weight (for the input gradient) again. For each, the layer can
-    keep a quantized copy, a tensor the size of the operand, or keep the raw
-    operand and quantize it again in backward. Recomputing saves the copy's
-    memory wherever the raw operand stays alive anyway: the weight always
-    does, and an input does when the op that produced it keeps its output
-    (ReLU does). The two ``recompute_*`` flags choose, and ``None`` gives the
-    layer's default: recompute both for ``QConv1d/2d/3d``, and only the weight
-    for ``QLinear``. The gradients are bit-identical either way, since under
-    stochastic rounding the second call sees the random generators in the
-    state the first one did. :doc:`/layers` ("What a layer keeps for
-    backward") says when each choice saves memory.
+    The backward pass needs the quantized input (for the weight gradient) and
+    quantized weight (for the input gradient) again. For each operand, the
+    layer can either save a quantized copy or keep the raw operand and
+    requantize it during the backward pass. Recomputing saves memory whenever
+    the raw operand stays alive anyway: the weight always does, and an input
+    does when its producer keeps its output (such as ReLU).
+
+    The two ``recompute_*`` flags control this choice. ``None`` uses the layer
+    default: recompute both for ``QConv1d/2d/3d``, and recompute only the
+    weight for ``QLinear``. Gradients are bit-identical either way because
+    stochastic rounding replays the same random generator state. See
+    :doc:`/layers` ("What a layer keeps for backward") for when each choice
+    saves memory.
 
     Args:
-        weight_quant (Callable, optional): applied to the weight in the
-            forward. Default: ``None``
-        input_quant (Callable, optional): applied to the input in the
-            forward. Default: ``None``
-        bias_quant (Callable, optional): applied to the bias in the forward.
+        weight_quant: Callable applied to the weight in the forward pass.
             Default: ``None``
-        wgrad_quant (Callable, optional): applied to the output gradient
-            before the weight-gradient GEMM. Default: ``None``
-        igrad_quant (Callable, optional): applied to the output gradient
-            before the input-gradient GEMM. Default: ``None``
-        bgrad_quant (Callable, optional): applied to the output gradient
-            before the bias-gradient sum. Default: ``None``
-        fwd_math (Callable, optional): the forward pass's arithmetic. For
-            Linear, ``fwd_math(q_input, q_weight, q_bias)``; for Conv, the
-            same plus ``stride``, ``padding``, ``dilation``, ``groups`` and
-            ``nd`` as keywords. Default: ``None``
-        bwd_igrad_math (Callable, optional): the input gradient's arithmetic,
+        input_quant: Callable applied to the input in the forward pass.
+            Default: ``None``
+        bias_quant: Callable applied to the bias in the forward pass.
+            Default: ``None``
+        wgrad_quant: Callable applied to the output gradient before the
+            weight-gradient GEMM. Default: ``None``
+        igrad_quant: Callable applied to the output gradient before the
+            input-gradient GEMM. Default: ``None``
+        bgrad_quant: Callable applied to the output gradient before the
+            bias-gradient sum. Default: ``None``
+        fwd_math: Forward pass arithmetic callable. For Linear, called as
+            ``fwd_math(q_input, q_weight, q_bias)``; for Conv, ``stride``,
+            ``padding``, ``dilation``, ``groups``, and ``nd`` are also passed
+            as keywords. Default: ``None``
+        bwd_igrad_math: Input-gradient arithmetic callable:
             ``bwd_igrad_math(q_grad_output, q_weight)`` for Linear (Conv adds
             ``input_size`` and the convolution keywords). Default: ``None``
-        bwd_wgrad_math (Callable, optional): the weight gradient's
-            arithmetic, ``bwd_wgrad_math(q_grad_output, q_input)`` for Linear
-            (Conv adds ``weight_size`` and the convolution keywords).
+        bwd_wgrad_math: Weight-gradient arithmetic callable:
+            ``bwd_wgrad_math(q_grad_output, q_input)`` for Linear (Conv adds
+            ``weight_size`` and the convolution keywords). Default: ``None``
+        recompute_input: If ``True``, keep the raw input and rerun
+            ``input_quant`` during the backward pass instead of saving the
+            quantized copy. ``None`` uses the layer default (``True`` for
+            convolutions, ``False`` for ``QLinear``). Under ``None``, only
+            stateless MPTorch quantizers are recomputed (non-in-place
+            :class:`mptorch.quant.Quant`, :class:`mptorch.quant.ScaledQuant`,
+            fake-quantizing :class:`mptorch.quant.BlockQuant`, or
+            :class:`mptorch.quant.Quantizer` wrapping them); other callables
+            keep saved copies so stateful observers are not updated twice.
+            Setting ``True`` forces recomputation for any callable. Non-tensor
+            results (packed block formats) are always kept saved.
             Default: ``None``
-        recompute_input (bool, optional): keep the raw input for backward
-            and run ``input_quant`` on it again there, instead of keeping its
-            result. ``None`` gives the layer's default: ``True`` for a
-            convolution, ``False`` for ``QLinear``. Under ``None`` only a
-            quantizer known to be stateless is run twice (a
-            :class:`mptorch.quant.Quant` not in place, a
-            :class:`mptorch.quant.ScaledQuant`, a
-            :class:`mptorch.quant.BlockQuant` called as a fake quantizer, or a
-            :class:`mptorch.quant.Quantizer` over any of them), and any other
-            callable keeps its result saved, since one with state (a QAT
-            observer) would update it twice. ``True`` runs any callable again,
-            which is the caller's promise that it depends only on its input
-            and the random generators. A quantizer whose result is not a
-            tensor (a packed block format) always keeps it saved.
-            Default: ``None``
-        recompute_weight (bool, optional): the same for the weight and
-            ``weight_quant``. ``None`` means ``True`` for every layer, since
-            the raw weight stays alive anyway as the layer's parameter.
-            Default: ``None``
+        recompute_weight: Same policy for the weight and ``weight_quant``.
+            ``None`` defaults to ``True`` for every layer because the raw
+            weight stays alive as the layer parameter. Default: ``None``
 
     Example::
 
@@ -161,53 +156,51 @@ class QAffineFormats(nn.Module):
 
 
 class QMatmulFormats(nn.Module):
-    """Quantizers and custom math for a quantized matmul.
+    """Quantizers and custom math for a quantized matrix multiplication.
 
     :class:`QMatmul` and :func:`mptorch.quant.qmatmul` read this container.
-    Its slots mirror those of :class:`QAffineFormats`, renamed for an op whose
-    two operands play the same role: ``a`` and ``b`` instead of input and
-    weight, and one gradient quantizer per operand, because the two gradient
-    GEMMs may need different formats. Every slot is optional, and ``None``
-    means plain PyTorch. A ``QMatmulFormats()`` with nothing set computes
-    ``torch.matmul`` and its ordinary gradients.
+    Its slots mirror :class:`QAffineFormats`, using ``a`` and ``b`` instead of
+    input and weight because both operands play the same role. Separate
+    gradient quantizers (``agrad_quant`` and ``bgrad_quant``) allow each
+    gradient GEMM to use its own format. Every slot is optional and defaults to
+    standard PyTorch; an empty ``QMatmulFormats()`` runs ``torch.matmul`` and
+    its ordinary gradients.
 
-    There is deliberately no ``output_quant``. Rounding the op's result is an
-    elementwise step, so the caller applies a quantizer to it; it is not a
-    slot in every op's formats.
+    There is deliberately no ``output_quant`` slot. Rounding an op's result is
+    an elementwise step that the caller can apply directly.
 
-    The class is an ``nn.Module``, so a stateful quantizer (a QAT observer)
-    is registered in the parent model's ``state_dict``.
+    Because this class subclasses ``nn.Module``, stateful quantizers (such as
+    QAT observers) are registered in the parent model's ``state_dict``.
 
-    The ``recompute_*`` flags work as in :class:`QAffineFormats`: keep ``a``
-    (or ``b``) raw for backward and quantize it again there, instead of
-    keeping a quantized copy. Both default to keeping the copy, since a
-    matmul's operands are activations, and whether anything else keeps one
-    alive depends on the model.
+    The ``recompute_*`` flags work as in :class:`QAffineFormats`, keeping raw
+    operands and requantizing them during the backward pass instead of saving
+    quantized copies. Both default to saving copies because matmul operands are
+    activations whose lifetime depends on the surrounding model.
 
     Args:
-        a_quant (Callable, optional): applied to ``a`` in the forward.
+        a_quant: Callable applied to ``a`` in the forward pass.
             Default: ``None``
-        b_quant (Callable, optional): applied to ``b`` in the forward.
+        b_quant: Callable applied to ``b`` in the forward pass.
             Default: ``None``
-        agrad_quant (Callable, optional): applied to the output gradient
-            before ``a``'s gradient GEMM. Default: ``None``
-        bgrad_quant (Callable, optional): applied to the output gradient
-            before ``b``'s gradient GEMM. Default: ``None``
-        fwd_math (Callable, optional): the forward pass's arithmetic,
-            ``fwd_math(q_a, q_b)``, computing ``a @ b``. Default: ``None``
-        bwd_agrad_math (Callable, optional): ``a``'s gradient,
+        agrad_quant: Callable applied to the output gradient before the
+            gradient GEMM for ``a``. Default: ``None``
+        bgrad_quant: Callable applied to the output gradient before the
+            gradient GEMM for ``b``. Default: ``None``
+        fwd_math: Forward pass arithmetic callable, ``fwd_math(q_a, q_b)``,
+            computing ``a @ b``. Default: ``None``
+        bwd_agrad_math: Arithmetic callable for the gradient of ``a``,
             ``bwd_agrad_math(q_grad, q_b)``, computing ``grad @ b^T``.
             Default: ``None``
-        bwd_bgrad_math (Callable, optional): ``b``'s gradient,
+        bwd_bgrad_math: Arithmetic callable for the gradient of ``b``,
             ``bwd_bgrad_math(q_grad, q_a)``, computing ``a^T @ grad``.
             Default: ``None``
-        recompute_a (bool, optional): keep ``a`` raw for backward and run
-            ``a_quant`` on it again there. ``None`` keeps the copy. Set it
-            where something else keeps ``a`` alive, as attention's softmax
-            keeps the probabilities that multiply ``V``. ``True`` runs any
-            callable again, as for :class:`QAffineFormats`. Default: ``None``
-        recompute_b (bool, optional): the same for ``b`` and ``b_quant``.
+        recompute_a: If ``True``, keep raw ``a`` and rerun ``a_quant`` during
+            the backward pass. ``None`` keeps the quantized copy. Enable this
+            when another op already retains ``a`` (such as attention softmax
+            retaining probabilities that multiply ``V``). ``True`` forces
+            recomputation for any callable, as in :class:`QAffineFormats`.
             Default: ``None``
+        recompute_b: Same policy for ``b`` and ``b_quant``. Default: ``None``
 
     Example::
 

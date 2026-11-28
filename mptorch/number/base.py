@@ -1,27 +1,15 @@
-"""The base classes and the warning helpers that every format module uses.
+"""Base classes and per-call warning helpers shared by all format modules.
 
-`Number` and `FloatFormat` are the base classes of the format types.
-`_resolve_domain` records a `Domain` in the saturation mode of a `BinaryK` or
-`SuperFP`. `FormatRangeWarning` is the warning issued when a format's range
-exceeds the carrier it is rounded in or the dtype its result is stored in, and
-`_report_per_call` raises an error or issues that warning on behalf of a call,
-pointing at the user's line that made the call.
+:class:`Number` and :class:`FloatFormat` are the base classes of the format
+hierarchy. :class:`FormatRangeWarning` warns when a format exceeds the range
+or precision of its carrier or storage dtype.
 
-Each family module defines one format type, a `Number` subclass that holds
-exactly the parameters its cast reads. A format object lets a caller name a
-format once, as `BinaryK(8, 4)`, instead of repeating its five or six kernel
-arguments wherever a GEMM, a quantizer or a layer takes a format. It also lets
-the formats of one operation (a GEMM's multiply and accumulate formats, say)
-differ in every parameter the kernel lets them differ in, such as the
-saturation mode.
-
-The format types are frozen dataclasses that compute their derived values
-(such as a default bias) in `__post_init__`. Being frozen makes them hashable,
-so the code that turns a format into kernel arguments can cache its result
-keyed on the format. Doing that work on every call would cost 2.3-6.4 us, and
-avoiding it is why the layer factories (`mptorch.quant.factories`) do it once per layer.
-Because a frozen object cannot change after it is built, its hash always
-agrees with the values derived from it.
+Each format family defines a frozen dataclass subclass of :class:`Number`
+holding the exact parameters its kernels need. Naming a format once (for
+example, ``BinaryK(8, 4)``) avoids repeating kernel arguments across
+quantizers, GEMMs, and layers, and lets formats within one operation differ
+freely. Because format objects are frozen and hashable, kernel-argument
+resolution can cache results keyed on the format.
 """
 
 import os
@@ -35,16 +23,16 @@ from .modes import Domain, SaturationMode
 
 @dataclass(frozen=True)
 class Number:
-    """Base class of every simulated number format.
+    """Base class for every simulated number format.
 
-    Its direct subclasses are :class:`FloatFormat` (floating-point formats
-    whose elements are rounded one by one), :class:`FixedPoint` (integers
-    times a fixed step; supported by the elementwise quantizers and as a block
-    format's element, but not by the GEMMs) and :class:`BlockFormat` (blocks
-    of elements that share a scale, such as OCP MX, NVFP4 and block floating
-    point). Other families, such as logarithmic or posit formats, would also
-    derive from it, but each needs a kernel first, so none is declared ahead
-    of time.
+    Its direct subclasses are:
+
+    * :class:`FloatFormat` — floating-point formats rounded element by element.
+    * :class:`FixedPoint` — integers scaled by a fixed power of two, supported
+      by elementwise quantizers, pointwise ops, GEMMs, convolutions, and block
+      formats.
+    * :class:`BlockFormat` — blocks of narrow elements sharing a scale (such as
+      OCP MX, NVFP4, and block floating point).
 
     Example::
 
@@ -56,10 +44,10 @@ class Number:
 
 @dataclass(frozen=True)
 class FloatFormat(Number):
-    """Base class for the two floating-point families the kernels implement.
+    """Base class for floating-point formats supported by MPTorch kernels.
 
-    :class:`BinaryK` and :class:`SuperFP` are its subclasses. A quantizer or
-    GEMM factory that takes a ``FloatFormat`` accepts either.
+    Its subclasses are :class:`BinaryK` and :class:`SuperFP`. Any quantizer or
+    GEMM factory expecting a ``FloatFormat`` accepts either.
 
     Example::
 
@@ -104,63 +92,52 @@ def _resolve_domain(
 
 
 class FormatRangeWarning(UserWarning):
-    """Warns that part of a format's range does not fit the float it is rounded or stored in.
+    """Warning issued when part of a format's range does not fit its carrier or storage dtype.
 
-    The cast to such a format still rounds correctly over the part of the
-    format's range that the *carrier* (the binary float the cast computes in)
-    can represent, but some of the format's values are never returned. The
-    carrier is binary64 for a float64 tensor and binary32 for float32, float16
-    and bfloat16 tensors, unless the call asks for binary64 with
-    ``carrier=torch.float64``.
+    Rounding remains accurate across the portion of the format's range that
+    the *carrier* (the binary float used internally) can represent, but values
+    outside that range are unreachable. By default, the carrier is binary64
+    for ``float64`` tensors and binary32 for ``float32``, ``float16``, and
+    ``bfloat16`` tensors (unless ``carrier=torch.float64`` is requested).
 
-    The quantizers and GEMMs of :mod:`mptorch.quant` issue this warning, on
-    each call, when a format does one of three things:
+    Quantizers and GEMMs in :mod:`mptorch.quant` emit this warning when a
+    format has:
 
-    * it has values above the carrier's largest finite value;
-    * it has two neighbouring values closer together than the carrier's
-      smallest subnormal (:math:`2^{-149}` in binary32, :math:`2^{-1074}` in
-      binary64);
-    * its smallest positive value is below the lowest value the carrier's
-      cast handles correctly.
+    * values above the carrier's largest finite value;
+    * adjacent values spaced more finely than the carrier's smallest subnormal
+      (:math:`2^{-149}` in binary32, :math:`2^{-1074}` in binary64); or
+    * a smallest positive value below the carrier cast's lower limit.
 
-    That lower limit depends on how the cast locates the bottom of the
-    format's range:
+    That lower limit depends on how the cast locates the bottom of the range:
 
-    * :math:`2^{-125}` in binary32 (:math:`2^{-1021}` in binary64) for a
-      :class:`BinaryK` with ``SubnormalsMode.SUBNORMALS`` and for a
-      :class:`SuperFP`. Their casts work out where an input falls among the
-      format's subnormal or supernormal values from the input's exponent
-      field. All of the carrier's subnormals share one exponent field, so a
-      format that reached lower would round its lowest binade with the wrong
-      spacing.
+    * :math:`2^{-125}` in binary32 (:math:`2^{-1021}` in binary64) for
+      :class:`BinaryK` with ``SubnormalsMode.SUBNORMALS`` and for
+      :class:`SuperFP`. Their casts read the input's exponent field to place
+      subnormal or supernormal values, and all carrier subnormals share one
+      exponent field.
     * :math:`2^{-126}` (:math:`2^{-1022}`), the carrier's smallest normal, for
-      a :class:`BinaryK` with ``SubnormalsMode.NORMALS`` or
-      ``SubnormalsMode.EXTENDED_NORMALS``. Their casts find the bottom of the
-      range by comparing magnitudes, without reading the exponent field. Two
-      cases need the higher limit of the first item: ``P = 1`` in either mode,
-      and ``EXTENDED_NORMALS`` at the carrier's full precision (``P = 24`` in
-      binary32, ``P = 53`` in binary64).
+      :class:`BinaryK` with ``SubnormalsMode.NORMALS`` or
+      ``SubnormalsMode.EXTENDED_NORMALS``. Two edge cases still require the
+      higher limit above: ``P = 1`` in either mode, and ``EXTENDED_NORMALS`` at
+      the carrier's full precision (``P = 24`` in binary32, ``P = 53`` in
+      binary64).
 
-    :doc:`/concepts` ("What the carrier can hold") derives both limits.
-    :class:`BinaryK` and :class:`SuperFP` do not warn when they are built,
-    because the carrier is chosen by each call, not by the format; they raise
-    only for formats that neither carrier can handle.
+    See :doc:`/concepts` ("What the carrier can hold") for the derivation.
+    Constructing :class:`BinaryK` or :class:`SuperFP` never warns because the
+    carrier is decided per call; construction only raises for formats that
+    neither carrier can simulate.
 
-    The same warning is issued when the result is stored in a dtype narrower
-    than the carrier (float16 or bfloat16 under binary32; those and float32
-    under binary64) and some of the format's results are not values of that
-    dtype, for example because they exceed its largest finite value or are
-    spaced more finely than its smallest subnormal. The cast rounds in the
-    carrier, and storing the result in the dtype rounds it a second time. A
-    result above the dtype's largest finite value is stored as an infinity,
-    whatever the format's saturation mode.
+    This warning also fires when storing a result in a dtype narrower than the
+    carrier (``float16`` or ``bfloat16`` under binary32, or ``float32`` as
+    well under binary64) if the storage dtype cannot represent all results of
+    the format. Storing the result then rounds it a second time, and values
+    above the storage dtype's maximum become infinity regardless of saturation
+    mode.
 
-    This is a warning, not an error, because such a format is still useful: a
-    binaryK with a very wide range, for example, can be used to study
-    precision alone, and then its unreachable extremes do not matter. Each
-    warning is attributed to the line of user code that made the call, so
-    Python's default warning filter shows it once per line, not once per
-    training step.
+    This is a warning rather than an error because wide-range formats are
+    often useful for studying precision alone. Warnings are attributed to the
+    calling user line, so Python's default filter displays each one once per
+    call site rather than once per training step.
 
     Example::
 

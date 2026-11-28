@@ -1,30 +1,23 @@
 """Walsh-Hadamard rotations along a product's reduction axis.
 
-A block format chooses one scale per block, so one large element costs the
-rest of its block most of their precision. Rotating both operands of a
-product along K before they are quantized spreads that element across its
-block, and the product is unchanged in exact arithmetic:
-``(x R)(W R)^T = x W^T`` for an orthonormal ``R``. On GPT-2 small this
-removes most of the perplexity MXFP4 and MXFP8 lose, and adds to NVFP4's
-(``docs/source/kernels/block.rst``, "Rotating before block quantization").
+Because a block format shares one scale per block, a single outlier degrades
+precision across its entire block. Rotating both operands of a matrix product along
+``K`` before quantization spreads outliers across the block while preserving the
+exact product: ``(x R)(W R)^T = x W^T`` for any orthonormal ``R`` (see
+:doc:`/kernels/block`, "Rotating before block quantization").
 
-``R`` is block-diagonal: ``D`` times the orthonormal Walsh-Hadamard
-transform of order ``r`` repeated along K, where ``D`` is a diagonal of
-+1 and -1 (``signed=True``) or the identity. :class:`Hadamard` is the value
-and :func:`hadamard_rotate` the transform. A :class:`~mptorch.quant.GemmFormats`
-with a ``rotation`` rotates its forward product's operands and rotates each
-gradient back: the layers' autograd Functions pass a gradient straight
-through their operand quantizers, so the gradient hooks see the rotated
-basis, and their results are rotated back along K (``_RotatedGrad``).
+``R`` is block-diagonal: ``D`` times the orthonormal Walsh-Hadamard transform of
+order ``r`` repeated along ``K``, where ``D`` is a diagonal of ``+1`` and ``-1``
+(``signed=True``) or the identity. :class:`Hadamard` configures the rotation and
+:func:`hadamard_rotate` applies it. Setting ``rotation`` on
+:class:`~mptorch.quant.GemmFormats` rotates forward-pass operands before quantization
+and rotates backward-pass gradients back out of the rotated basis.
 
-The transform is a butterfly of additions in the carrier, not a matmul by
-the Hadamard matrix. Additions give the same words on every backend and
-under every ``torch.backends`` setting, where a float32 matmul on CUDA runs
-in TF32 under ``torch.set_float32_matmul_precision("high")``; it costs
-O(K log r); and it traces under Dynamo. The signs are an integer hash of the
-seed and the channel's index, computed on the operand's device: no generator
-(the streams stochastic rounding draws from are untouched), no host copy,
-and the same signs on every device.
+The transform runs as an O(K log r) butterfly of additions in the carrier rather than
+a matrix multiply. Additions produce bit-identical results across backends and
+``torch.backends`` settings (avoiding TF32 on CUDA) and trace cleanly under Dynamo.
+Random signs are computed on device via an integer hash of the seed and channel
+index, leaving stochastic-rounding RNG streams untouched and matching across devices.
 """
 
 import math
@@ -42,37 +35,33 @@ _SEED_LIMIT = 2**31
 
 @dataclass(frozen=True)
 class Hadamard:
-    """An orthonormal Walsh-Hadamard rotation along a product's reduction axis.
+    """Orthonormal Walsh-Hadamard rotation along a product's reduction axis.
 
-    ``R`` is block-diagonal, with blocks of ``size`` channels along K, each
-    the Walsh-Hadamard transform of order ``size`` scaled by
-    ``1/sqrt(size)``. With ``signed`` it is first multiplied by a diagonal of
-    +1 and -1 over the K channels, drawn from ``seed`` (QuaRot's randomized
-    Hadamard), which breaks up outliers that the transform alone can line
-    up with. A ``K`` that ``size`` does not divide is rotated in blocks of
-    the largest power of two that divides both, and is left as it is when
-    that is 1.
+    ``R`` is block-diagonal with blocks of ``size`` channels along ``K``, each
+    applying the Walsh-Hadamard transform of order ``size`` scaled by
+    ``1 / sqrt(size)``. When ``signed=True``, channels are first multiplied by random
+    ``+1`` / ``-1`` signs derived from ``seed`` (QuaRot's randomized Hadamard) to
+    break up outliers aligned with the transform. If ``size`` does not divide ``K``,
+    blocks use the largest power of two dividing both (no rotation when that is 1).
 
-    Give it to :class:`~mptorch.quant.GemmFormats` as ``rotation``, which
-    rotates both operands of the forward product along K before they are
-    quantized and rotates the gradients back, or call
-    :func:`hadamard_rotate` with it.
+    Pass this as ``rotation`` on :class:`~mptorch.quant.GemmFormats` to rotate
+    forward-pass operands before quantization and rotate gradients back, or invoke
+    :func:`hadamard_rotate` directly.
 
     Args:
-        size (int): the order of each block, a power of two of at least 2.
-        signed (bool): multiply by random signs first. Default: ``True``
-        seed (int): the signs' seed, in [0, 2^31). Default: ``0``
-        carrier (torch.dtype, optional): the dtype the rotation computes in,
-            as for :class:`~mptorch.quant.Quant`. Default: ``None``, the
-            operand's own: binary32 for float16, bfloat16 and float32, and
-            binary64 for float64.
+        size: Order of each transform block (a power of two, at least 2).
+        signed: Multiply by random channel signs before the transform.
+            Default: ``True``.
+        seed: Hash seed for random signs, in ``[0, 2**31)``. Default: ``0``.
+        carrier: Carrier dtype for the rotation, as in
+            :class:`~mptorch.quant.Quant`. Default: ``None`` (binary32 for
+            float16/bfloat16/float32, binary64 for float64).
 
     Raises:
-        TypeError: for a ``size``, ``signed`` or ``seed`` of the wrong type,
-            or a ``carrier`` that is not a ``torch.dtype``.
-        ValueError: for a ``size`` that is not a power of two of at least 2,
-            a ``seed`` outside [0, 2^31), or a ``carrier`` dtype that is not
-            a carrier.
+        TypeError: For ``size``, ``signed``, ``seed``, or ``carrier`` of the wrong
+            type.
+        ValueError: For a ``size`` that is not a power of two >= 2, a ``seed``
+            outside ``[0, 2**31)``, or an unsupported ``carrier`` dtype.
 
     Example::
 
@@ -161,33 +150,31 @@ def hadamard_rotate(
     inverse: bool = False,
     carrier: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """Rotate ``x`` along ``dim`` by ``rotation``'s ``R``, or by its inverse.
+    """Rotate ``x`` along ``dim`` by ``rotation`` (or its inverse ``R^T``).
 
-    The forward rotation is ``x D`` followed by the scaled Walsh-Hadamard
-    transform of each block of ``rotation.block(k)`` channels, ``k`` being
-    ``x.shape[dim]``; the inverse is the transform followed by ``D`` (the
-    transform is symmetric and orthonormal, so ``R^-1 = R^T``). It computes
-    in the carrier, one rounding per butterfly stage and one for the scale
-    by ``1/sqrt(r)``, and stores the result in ``x``'s dtype. An axis that
-    no power of two above 1 divides is returned as it is.
+    The forward rotation multiplies by signs ``D`` and applies the scaled
+    Walsh-Hadamard transform to blocks of ``rotation.block(k)`` channels, where
+    ``k = x.shape[dim]``. Because the transform is symmetric and orthonormal
+    (``R^-1 = R^T``), the inverse applies the transform first and then ``D``.
+    Computation runs in the carrier with one rounding per butterfly stage and one for
+    scaling by ``1 / sqrt(r)``, storing the result in the dtype of ``x``. Axes not
+    divisible by any power of two above 1 are returned unchanged.
 
     Args:
-        x (torch.Tensor): a floating-point tensor.
-        rotation (Hadamard): the rotation.
-        dim (int): the axis to rotate along. Default: ``-1``
-        inverse (bool): apply ``R^T`` instead of ``R``. Default: ``False``
-        carrier (torch.dtype, optional): the dtype to compute in, never
-            narrower than ``x``'s. Default: ``None``, ``rotation.carrier``,
-            and if that is ``None`` too, the operand's own (binary32 for
-            float16, bfloat16 and float32).
+        x: Input floating-point tensor.
+        rotation: Rotation configuration.
+        dim: Axis to rotate along. Default: ``-1``.
+        inverse: Apply ``R^T`` instead of ``R``. Default: ``False``.
+        carrier: Carrier dtype (never narrower than ``x``). Default: ``None`` (uses
+            ``rotation.carrier``, or binary32 for float16/bfloat16/float32 and
+            binary64 for float64).
 
     Returns:
-        torch.Tensor: the rotated tensor, of ``x``'s dtype and shape.
+        torch.Tensor: Rotated tensor with the dtype and shape of ``x``.
 
     Raises:
-        TypeError: for a ``carrier`` that is not a ``torch.dtype``.
-        ValueError: for a ``carrier`` narrower than ``x``, or a dtype that is
-            not a carrier.
+        TypeError: If ``carrier`` is not a ``torch.dtype`` or ``None``.
+        ValueError: If ``carrier`` is narrower than ``x`` or not a supported carrier.
 
     Example::
 

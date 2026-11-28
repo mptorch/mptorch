@@ -1,33 +1,30 @@
-"""The differentiable matrix products: ``qmm``, ``qbmm`` and ``qmatmul``.
+"""Differentiable matrix products: ``qmm``, ``qbmm``, and ``qmatmul``.
 
-These are the functions to use in a model. The ten ``*_matmul*`` functions in
-``mptorch.quant.ops`` are the low-level tier: one function per kernel op,
-every op argument spelled out, and no gradient. The functions here sit above
-them: they take a format object instead of a long list of integer arguments,
-and they are differentiable.
+These are the recommended matrix-product functions for models. The twelve
+``*_matmul*`` functions in ``mptorch.quant.ops`` form the low-level tier: one
+non-differentiable function per kernel op with every integer argument spelled out.
+The functions here sit above them, accepting a format object and supporting autograd.
 
-``formats`` accepts five kinds of value, from the simplest to the most
-complete:
+``formats`` accepts five kinds of value, from simplest to most complete:
 
-* ``None``: plain ``torch.matmul``, useful as an unquantized baseline;
-* a ``Number``: for a ``BinaryK`` or ``SuperFP`` such as ``BinaryK(8, 4)``,
-  shorthand for ``SplitMac(fmt, fmt)``, the common case where one format
-  rounds both the products and the running sum; for a ``BlockFormat``,
-  shorthand for ``BlockMac(fmt)``, which packs both operands in it and leaves
-  the sum unrounded in the carrier;
-* a ``BlockMac``: the block formats of two packed operands and the
-  arithmetic of their product (:func:`mptorch.quant.block_matmul_formats`);
-* a ``SplitMac`` or ``FusedMac``: the dot-product arithmetic. A ``Palette``
-  in any of its slots selects a format per output element and requires
-  ``prec_idx``, and its ``carrier`` chooses the float arithmetic the product
-  is computed in (binary64 for any operands with ``carrier=torch.float64``;
-  never narrower than the operands);
-* a ``QMatmulFormats``: the arithmetic of each pass *and* the operand
-  quantizers, that is, everything a layer can vary.
+* ``None``: plain ``torch.matmul``, useful as an unquantized baseline.
+* A :class:`~mptorch.Number`: for any elementwise format (``BinaryK``, ``SuperFP``,
+  or ``FixedPoint``), shorthand for ``SplitMac(fmt, fmt)``, where one format rounds
+  both products and running sums. For a ``BlockFormat``, shorthand for
+  ``BlockMac(fmt)``, which packs both operands in that format and leaves the sum
+  unrounded in the carrier.
+* A :class:`~mptorch.quant.BlockMac`: the block formats of two packed operands and
+  the arithmetic of their product (:func:`~mptorch.quant.block_matmul_formats`).
+* A :class:`~mptorch.quant.SplitMac` or :class:`~mptorch.quant.FusedMac`: the
+  dot-product arithmetic. Placing a :class:`~mptorch.quant.Palette` in any slot
+  selects a format per output element and requires ``prec_idx``. Its ``carrier``
+  sets the floating-point arithmetic used for the product (binary64 with
+  ``carrier=torch.float64``, never narrower than the operands).
+* A :class:`~mptorch.quant.QMatmulFormats`: the arithmetic of each pass and the
+  operand quantizers, covering everything a layer can vary.
 
-Every kind but the last is turned into a ``QMatmulFormats`` (through a cache,
-for a ``Number`` or a mac), so there is one implementation and one thing to
-test.
+Every value other than ``QMatmulFormats`` is converted into a ``QMatmulFormats``
+(cached for a ``Number`` or mac), so all calls share one implementation.
 """
 
 from functools import lru_cache
@@ -75,27 +72,28 @@ def _formats_for(spelling: Number | Mac | BlockMac, prec_idx: Any = None) -> QMa
 def as_matmul_formats(formats: Any, prec_idx: torch.Tensor | None = None) -> QMatmulFormats:
     """Convert any accepted ``formats`` value to a ``QMatmulFormats``.
 
-    This is the only place that tells the five kinds of value in the module
-    docstring apart, so :func:`~mptorch.quant.qmatmul` and :class:`mptorch.quant.QMatmul`
-    accept exactly the same values.
+    This helper is the single place that resolves the five value kinds documented in
+    the module docstring, so :func:`~mptorch.quant.qmatmul` and
+    :class:`~mptorch.quant.QMatmul` accept the exact same inputs.
 
     Args:
-        formats (None, Number, SplitMac, FusedMac, BlockMac or QMatmulFormats):
-            the arithmetic, as any of the accepted kinds.
-        prec_idx (Tensor, optional): the forward pass's palette map, for a
-            ``SplitMac`` or ``FusedMac`` that holds a palette. Default: ``None``
+        formats: Matrix-product arithmetic specification. Accepts ``None``, a
+            :class:`~mptorch.Number`, a :class:`~mptorch.quant.SplitMac`, a
+            :class:`~mptorch.quant.FusedMac`, a :class:`~mptorch.quant.BlockMac`, or a
+            :class:`~mptorch.quant.QMatmulFormats`.
+        prec_idx: Forward-pass palette index map for a ``SplitMac`` or ``FusedMac``
+            containing a palette. Default: ``None``.
 
     Returns:
-        QMatmulFormats: ``formats`` itself if it already is one, an empty
-        ``QMatmulFormats()`` for ``None``, and otherwise the cached one built
-        from the format or mac.
+        QMatmulFormats: ``formats`` itself if it is already one, an empty
+        ``QMatmulFormats()`` for ``None``, or the cached container built from the
+        format or mac.
 
     Raises:
-        ValueError: for a ``prec_idx`` given with ``None`` or a block format
-            (which have no palette to select from), or with a
-            ``QMatmulFormats`` (whose maps were already bound by
-            :func:`mptorch.quant.matmul_formats`).
-        TypeError: for a ``formats`` value of any other type.
+        ValueError: If ``prec_idx`` is passed with ``None``, a block format (which has
+            no palette), or a ``QMatmulFormats`` (whose maps are already bound by
+            :func:`~mptorch.quant.matmul_formats`).
+        TypeError: If ``formats`` is not one of the accepted types.
     """
     if formats is None:
         if prec_idx is not None:
@@ -123,51 +121,50 @@ def qmatmul(
     *,
     prec_idx: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """``torch.matmul``, computed in the arithmetic that ``formats`` describes.
+    """Compute ``torch.matmul(a, b)`` in the arithmetic described by ``formats``.
 
-    It accepts every operand shape ``torch.matmul`` accepts: a 1D operand on
-    either side is promoted to a matrix, and leading (batch) dimensions of any
-    rank broadcast against each other. It is differentiable in both operands,
-    and each gradient is computed in the arithmetic of its own hook. Float64
-    operands are computed in binary64, and all others in binary32, unless a
-    mac's ``carrier`` asks for binary64. Either way, each pass checks the
-    formats against its carrier and warns (:class:`mptorch.FormatRangeWarning`)
-    about any part of their range that the carrier cannot hold.
+    Accepts every operand shape supported by ``torch.matmul``: a 1D operand on either
+    side is promoted to a matrix, and leading batch dimensions of any rank broadcast
+    against each other. The operation is differentiable in both operands, and each
+    gradient is computed in the arithmetic of its own hook. Float64 operands use a
+    binary64 carrier, and all other float dtypes use binary32 unless a mac sets
+    ``carrier=torch.float64``. Each pass checks the formats against its carrier and
+    emits :class:`~mptorch.FormatRangeWarning` for any range the carrier cannot hold.
 
-    Two operand shapes need no copy:
+    Two operand shapes avoid copies:
 
-    * An operand that is the transpose of a contiguous tensor (``q @ k.mT``)
-      sets the kernel's transpose flag instead of being copied.
-    * ``[..., M, K] @ [K, N]`` merges its batch dimensions into ``M``, giving
-      one large GEMM instead of a batch of small ones.
+    * An operand that is the transpose of a contiguous tensor (``q @ k.mT``) sets the
+      kernel transpose flag instead of copying.
+    * ``[..., M, K] @ [K, N]`` merges leading batch dimensions into ``M``, running one
+      large GEMM instead of a batch of small ones.
 
-    Both give exactly the same bits as the batched computation, stochastic
-    rounding included, because each output element draws its random bits from
-    a stream selected by its index in the output.
+    Both optimizations produce bit-identical results to the batched computation,
+    including under stochastic rounding, because each output element draws its random
+    bits from a stream keyed by its output index.
 
     Args:
-        a (Tensor): the left operand, 1D or higher.
-        b (Tensor): the right operand, 1D or higher, of the same dtype.
-        formats (None, Number, SplitMac, FusedMac, BlockMac or QMatmulFormats):
-            the arithmetic. The module docstring says what each kind of value
-            means. Default: ``None`` (plain ``torch.matmul``)
-        prec_idx (Tensor, optional): an integer map shaped like the forward
-            pass's output (``[M, N]``, ``[M, 1]`` or ``[1, N]``, optionally
-            batched) that selects a palette entry for each output element. A
-            palette format requires it, and every other format rejects it. It
-            is the *forward pass's* map only: the gradient passes have
-            outputs of other shapes and need maps of their own, which the
-            ``agrad_prec_idx`` and ``bgrad_prec_idx`` arguments of
-            :func:`mptorch.quant.matmul_formats` provide. Default: ``None``
+        a: Left operand tensor, 1D or higher.
+        b: Right operand tensor, 1D or higher, with the same dtype as ``a``.
+        formats: Matrix-product arithmetic specification. Accepts ``None``, a
+            :class:`~mptorch.Number`, a :class:`~mptorch.quant.SplitMac`, a
+            :class:`~mptorch.quant.FusedMac`, a :class:`~mptorch.quant.BlockMac`, or a
+            :class:`~mptorch.quant.QMatmulFormats`. See the module docstring for how
+            each value is interpreted. Default: ``None`` (plain ``torch.matmul``).
+        prec_idx: Integer map shaped like the forward output (``[M, N]``, ``[M, 1]``,
+            or ``[1, N]``, optionally batched) selecting a palette entry per output
+            element. Required for palette formats and rejected by all others. Applies
+            to the forward pass only; pass ``agrad_prec_idx`` and ``bgrad_prec_idx``
+            to :func:`~mptorch.quant.matmul_formats` for backward-pass maps.
+            Default: ``None``.
 
     Returns:
-        Tensor: ``a @ b`` in the operands' dtype, with ``torch.matmul``'s
-        output shape.
+        Tensor: ``a @ b`` in the operand dtype with the output shape of
+        ``torch.matmul``.
 
     Raises:
-        ValueError: for a palette without ``prec_idx``, a ``prec_idx``
-            without a palette, or a ``carrier`` narrower than the operands.
-        TypeError: for a ``formats`` value of any other type.
+        ValueError: For a palette without ``prec_idx``, a ``prec_idx`` without a
+            palette, or a ``carrier`` narrower than the operands.
+        TypeError: If ``formats`` is not one of the accepted types.
 
     Example::
 
@@ -190,19 +187,25 @@ def qmm(
     *,
     prec_idx: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """:func:`qmatmul` restricted to two matrices, as ``torch.mm`` is.
+    """:func:`qmatmul` restricted to two 2D matrices, analogous to ``torch.mm``.
 
     Args:
-        a (Tensor): a ``[M, K]`` matrix.
-        b (Tensor): a ``[K, N]`` matrix of the same dtype.
-        formats: as for :func:`qmatmul`. Default: ``None``
-        prec_idx (Tensor, optional): as for :func:`qmatmul`. Default: ``None``
+        a: Left ``[M, K]`` matrix.
+        b: Right ``[K, N]`` matrix of the same dtype as ``a``.
+        formats: Matrix-product arithmetic specification, as accepted by
+            :func:`qmatmul` (``None``, :class:`~mptorch.Number`,
+            :class:`~mptorch.quant.SplitMac`, :class:`~mptorch.quant.FusedMac`,
+            :class:`~mptorch.quant.BlockMac`, or
+            :class:`~mptorch.quant.QMatmulFormats`). Default: ``None``.
+        prec_idx: Forward-pass palette index map, as in :func:`qmatmul`.
+            Default: ``None``.
 
     Returns:
-        Tensor: the ``[M, N]`` product.
+        Tensor: The ``[M, N]`` matrix product.
 
     Raises:
-        ValueError: if either operand is not 2D, plus :func:`qmatmul`'s.
+        ValueError: If either operand is not 2D, or for any validation error raised by
+            :func:`qmatmul`.
 
     Example::
 
@@ -224,23 +227,28 @@ def qbmm(
     *,
     prec_idx: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """:func:`qmatmul` restricted to two batches of matrices, as ``torch.bmm`` is.
+    """:func:`qmatmul` restricted to two 3D batches of matrices, analogous to ``torch.bmm``.
 
-    Unlike :func:`qmatmul`, it does not broadcast: the two batch sizes must be
-    equal, as ``torch.bmm`` requires.
+    Unlike :func:`qmatmul`, this function does not broadcast batch dimensions: the two
+    batch sizes must match, as required by ``torch.bmm``.
 
     Args:
-        a (Tensor): a ``[B, M, K]`` batch of matrices.
-        b (Tensor): a ``[B, K, N]`` batch of the same dtype.
-        formats: as for :func:`qmatmul`. Default: ``None``
-        prec_idx (Tensor, optional): as for :func:`qmatmul`. Default: ``None``
+        a: Left ``[B, M, K]`` batch of matrices.
+        b: Right ``[B, K, N]`` batch of matrices of the same dtype as ``a``.
+        formats: Matrix-product arithmetic specification, as accepted by
+            :func:`qmatmul` (``None``, :class:`~mptorch.Number`,
+            :class:`~mptorch.quant.SplitMac`, :class:`~mptorch.quant.FusedMac`,
+            :class:`~mptorch.quant.BlockMac`, or
+            :class:`~mptorch.quant.QMatmulFormats`). Default: ``None``.
+        prec_idx: Forward-pass palette index map, as in :func:`qmatmul`.
+            Default: ``None``.
 
     Returns:
-        Tensor: the ``[B, M, N]`` batch of products.
+        Tensor: The ``[B, M, N]`` batch of matrix products.
 
     Raises:
-        ValueError: if either operand is not 3D or the batch sizes differ,
-            plus :func:`qmatmul`'s.
+        ValueError: If either operand is not 3D, if the batch sizes differ, or for any
+            validation error raised by :func:`qmatmul`.
 
     Example::
 
