@@ -49,6 +49,8 @@
 #include <c10/util/Half.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include <stdexcept>
+#include <string>
 
 namespace mptorch::gemm_cuda
 {
@@ -259,9 +261,10 @@ namespace mptorch::gemm_cuda
 
     // The kernel. A is logically [M, K] and B [K, N] (a trans flag says the
     // operand is stored transposed); C is written densely as [batch, M, N].
-    // The batch element is batch_base + blockIdx.z, and stride_a and stride_b
-    // are the element offsets between consecutive batch elements, 0 meaning
-    // the operand is broadcast. acc_proto is the fully built Accumulator that
+    // The batch element is batch_base + blockIdx.z, the block's row tile is
+    // row_tile_base + blockIdx.y, and stride_a and stride_b are the element
+    // offsets between consecutive batch elements, 0 meaning the operand is
+    // broadcast. acc_proto is the fully built Accumulator that
     // every thread copies; rng_args is read only under use_rng (RoundMode::SR).
     // On the palette path, pal holds up to MAX_GEMM_FORMATS Mac policies and
     // prec_idx picks one per output element through the three strides (0
@@ -285,7 +288,7 @@ namespace mptorch::gemm_cuda
         const void *__restrict__ A, const void *__restrict__ B, void *__restrict__ C,
         mptorch::GemmDtype dt,
         int64_t M, int64_t K, int64_t N, bool trans_a, bool trans_b,
-        int64_t batch_base, int64_t stride_a, int64_t stride_b,
+        int64_t batch_base, int64_t row_tile_base, int64_t stride_a, int64_t stride_b,
         Accumulator acc_proto, bool use_rng, at::PhiloxCudaState rng_args,
         PaletteArg<MIXED, typename Accumulator::mac_type> pal,
         const int32_t *__restrict__ prec_idx, int64_t idx_row_stride, int64_t idx_col_stride,
@@ -298,7 +301,12 @@ namespace mptorch::gemm_cuda
         __shared__ T As[2][BLOCKSIZE * BLOCKSIZE];
         __shared__ T Bs[2][BLOCKSIZE * BLOCKSIZE];
 
-        const int64_t cRow = blockIdx.y;
+        // The row tile is offset by row_tile_base because the launcher splits
+        // more than the 65,535 row tiles gridDim.y allows into several
+        // launches. Everything that depends on the row (the operand loads, the
+        // SR stream, the palette entry, the output) reads rId below, so a
+        // split launch computes what one launch would.
+        const int64_t cRow = row_tile_base + static_cast<int64_t>(blockIdx.y);
         const int64_t cCol = blockIdx.x;
 
         const int threadCol = threadIdx.x % BLOCKSIZE;
@@ -580,15 +588,38 @@ namespace mptorch::gemm_cuda
     // getCurrentCUDAStream() is declared in <ATen/cuda/CUDAContext.h>, which
     // this header must not include (see the top of the file).
     //
-    // The batch is gridDim.z, whose extent is capped at 65,535, far below the
-    // 2^31 - 1 of gridDim.x and reachable in practice (a per-head attention
-    // call has batch * heads elements). A larger batch is split into
-    // successive launches, each with a larger batch_base. Splitting here
-    // rather than merging the batch into gridDim.y leaves each block's
-    // (row, col) mapping and shared-memory tiling unchanged, and the split is
-    // invisible in the output: each block writes its own tile of its own
-    // batch element, and RoundMode::SR keys each stream on the element's
-    // index, not on the launch.
+    // The column tiles are gridDim.x (up to 2^31 - 1). The row tiles are
+    // gridDim.y and the batch is gridDim.z, whose extents are capped at
+    // 65,535. Both caps are reachable: 65,535 row tiles are 1,048,560 rows (a
+    // [..., M, K] @ [K, N] call folds its batch into M), and a per-head
+    // attention call has batch * heads elements. Past a cap the work is split
+    // into successive launches, each with a larger batch_base or
+    // row_tile_base. Splitting rather than remapping the grid leaves each
+    // block's (row, col) mapping and shared-memory tiling unchanged, and the
+    // split is invisible in the output: each block writes its own tile of its
+    // own batch element, and RoundMode::SR keys each stream on the element's
+    // index, not on the launch. Below both caps there is one launch, as
+    // before. The extra launches cost a few microseconds each, against a
+    // kernel that runs for milliseconds at a million rows.
+    //
+    // Every launch is checked. A launch the runtime refuses (a grid or
+    // resource limit) would otherwise leave C unwritten and the error pending,
+    // to be raised by whichever CUDA call checks next. The check throws a
+    // standard exception rather than TORCH_CHECK's, so that this header stays
+    // free of link dependencies for the native timing tools that compile it
+    // (dev/benchmarks/timing); PyTorch turns it into a RuntimeError. The throw
+    // lives in one out-of-line function: inlined into each of the launcher's
+    // instantiations, the message's string building and its exception tables
+    // added 1.9 MB to the extension.
+    [[noreturn]] __attribute__((noinline, cold)) inline void
+    throw_launch_error(cudaError_t err, int64_t M, int64_t K, int64_t N, int64_t batch)
+    {
+        throw std::runtime_error(std::string("mptorch: the CUDA GEMM kernel failed to launch (") +
+                                 cudaGetErrorString(err) + ") for M = " + std::to_string(M) +
+                                 ", K = " + std::to_string(K) + ", N = " + std::to_string(N) +
+                                 ", batch = " + std::to_string(batch));
+    }
+
     template <bool MIXED = false, class Accumulator>
     void launch_custom_matmul(const void *a, const void *b, void *c, mptorch::GemmDtype dt,
                               int64_t M, int64_t K, int64_t N, bool trans_a, bool trans_b,
@@ -600,18 +631,27 @@ namespace mptorch::gemm_cuda
                               int64_t idx_row_stride = 0, int64_t idx_col_stride = 0,
                               int64_t idx_batch_stride = 0)
     {
+        constexpr int64_t MAX_GRID_Y = 65535;
         constexpr int64_t MAX_GRID_Z = 65535;
-        dim3 block_dim(static_cast<unsigned>((N + BLOCKSIZE - 1) / BLOCKSIZE),
-                       static_cast<unsigned>((M + BLOCKSIZE - 1) / BLOCKSIZE), 1u);
+        const int64_t row_tiles = (M + BLOCKSIZE - 1) / BLOCKSIZE;
+        dim3 block_dim(static_cast<unsigned>((N + BLOCKSIZE - 1) / BLOCKSIZE), 1u, 1u);
         dim3 thread_dim(BLOCKSIZE * BLOCKSIZE);
         for (int64_t base = 0; base < batch; base += MAX_GRID_Z)
         {
             const int64_t left = batch - base;
             block_dim.z = static_cast<unsigned>(left < MAX_GRID_Z ? left : MAX_GRID_Z);
-            custom_matmul_kernel<MIXED, Accumulator><<<block_dim, thread_dim, 0, stream>>>(
-                a, b, c, dt, M, K, N, trans_a, trans_b, base, stride_a, stride_b,
-                acc_proto, use_rng, rng_args,
-                pal, prec_idx, idx_row_stride, idx_col_stride, idx_batch_stride);
+            for (int64_t row_base = 0; row_base < row_tiles; row_base += MAX_GRID_Y)
+            {
+                const int64_t rows_left = row_tiles - row_base;
+                block_dim.y = static_cast<unsigned>(rows_left < MAX_GRID_Y ? rows_left : MAX_GRID_Y);
+                custom_matmul_kernel<MIXED, Accumulator><<<block_dim, thread_dim, 0, stream>>>(
+                    a, b, c, dt, M, K, N, trans_a, trans_b, base, row_base, stride_a, stride_b,
+                    acc_proto, use_rng, rng_args,
+                    pal, prec_idx, idx_row_stride, idx_col_stride, idx_batch_stride);
+                const cudaError_t err = cudaGetLastError();
+                if (err != cudaSuccess)
+                    throw_launch_error(err, M, K, N, batch);
+            }
         }
     }
 
