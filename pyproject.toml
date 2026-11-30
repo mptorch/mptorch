@@ -12,11 +12,22 @@ requires-python = ">=3.14"
 # reads static metadata without running setup.py, and anything dynamic makes
 # it run setup.py in .venv before torch is there. numpy is not imported by
 # MPTorch, but torch warns at import (`Failed to initialize NumPy`) without it.
+#
+# cuda-toolkit's nvcc extras are the CUDA compiler, here for the same reason:
+# installed before the build, they put nvcc, its front end and the headers it
+# needs into the nvidia/cu<major> directory that already holds torch's CUDA
+# runtime, and setup.py builds with that toolkit (pinned_cuda_home). There is
+# no version on purpose: torch pins cuda-toolkit exactly, so the resolver
+# installs the same release here, and the compiler follows torch's CUDA on
+# every upgrade. A system toolkit can lag behind, and CUDA 13.0's nvcc
+# miscompiles some of MPTorch's kernels (setup.py's check_nvcc_version).
+# Linux only: there is no CUDA wheel for macOS, which builds with Metal.
 dependencies = [
     "torch>=2.1",
     "numpy",
     "setuptools",
     "ninja",
+    "cuda-toolkit[nvcc,crt,nvvm,cccl]; sys_platform == 'linux'",
 ]
 
 [build-system]
@@ -105,11 +116,13 @@ no-build-isolation-package = ["mptorch"]
 # What makes uv sync and uv run rebuild the editable install. uv's default
 # names only pyproject.toml, setup.py and setup.cfg, so an edit under
 # mptorch/csrc would keep the old extension; the variables are setup.py's
-# build options.
+# build options (CUDA_HOME and CUDA_PATH choose the toolkit).
 cache-keys = [
     { file = "pyproject.toml" },
     { file = "setup.py" },
     { file = "mptorch/csrc/**/*" },
+    { env = "CUDA_HOME" },
+    { env = "CUDA_PATH" },
     { env = "USE_CUDA" },
     { env = "USE_MPS" },
     { env = "DEBUG" },

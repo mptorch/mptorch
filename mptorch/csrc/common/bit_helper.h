@@ -1176,6 +1176,16 @@ CUDA_HOST_DEVICE_INLINE W saturate_nonfinite(W target, SaturationMode saturation
 // else, so neither function needs a NaN arm of its own. `neg.f64` makes the
 // same lack of promise, so binary64 negates on the word too.
 //
+// On the device, writing the XOR on the word is not enough by itself: NVVM
+// recognizes bitcast(xor(bitcast x, SIGN_MASK)) as a float negation and
+// emits `neg.f32` (or `neg.f64`) for it, in nvcc 13.0 and 13.2 alike. What
+// that instruction does with a NaN depends on the GPU: on sm_89 it flips the
+// sign bit alone, and on sm_12x (GB10) it returns the canonical NaN, so every
+// NaN left the directed modes as 0xffffffff (0xfff8... in binary64). flip_sign
+// therefore XORs in inline PTX on the device, which the optimizer cannot
+// rewrite. negate_magnitude does not need it: its mask depends on the word,
+// so the XOR is not a constant sign flip, and it stays an integer operation.
+//
 // flip_sign is the unconditional flip, used to hand a negative input to the
 // magnitude helpers as |x|. negate_magnitude is the flip on the way back,
 // and also the one place where a -0.0 could still be made after the clips
@@ -1186,8 +1196,17 @@ template <class T>
 CUDA_HOST_DEVICE_INLINE T flip_sign(T x)
 {
     using word_t = typename FloatTraits<T>::word_t;
+#if defined(__CUDA_ARCH__)
+    word_t w = reinterpret_cast<const MPTORCH_THREAD word_t &>(x), r;
+    if constexpr (sizeof(word_t) == 4)
+        asm("xor.b32 %0, %1, 0x80000000;" : "=r"(r) : "r"(w));
+    else
+        asm("xor.b64 %0, %1, 0x8000000000000000;" : "=l"(r) : "l"(w));
+    return reinterpret_cast<const MPTORCH_THREAD T &>(r);
+#else
     word_t w = reinterpret_cast<const MPTORCH_THREAD word_t &>(x) ^ FloatTraits<T>::SIGN_MASK;
     return reinterpret_cast<const MPTORCH_THREAD T &>(w);
+#endif
 }
 
 template <class T>

@@ -31,6 +31,11 @@ Environment switches, all read at build time:
 ``MPTORCH_COMPRESS_FATBIN=0``
     Leave the CUDA device code at nvcc's default compression instead of
     ``--compress-mode=size`` (a larger extension, slightly less build work).
+``CUDA_HOME=<dir>`` (or ``CUDA_PATH``)
+    Build with the CUDA toolkit in ``<dir>``. Without either, a Linux build
+    uses the toolkit pip installed next to torch (``pinned_cuda_home``), whose
+    nvcc is the release torch's CUDA runtime is; an nvcc older than that gets
+    a warning (``check_nvcc_version``).
 
 Install with ``uv sync``, which builds MPTorch in ``.venv`` without build
 isolation (``pyproject.toml``'s ``no-build-isolation-package``), so that the
@@ -61,7 +66,50 @@ from pathlib import Path
 
 import torch
 from setuptools import find_packages, setup
-from torch.utils.cpp_extension import (
+
+
+def pinned_cuda_home() -> str | None:
+    """Find the CUDA toolkit pip installed next to torch, nvcc included.
+
+    On Linux, ``pyproject.toml`` depends on ``cuda-toolkit[nvcc,crt,nvvm,cccl]``
+    with no version of its own, so the resolver installs the release torch
+    pins its CUDA runtime to, into the same ``nvidia/cu<major>`` directory as
+    that runtime's libraries and headers. That directory is then a toolkit
+    whose nvcc matches the torch that will import the extension, whatever the
+    machine has in ``/usr/local/cuda``. It matters for correctness, not only
+    for tidiness: CUDA 13.0's nvcc miscompiles some of MPTorch's kernels (see
+    ``check_nvcc_version``).
+
+    Returns:
+        The ``nvidia/cu<major>`` directory holding ``bin/nvcc``, or None off
+        Linux, for a torch without CUDA, or when the wheels are not installed.
+    """
+    if not sys.platform.startswith("linux") or torch.version.cuda is None:
+        return None
+    try:
+        import nvidia
+    except ImportError:
+        return None
+    major = torch.version.cuda.split(".")[0]
+    for base in getattr(nvidia, "__path__", []):
+        home = Path(base) / f"cu{major}"
+        if (home / "bin" / "nvcc").is_file():
+            return str(home)
+    return None
+
+
+# torch.utils.cpp_extension settles CUDA_HOME once, when it is imported, from
+# the CUDA_HOME or CUDA_PATH variable, else from the nvcc on PATH, else from
+# /usr/local/cuda. Setting the variable before that import is what points
+# every use of it (the include and library paths, the version check, the nvcc
+# that ninja runs) at the pinned toolkit. A CUDA_HOME or CUDA_PATH set by the
+# caller is left alone, which is how to build with another toolkit.
+if not (os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")):
+    _pinned_cuda_home = pinned_cuda_home()
+    if _pinned_cuda_home is not None:
+        os.environ["CUDA_HOME"] = _pinned_cuda_home
+
+from torch.utils.cpp_extension import (  # noqa: E402
     CUDA_HOME,
     BuildExtension,
     CppExtension,
@@ -187,6 +235,80 @@ def compiler_cache() -> str | None:
     return None
 
 
+def check_nvcc_version(nvcc_version: tuple[int, int] | None) -> None:
+    """Say which CUDA toolkit builds the extension, and warn if it is too old.
+
+    torch itself only logs a one-line warning when nvcc's minor version
+    differs from the CUDA torch was built with. That is not enough here:
+    nvcc 13.0 (13.0.88) builds an extension that loads and mostly works, but
+    on a GB10 (sm_121) its float64 superfp GEMMs return wrong values and its
+    fixed-point GEMM under stochastic rounding writes out of bounds, which
+    leaves the CUDA context unusable for the rest of the process. nvcc 13.2
+    builds the same sources correctly. An nvcc older than torch's CUDA
+    therefore gets a banner; the build still goes ahead, since a toolkit
+    chosen on purpose through CUDA_HOME may be the only one there is.
+
+    Args:
+        nvcc_version: nvcc's (major, minor), or None if it could not be read.
+    """
+    found = "unknown" if nvcc_version is None else f"{nvcc_version[0]}.{nvcc_version[1]}"
+    pinned = CUDA_HOME == pinned_cuda_home()
+    print(f"CUDA toolkit: {CUDA_HOME} (nvcc {found}{', pinned with torch' if pinned else ''})")
+    if torch.version.cuda is None or nvcc_version is None:
+        return
+    wanted = tuple(int(v) for v in torch.version.cuda.split(".")[:2])
+    if nvcc_version >= wanted:
+        return
+    want = f"{wanted[0]}.{wanted[1]}"
+    rule = "=" * 78
+    print(
+        f"{rule}\n"
+        f"WARNING: nvcc {found} (CUDA_HOME={CUDA_HOME}) is older than CUDA {want},\n"
+        f"the version this torch was built with. nvcc 13.0 is known to miscompile\n"
+        f"MPTorch's kernels: float64 superfp GEMMs return wrong values, and the\n"
+        f"fixed-point GEMM under stochastic rounding writes out of bounds. Unset\n"
+        f"CUDA_HOME and CUDA_PATH and run `uv sync` to build with the nvcc pinned\n"
+        f"to torch's CUDA (cuda-toolkit[nvcc] in pyproject.toml), or point\n"
+        f"CUDA_HOME at a toolkit of version {want} or later.\n"
+        f"{rule}"
+    )
+
+
+def cudart_link_dir(build_root: Path) -> str | None:
+    """Give the linker a ``libcudart.so`` when the toolkit ships only its SONAME.
+
+    ``CUDAExtension`` links with ``-lcudart`` against ``$CUDA_HOME/lib64``, or
+    ``lib`` when there is no ``lib64``. A system toolkit has the unversioned
+    ``libcudart.so`` there; the pip wheels have only ``libcudart.so.<major>``,
+    which ``-lcudart`` does not find. A symbolic link to it in the build
+    directory, put on the library path, fills the gap without writing into
+    site-packages. The extension still records the SONAME, which is the
+    library torch loads.
+
+    Args:
+        build_root: The ``build`` directory under the repo root.
+
+    Returns:
+        The directory holding the link, or None if the toolkit needs none (or
+        has no versioned library either, in which case the link step reports
+        the missing library itself).
+    """
+    home = Path(CUDA_HOME)
+    if any((home / lib / "libcudart.so").exists() for lib in ("lib64", "lib")):
+        return None
+    versioned = sorted((home / "lib").glob("libcudart.so.[0-9]*"), key=lambda p: len(p.name))
+    if not versioned:
+        return None
+    link_dir = build_root / "cuda-link"
+    link_dir.mkdir(parents=True, exist_ok=True)
+    link = link_dir / "libcudart.so"
+    if link.is_symlink() and link.resolve() == versioned[0].resolve():
+        return str(link_dir)
+    link.unlink(missing_ok=True)
+    link.symlink_to(versioned[0])
+    return str(link_dir)
+
+
 def build_configuration(extension) -> list[str]:
     """List what a build's objects depend on besides their sources and headers.
 
@@ -223,6 +345,7 @@ def build_configuration(extension) -> list[str]:
         f"link flags: {' '.join(extension.extra_link_args)}",
     ]
     if cuda:
+        lines.append(f"cuda home: {CUDA_HOME}")
         lines.append(f"nvcc: {tool_version([os.path.join(CUDA_HOME, 'bin', 'nvcc'), '--version'])}")
         lines.append(f"nvcc flags: {' '.join(flags['nvcc'])}")
     return lines
@@ -639,7 +762,11 @@ def get_extensions():
     # architecture and then adds no -gencode of its own.
     if use_cuda:
         toolkit = re.search(
-            r"release (\d+)\.", tool_version([os.path.join(CUDA_HOME, "bin", "nvcc"), "--version"])
+            r"release (\d+)\.(\d+)",
+            tool_version([os.path.join(CUDA_HOME, "bin", "nvcc"), "--version"]),
+        )
+        check_nvcc_version(
+            None if toolkit is None else (int(toolkit.group(1)), int(toolkit.group(2)))
         )
         if os.getenv("MPTORCH_COMPRESS_FATBIN", "1") != "1":
             print("MPTORCH_COMPRESS_FATBIN=0: device code left at nvcc's default compression.")
@@ -700,6 +827,11 @@ def get_extensions():
         sources += glob(csrc / "cuda" / "inst", "*.cu")
 
     include_dirs = [str(csrc)]
+    library_dirs = []
+    if use_cuda:
+        link_dir = cudart_link_dir(root / "build")
+        if link_dir is not None:
+            library_dirs.append(link_dir)
 
     # The MPS backend, csrc/mps/: the ops on Apple GPU tensors, as Metal
     # kernels. Built on macOS whenever this torch was built with MPS, which
@@ -731,6 +863,7 @@ def get_extensions():
             f"{library_name}._C",
             sources,
             include_dirs=include_dirs,
+            library_dirs=library_dirs,
             extra_compile_args=extra_compile_args,
             extra_link_args=extra_link_args,
             py_limited_api=py_limited_api,
