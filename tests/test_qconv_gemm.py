@@ -1,4 +1,4 @@
-"""The conv ops: a convolution's three passes as gathered GEMMs (R-4).
+"""The conv ops: a convolution's three passes as gathered GEMMs.
 
 ``mptorch/csrc/common/gemm_gather.h`` states what each pass computes: the
 forward and the weight gradient are the GEMM of their mac over the operands
@@ -41,7 +41,8 @@ from mptorch.quant import (
     conv_formats,
 )
 from mptorch.quant.mac import spec_for_mac
-from mptorch.quant.ops import _narrowed, _run_gemm, _run_gemm_mixed
+from mptorch.quant.ops._checks import _narrowed
+from mptorch.quant.ops._spec import _run_gemm, _run_gemm_mixed
 
 from .markers import available_devices, float64_devices, requires_cuda, requires_mps
 
@@ -525,7 +526,7 @@ def _strided_operands(geometry, device, seed=0):
 @pytest.mark.parametrize("device", devices)
 @pytest.mark.parametrize("geometry", list(STRIDED))
 @pytest.mark.parametrize(
-    "mode", [m for m in RoundMode if m is not RoundMode.SR], ids=lambda m: m.name
+    "mode", [m for m in RoundMode if not m.is_stochastic], ids=lambda m: m.name
 )
 def test_strided_igrad_is_the_zero_inserted_sum_under_naive(device, geometry, mode):
     # Leaving out the zeros a stride inserts changes nothing where adding a
@@ -613,7 +614,7 @@ def test_strided_igrad_blocks_count_terms_that_exist(device, geometry, alg, bloc
     # b / stride**nd terms, and more of the sum was done in the outer format;
     # now a block holds b terms, as it does in the other two passes and in a
     # GEMM. Matched block for block -- b here against b * stride**nd there --
-    # the two are as accurate (measured 0.97-0.99 of the zero-inserted error).
+    # the two are as accurate (measured 0.96-0.99 of the zero-inserted error).
     ratio = ACCURACY[geometry][-1]
     mac = SplitMac(B8, BinaryK(10, 5), accumulate_algorithm=alg, block_size=block_size, outer=B12)
     wide = SplitMac(
@@ -679,6 +680,33 @@ def test_tier1_unbatched_input(device):
     assert y.shape == (4, 6, 5)
     y.sum().backward()
     assert x.grad is not None and x.grad.shape == x.shape
+
+
+@pytest.mark.parametrize("device", devices)
+@pytest.mark.parametrize("nd", [1, 2, 3])
+@pytest.mark.parametrize("bias", [True, False])
+def test_tier1_unbatched_input_without_hooks(device, nd, bias):
+    """A layer with no math hooks takes an unbatched input as ``nn.Conv*d``
+    does, backward included: its default gradients run torch's on a batch of
+    one, and equal ``nn.Conv*d``'s word for word."""
+    layer_cls = {1: (QConv1d, nn.Conv1d), 2: (QConv2d, nn.Conv2d), 3: (QConv3d, nn.Conv3d)}[nd]
+    torch.manual_seed(0)
+    ref = layer_cls[1](3, 4, 3, stride=2, padding=1, bias=bias).to(device)
+    q = layer_cls[0](3, 4, 3, stride=2, padding=1, bias=bias, formats=QAffineFormats()).to(device)
+    q.load_state_dict(ref.state_dict())
+    x = torch.randn(3, *([7] * nd), device=device, requires_grad=True)
+    x2 = x.detach().clone().requires_grad_()
+    y, y2 = ref(x), q(x2)
+    assert torch.equal(y, y2)
+    g = torch.randn(y.shape, device=device)
+    y.backward(g)
+    y2.backward(g)
+    assert x.grad is not None and x2.grad is not None
+    assert torch.equal(x.grad, x2.grad)
+    for name, p in ref.named_parameters():
+        got = dict(q.named_parameters())[name].grad
+        assert p.grad is not None and got is not None
+        assert torch.equal(p.grad, got), name
 
 
 @pytest.mark.parametrize("device", devices)

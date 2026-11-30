@@ -26,15 +26,15 @@ from typing import Any
 import pytest
 import torch
 
-from mptorch.number import RoundMode, SaturationMode
+from mptorch.number import RoundMode, SaturationMode, SuperFP
 from mptorch.quant import superfp_quantize
-from tests.markers import available_devices
+from tests.markers import available_devices, float64_devices
 
 # The reference format: 1 sign bit, 3 exponent bits, 2 mantissa bits, 4 normal
 # binades, bias 7. Exponent fields 4 .. 7 are the normal binades, exponents -3
 # .. 0, a grid of 32 codes from 0.125 to 1.75 in steps of 2**e / 4; fields
 # 0 .. 3 hold 16 codes, zero and the fifteen supernormal powers of two 2**-18
-# .. 2**-4 (dev/benchmarks/superfp_values.py lists them).
+# .. 2**-4 (dev/benchmarks/formats/superfp_values.py lists them).
 CFG: dict[str, Any] = {"man_bits": 2, "exp_bits": 3, "normal_binades": 4, "bias": 7}
 SMALLEST_SUPERNORMAL = 2.0**-18  # the lowest supernormal level
 HALF_SMALLEST = 2.0**-19  # the tie between zero and SMALLEST_SUPERNORMAL
@@ -287,6 +287,45 @@ def test_ro_normal_region_zero_man_bits(device):
 
 
 # ---------------------------------------------------------------------------
+# A supernormal region too deep for an `int`. Once its (2^exp_bits -
+# normal_binades) 2^man_bits binades pass 2^31, the cast's params clamp the
+# exponent of its smallest supernormal (superfp_region_cutoffs in
+# cast_superfp.h), and RO, which counts a code's index from there, must not
+# read the clamped value. Both formats have their normal binades at [2^7, 2^9)
+# and an even number of supernormal binades, so the smallest supernormal is
+# 2^c with c = 8 - (that number) even, and 2^e's index e - c + 1 is odd
+# exactly when e is even. An inexact 1.5 * 2^e therefore rounds to 2^e when
+# e is even, and to 2^(e + 1) when e is odd. The clamped value, INT_MIN + 1,
+# is odd, which picked the other neighbour every time.
+DEEP_SUPERNORMAL_CASES = [
+    (1.5, 1.0),
+    (3.0, 4.0),
+    (6.0, 4.0),
+    (12.0, 16.0),
+    (0.75, 1.0),
+    (0.375, 0.25),
+    (1.5 * 2**-100, 2**-100),
+    (1.5 * 2**-101, 2**-100),
+    (2.0, 2.0),  # exact: unchanged
+    (2**-90, 2**-90),
+]
+
+
+@pytest.mark.parametrize("device", available_devices)
+@pytest.mark.parametrize(
+    "man_bits,exp_bits,bias,dtype",
+    [(22, 10, 1015, torch.float32), (51, 4, 7, torch.float64)],
+    ids=["binary32", "binary64"],
+)
+def test_ro_supernormal_index_past_int(device, man_bits, exp_bits, bias, dtype):
+    """RO's supernormal parity in a format whose region cutoff is clamped."""
+    cfg = dict(man_bits=man_bits, exp_bits=exp_bits, normal_binades=2, bias=bias)
+    for value, expected in DEEP_SUPERNORMAL_CASES:
+        assert _quantize(value, RoundMode.RO, device, dtype=dtype, cfg=cfg) == expected, value
+        assert _quantize(-value, RoundMode.RO, device, dtype=dtype, cfg=cfg) == -expected, -value
+
+
+# ---------------------------------------------------------------------------
 # The saturation modes at the overflow boundary, in every rounding mode. Under
 # SAT_NONE the top code of the reference format, 31 (011111), is +Inf, so the
 # largest finite value is 1.5 (code 30); SAT_FINITE keeps the whole top binade
@@ -439,3 +478,158 @@ def test_superfp_stochastic(device):
         **CFG,
     )
     assert abs(q_sr_uf.mean().item() - test_val_uf) < tolerance * SMALLEST_SUPERNORMAL
+
+
+@pytest.mark.parametrize("device", float64_devices)
+@pytest.mark.parametrize(
+    "fmt",
+    [
+        (3, 4, 2, 7, True),
+        (0, 3, 2, 2, True),
+        (4, 4, 1, 10, True),
+        (2, 5, 3, 30, False),
+        (3, 4, 2, 7, False),
+        (1, 3, 2, 3, False),
+        (0, 3, 3, 2, False),
+    ],
+    ids=str,
+)
+@pytest.mark.parametrize("saturation", [SaturationMode.SAT_NONE, SaturationMode.SAT_FINITE])
+def test_max_finite_is_the_top_of_the_range(device, fmt, saturation):
+    """``SuperFP.max_finite`` is a value of the format and the one above it is
+    not, as for binaryK: the binary64 kernel keeps it, and rounds a step of
+    the top binade above it, and anything larger, to infinity in the extended
+    domain and back to ``max_finite`` under ``SAT_FINITE``."""
+    man_bits, exp_bits, normal_binades, bias, is_signed = fmt
+    f = SuperFP(
+        man_bits, exp_bits, normal_binades, bias, is_signed=is_signed, saturation=saturation
+    )
+    top = f.max_finite
+    step = math.ldexp(1.0, math.frexp(top)[1] - 1 - man_bits)
+    x = torch.tensor([top, top + step, 1e300], dtype=torch.float64, device=device)
+    q = superfp_quantize(
+        x,
+        man_bits,
+        exp_bits,
+        normal_binades,
+        bias,
+        is_signed=is_signed,
+        saturation_mode=saturation,
+    ).tolist()
+    above = top if saturation is SaturationMode.SAT_FINITE else math.inf
+    assert q == [top, above, above]
+
+
+def _cfg_code_points(is_signed: bool, saturation: SaturationMode) -> tuple[list[float], float]:
+    """Return the non-negative finite values of ``CFG``'s format, and the value
+    the first reserved code would have had.
+
+    They are decoded from the magnitude codes 0 .. 31 as IEEE P3109 assigns
+    them, independently of the library: code 0 is the zero, codes 1 .. 15 the
+    supernormals ``2**(code - 19)``, and codes 16 .. 31 the normal values
+    ``(1 + m/4) * 2**(field - 7)`` with ``field = code >> 2`` and
+    ``m = code & 3``. An unsigned format's top code is its NaN, and in the
+    extended domain the highest code left is the infinity.
+    """
+
+    def value(code: int) -> float:
+        if code < 16:
+            return 0.0 if code == 0 else 2.0 ** (code - 19)
+        return (1 + (code & 3) / 4) * 2.0 ** ((code >> 2) - 7)
+
+    reserved = (saturation is not SaturationMode.SAT_FINITE) + (not is_signed)
+    first_reserved = 32 - reserved
+    return [value(c) for c in range(first_reserved)], value(first_reserved)
+
+
+@pytest.mark.parametrize("device", available_devices)
+@pytest.mark.parametrize("is_signed", [True, False], ids=["signed", "unsigned"])
+@pytest.mark.parametrize("saturation", [SaturationMode.SAT_NONE, SaturationMode.SAT_FINITE])
+def test_the_code_points_are_p3109s(device, is_signed, saturation):
+    """``CFG`` is E3M2B4, the 6-bit format of the paper that introduced
+    supernormals (Pun et al., IEEE Embedded Systems Letters, 2026), whose
+    Table VI lists its codes: P3109's zero, infinity and NaN, so a signed
+    format's NaN takes the code that would hold -0.0 and an unsigned format's
+    takes the top code. Every value decoded from the codes is a fixed point of
+    every deterministic mode, the casts return no other value, and the value
+    of the first reserved code overflows."""
+    values, first_reserved = _cfg_code_points(is_signed, saturation)
+    fmt = SuperFP(**CFG, is_signed=is_signed, saturation=saturation)
+    assert fmt.max_finite == max(values)
+    if is_signed and saturation is SaturationMode.SAT_NONE:
+        assert (min(values[1:]), max(values)) == (2.0**-18, 1.5)  # Table VI's ends
+
+    def quantize(x: torch.Tensor, mode: RoundMode) -> torch.Tensor:
+        return superfp_quantize(
+            x, **CFG, is_signed=is_signed, rounding_mode=mode, saturation_mode=saturation
+        )
+
+    exact = torch.tensor(values, device=device)
+    dense = torch.cat(
+        [torch.zeros(1), torch.exp2(torch.linspace(-21.0, 1.0, 100_001)), torch.tensor([1e30])]
+    ).to(device)
+    overflow = math.inf if saturation is SaturationMode.SAT_NONE else max(values)
+    allowed = set(values) | {overflow}
+    for mode in ALL_MODES:
+        assert torch.equal(quantize(exact, mode), exact), mode
+        assert set(quantize(dense, mode).tolist()) <= allowed, mode
+        assert quantize(torch.tensor([first_reserved], device=device), mode).item() == overflow
+    assert set(quantize(dense, RoundMode.RNE).tolist()) == allowed
+    assert math.isnan(quantize(torch.tensor([math.nan], device=device), RoundMode.RNE).item())
+
+
+@pytest.mark.parametrize(
+    "fields", [(3, 4, 2, 7), (2, 3, 4, 7), (1, 3, 2, 3), (0, 3, 3, 2), (4, 5, 1, 15)], ids=str
+)
+@pytest.mark.parametrize("is_signed", [True, False], ids=["signed", "unsigned"])
+@pytest.mark.parametrize("saturation", [SaturationMode.SAT_NONE, SaturationMode.SAT_FINITE])
+def test_the_top_codes_are_counted_as_for_binaryK(fields, is_signed, saturation):
+    """A superfp's normal binades are the top binades of the binaryK format
+    with the same fields, and its reserved codes are the same ones, so the
+    two formats have the same largest finite value."""
+    from mptorch.number import BinaryK
+
+    man_bits, exp_bits, normal_binades, bias = fields
+    K = exp_bits + man_bits + int(is_signed)
+    binaryK = BinaryK(K, man_bits + 1, bias=bias, is_signed=is_signed, saturation=saturation)
+    superfp = SuperFP(
+        man_bits, exp_bits, normal_binades, bias, is_signed=is_signed, saturation=saturation
+    )
+    assert superfp.max_finite == binaryK.max_finite
+
+
+@pytest.mark.parametrize(
+    ("fields", "is_signed", "saturation", "owner"),
+    [
+        ((0, 3, 1, 3), True, SaturationMode.SAT_NONE, "its only normal code goes to the infinity"),
+        ((0, 3, 1, 3), False, SaturationMode.SAT_FINITE, "its only normal code goes to the NaN"),
+        ((0, 3, 2, 3), False, SaturationMode.SAT_NONE, "its 2 normal codes all go"),
+        ((1, 3, 1, 3), False, SaturationMode.SAT_NONE, "its 2 normal codes all go"),
+    ],
+    ids=str,
+)
+def test_normal_binades_of_reserved_codes_only_are_refused(fields, is_signed, saturation, owner):
+    """A format whose normal binades have no code left once the infinity and
+    the NaN have theirs is refused, by the class and by the quantizer: its
+    largest finite value would be a supernormal, and the cast saturates only
+    in the normal region."""
+    with pytest.raises(ValueError, match=f"has no finite normal value: {owner}"):
+        SuperFP(*fields, is_signed=is_signed, saturation=saturation)
+    with pytest.raises(ValueError, match="has no finite normal value"):
+        superfp_quantize(torch.ones(1), *fields, is_signed=is_signed, saturation_mode=saturation)
+
+
+def test_the_checks_take_is_signed_before_saturation():
+    """``check_superfp`` and its two twins take ``is_signed`` where
+    ``check_binaryK`` does, after ``bias``, and refuse anything but a ``bool``
+    there, such as a saturation mode passed in the place it used to have."""
+    from mptorch.number import check_superfp, check_superfp_carrier, check_superfp_storage
+
+    sat = SaturationMode.SAT_FINITE
+    with pytest.raises(TypeError, match="is_signed must be a bool"):
+        check_superfp(2, 3, 4, 7, sat)  # ty: ignore[invalid-argument-type]
+    with pytest.raises(TypeError, match="is_signed must be a bool"):
+        check_superfp_carrier(2, 3, 4, 7, sat, carrier=torch.float32)  # ty: ignore[invalid-argument-type]
+    with pytest.raises(TypeError, match="is_signed must be a bool"):
+        check_superfp_storage(2, 3, 4, 7, sat, storage=torch.float16)  # ty: ignore[invalid-argument-type]
+    check_superfp(2, 3, 4, 7, False, SaturationMode.SAT_FINITE)

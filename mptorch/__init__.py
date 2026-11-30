@@ -1,27 +1,32 @@
 """MPTorch: mixed-precision arithmetic simulation for PyTorch.
 
-Importing the package loads the compiled extension ``mptorch._C``, which
-registers the ``torch.ops.mptorch`` operators, and re-exports the number
-formats and modes of :mod:`mptorch.number`. The quantizers, matrix products
-and layers live in :mod:`mptorch.quant`.
+Importing this package loads the compiled ``mptorch._C`` extension, registers
+the ``torch.ops.mptorch`` operators, and re-exports the number formats,
+presets, and rounding modes from :mod:`mptorch.number`. Quantizers,
+differentiable ops, layers, and model instrumentation live in
+:mod:`mptorch.quant`.
 """
 
 import os
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _dist_version
 
 import torch
 
 from . import _C  # type: ignore # noqa: F401
 
-# Pin torch's CUDA architecture list to the GPU that is present, unless the
+# Pin torch's CUDA architecture list to the GPUs that are present, unless the
 # environment already names one. Anything torch compiles later in this process
-# (`torch.utils.cpp_extension.load`, a JIT-built extension) then targets that
-# one architecture instead of torch's default of every architecture it knows,
+# (`torch.utils.cpp_extension.load`, a JIT-built extension) then targets those
+# architectures instead of torch's default of every architecture it knows,
 # which is a large difference in compile time. The extension imported above is
-# prebuilt, so this does not affect it.
-if torch.cuda.is_available():
-    major, minor = torch.cuda.get_device_capability(0)
-    if "TORCH_CUDA_ARCH_LIST" not in os.environ:
-        os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
+# prebuilt, so this does not affect it. Every visible GPU's architecture is
+# named, not GPU 0's alone, or a JIT build could not run on the others of a
+# machine with GPUs of two generations.
+if torch.cuda.is_available() and "TORCH_CUDA_ARCH_LIST" not in os.environ:
+    _archs = {torch.cuda.get_device_capability(i) for i in range(torch.cuda.device_count())}
+    os.environ["TORCH_CUDA_ARCH_LIST"] = ";".join(f"{a}.{b}" for a, b in sorted(_archs))
+    del _archs
 
 from .number import (
     E2M1,
@@ -44,6 +49,7 @@ from .number import (
     FloatFormat,
     FormatRangeWarning,
     Number,
+    Overflow,
     RoundMode,
     SaturationMode,
     ScaleRounding,
@@ -52,11 +58,18 @@ from .number import (
     bfp,
 )
 
-__version__ = "0.4.0"
+# The version is pyproject.toml's, which `uv sync` installs with the package.
+# A source tree imported without being installed (the extension built in place
+# and the directory on sys.path) has no such metadata.
+try:
+    __version__ = _dist_version("mptorch")
+except PackageNotFoundError:
+    __version__ = "0+unknown"
 
 __all__ = [
     "SaturationMode",
     "Domain",
+    "Overflow",
     "SubnormalsMode",
     "RoundMode",
     "AccumulateAlgorithm",

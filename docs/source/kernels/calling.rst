@@ -1,88 +1,99 @@
 Calling the kernels
 ===================
 
-This page lists the entry points to the core routine (:doc:`index`), from the
-value objects that describe an arithmetic to the functions that spell out
-every argument of a kernel. The equations are in :doc:`arithmetic`,
-:doc:`block` and :doc:`convolutions`. This page explains how to request them.
+This page documents the Python entry points to MPTorch's core matrix-product
+routine (:doc:`index`)—from high-level value objects and differentiable
+functions down to the explicit low-level kernel wrappers—along with
+``torch.compile`` / ``torch.export`` behavior and performance notes. See
+:doc:`arithmetic`, :doc:`block`, and :doc:`convolutions` for the mathematical
+equations behind each operation.
 
 Saying which arithmetic
 -----------------------
 
-Four value types describe an arithmetic. All are frozen, so build them once
-and keep them; the library memoizes their resolution.
+Four frozen, hashable dataclasses describe dot-product arithmetic. Construct
+them once and reuse them so MPTorch can cache the resolved kernel calls:
 
-:class:`~mptorch.quant.SplitMac` ``(mul, acc=None, *, rounding=RNE, accumulate_algorithm=NAIVE, carrier=None, block_size=None, outer=None)``
-   ``mul`` and ``acc`` are each a format or a sequence of formats (a palette,
-   :doc:`arithmetic`). ``acc`` can also be ``None``. The two may be of
-   different families (a BinaryK multiply with a SuperFP accumulate, or the
-   reverse) when each holds one format. ``carrier`` is ``None`` (the
-   operands' own), ``torch.float32``
-   (binary32) or ``torch.float64`` (binary64).
-:class:`~mptorch.quant.FusedMac` ``(fma=None, *, rounding=RNE, accumulate_algorithm=NAIVE, carrier=None, block_size=None, outer=None)``
-   ``fma`` is a format, a palette, or ``None``.
+:class:`~mptorch.quant.SplitMac` ``(mul, acc=None, *, rounding=RNE, accumulate_algorithm=NAIVE, carrier=None, block_size=None, outer=None, carrier_rounding=RNE, overflow=SATURATE)``
+   Rounds each product to ``mul`` and each partial sum to ``acc``. Each slot
+   accepts a single format or a :class:`~mptorch.quant.Palette`. Setting
+   ``acc=None`` leaves sums unrounded in the carrier. ``mul`` and ``acc`` may
+   mix ``BinaryK`` and ``SuperFP`` (one format per slot), or both hold
+   ``FixedPoint`` formats for exact-sum fixed-point GEMMs (:doc:`arithmetic`,
+   "Fixed-point macs").
+
+:class:`~mptorch.quant.FusedMac` ``(fma, *, rounding=RNE, accumulate_algorithm=NAIVE, carrier=None, block_size=None, outer=None, carrier_rounding=RNE, overflow=SATURATE)``
+   Rounds each fused multiply-add to ``fma`` (a format, a palette, or ``None``
+   for unrounded carrier FMAs). ``fma`` is required.
+
 :class:`~mptorch.quant.Palette` ``(formats)``
-   Up to eight formats of one family, selected per output element. A plain
-   list works anywhere a ``Palette`` does; the class exists to validate.
-:class:`~mptorch.quant.BlockMac` ``(a, b=None, acc=None, *, fused=False, rounding=RNE, accumulate_algorithm=NAIVE, carrier=None, block_size=None, outer=None, tensor_scale_epilogue=False)``
-   A product of two block-format operands. ``a`` and ``b`` are each a
-   :class:`~mptorch.BlockFormat` or a :class:`~mptorch.quant.BlockQuant`
-   (which specifies the rounding and a tensor scale). ``acc`` is a
-   :class:`~mptorch.BinaryK` or ``None``. The multiply is binary32's own
-   (:doc:`block`). ``tensor_scale_epilogue`` moves the operands' tensor
-   scales out of the loop.
+   Up to eight formats of a single family selected per output element via
+   ``prec_idx``. Plain Python lists/tuples work anywhere a ``Palette`` does;
+   the class validates shared fields up front.
 
-``accumulate_algorithm`` selects how partial products are added to the sum:
-:attr:`~mptorch.AccumulateAlgorithm.NAIVE`, the sequential recurrence, or
-``KAHAN``, ``BLOCK`` or ``TREE`` (:doc:`arithmetic`, "Summing differently").
-``block_size`` applies to ``BLOCK`` and ``TREE``. ``outer`` is the one format
-that they round the total to, of the accumulate format's family (the
-multiply's when ``acc`` is ``None``); ``None`` leaves the total in the
-carrier's precision. A mac with an algorithm other than ``NAIVE``
-holds one format per slot, not a palette.
+:class:`~mptorch.quant.BlockMac` ``(a, b=None, acc=None, *, fused=False, rounding=RNE, accumulate_algorithm=NAIVE, carrier=None, block_size=None, outer=None, tensor_scale_epilogue=False)``
+   Multiplies two block-format operands. ``a`` and ``b`` (defaulting to ``a``)
+   each accept a :class:`~mptorch.BlockFormat` or
+   :class:`~mptorch.quant.BlockQuant`. ``acc`` is a ``BinaryK`` format or
+   ``None``; products always use carrier multiplication (:doc:`block`).
+
+Shared keyword arguments across the macs:
+
+- ``rounding``: a single :class:`~mptorch.RoundMode` shared by every rounding
+  in the mac.
+- ``carrier``: ``None`` (use operands' carrier), ``torch.float32``, or
+  ``torch.float64``.
+- ``accumulate_algorithm``: ``NAIVE`` (default), ``KAHAN``, ``BLOCK``, or
+  ``TREE`` (single format per slot only; see :doc:`arithmetic`).
+- ``block_size`` and ``outer``: block length and outer-sum format for ``BLOCK``
+  and ``TREE`` (``outer`` must match the accumulate format's family, or
+  ``None`` for the carrier).
+- ``carrier_rounding``: ``RoundMode.RNE`` (default) or ``RoundMode.RO`` to
+  eliminate double rounding (not supported on ``BlockMac`` or fixed-point
+  macs).
+- ``overflow``: ``Overflow.SATURATE`` (default) or ``Overflow.WRAP`` for
+  fixed-point macs (which require ``NAIVE``, single formats, and
+  ``carrier_rounding=RoundMode.RNE``).
 
 qmatmul, qmm and qbmm
 ---------------------
 
-:func:`~mptorch.quant.qmatmul` is ``torch.matmul`` in the arithmetic you
-choose, and it is differentiable. Its ``formats`` argument accepts, from the
-least to the most specific:
+:func:`~mptorch.quant.qmatmul` is a differentiable drop-in replacement for
+``torch.matmul``. Its ``formats`` argument accepts five levels of specificity:
 
-- ``None``: plain ``torch.matmul``, for a comparison against float32;
-- a format (``BinaryK(8, 4)``): shorthand for ``SplitMac(f, f)``;
-- a ``SplitMac`` or ``FusedMac``;
-- a :class:`~mptorch.quant.BlockMac` (or a bare
-  :class:`~mptorch.BlockFormat`), which packs both operands in block formats
-  and multiplies them with the block product (`Block products`_, below);
-- a :class:`~mptorch.quant.QMatmulFormats`, which also carries quantizers
-  for the operands and for each gradient (next section).
+- ``None``: plain ``torch.matmul`` (useful as a reference baseline);
+- a bare :class:`~mptorch.BinaryK`, :class:`~mptorch.SuperFP`, or
+  :class:`~mptorch.FixedPoint` format ``f``: shorthand for ``SplitMac(f, f)``;
+- a :class:`~mptorch.quant.SplitMac` or :class:`~mptorch.quant.FusedMac`;
+- a :class:`~mptorch.quant.BlockMac` (or bare :class:`~mptorch.BlockFormat`):
+  packs both operands and runs the block product (`Block products`_);
+- a :class:`~mptorch.quant.QMatmulFormats`: independent operand/gradient
+  quantizers and per-pass arithmetic.
 
-It accepts everything ``torch.matmul`` accepts: matrices, batches of
-matrices, broadcasting between leading dimensions, and 1D operands, which
-are promoted and squeezed back in the same way. Two common shapes need no
-copy:
+``qmatmul`` supports every operand shape ``torch.matmul`` accepts—1D vectors,
+2D matrices, batched matrices, and broadcast leading dimensions—and avoids
+copies in two common cases:
 
-- An operand that is the transpose of a contiguous tensor (``q @ k.mT``)
-  sets the kernel's transpose flag and is not materialized.
-- ``[..., M, K] @ [K, N]`` folds its batch into ``M``, giving one large
-  product instead of a batch of small ones.
+- **Transposed contiguous views** (such as ``q @ k.mT``) set the kernel's
+  transpose flag with no copy.
+- **Batched × unbatched** (``[..., M, K] @ [K, N]``) folds leading dimensions
+  into ``M`` as one large GEMM.
 
-Both are bit-identical to the batched spelling, not merely close. Stochastic
-rounding keys each output element's random stream on its global index, which
-is the same either way.
+Both optimizations are bit-identical to the batched form, including under
+stochastic rounding (since random streams are keyed on global output indices).
 
-The gradients are the usual ones. Each is computed as a GEMM in the
-arithmetic of its own hook (by default, the forward's):
+The backward pass computes the standard matrix-product gradients using each
+pass's own arithmetic hook (defaulting to the forward hook) and reduces over
+any broadcast dimensions:
 
 .. math::
 
    \frac{\partial L}{\partial A} = G\, B^{\top}, \qquad
    \frac{\partial L}{\partial B} = A^{\top} G, \qquad
-   G = \frac{\partial L}{\partial C},
+   G = \frac{\partial L}{\partial C}.
 
-followed by a reduction over any dimensions that the forward pass broadcast.
-:func:`~mptorch.quant.qmm` and :func:`~mptorch.quant.qbmm` are the same
-function with the rank checks of ``torch.mm`` and ``torch.bmm``.
+:func:`~mptorch.quant.qmm` and :func:`~mptorch.quant.qbmm` enforce the stricter
+rank and non-broadcasting checks of ``torch.mm`` and ``torch.bmm``.
 
 .. literalinclude:: ../../snippets/gemm_qmatmul.py
    :language: python
@@ -95,32 +106,34 @@ function with the rank checks of ``torch.mm`` and ``torch.bmm``.
 QMatmulFormats and QMatmul
 --------------------------
 
-:class:`~mptorch.quant.QMatmulFormats` holds everything a quantized matmul
-can vary. Its slots mirror the layer formats of :doc:`/layers`, renamed for
-an operation whose two operands play the same role:
+:class:`~mptorch.quant.QMatmulFormats` configures every quantizer and pass hook
+for a matrix multiplication. Every slot is optional (``None`` means plain
+PyTorch):
 
 ===================  ======================================================================
-slot                 what it does
+Slot                 Role
 ===================  ======================================================================
-``a_quant``          quantizer applied to ``a`` before the product
-``b_quant``          quantizer applied to ``b`` before the product
-``agrad_quant``      quantizer applied to :math:`G` before ``a``'s gradient is computed
-``bgrad_quant``      quantizer applied to :math:`G` before ``b``'s gradient is computed
-``fwd_math``         the forward product, ``(q_a, q_b) -> q_a @ q_b``
-``bwd_agrad_math``   ``a``'s gradient product, ``(q_grad, q_b) -> q_grad @ q_b^T``
-``bwd_bgrad_math``   ``b``'s gradient product, ``(q_grad, q_a) -> q_a^T @ q_grad``
+``a_quant``          Quantizer applied to ``a`` before the product
+``b_quant``          Quantizer applied to ``b`` before the product
+``agrad_quant``      Quantizer applied to :math:`G` before ``a``'s gradient GEMM
+``bgrad_quant``      Quantizer applied to :math:`G` before ``b``'s gradient GEMM
+``fwd_math``         Forward product hook: ``(q_a, q_b) -> q_a @ q_b``
+``bwd_agrad_math``   ``a``-gradient hook: ``(q_grad, q_b) -> q_grad @ q_b^T``
+``bwd_bgrad_math``   ``b``-gradient hook: ``(q_grad, q_a) -> q_a^T @ q_grad``
 ===================  ======================================================================
 
-Every slot is optional, and ``None`` means "plain PyTorch". There is no
-``output_quant``, on purpose: rounding the result is an elementwise step, so
-apply a :class:`~mptorch.quant.Quantizer` after the product.
+There is intentionally no ``output_quant`` slot: apply a
+:class:`~mptorch.quant.Quantizer` after the call when you want to round the
+result. Two optional flags, ``recompute_a`` and ``recompute_b``, choose whether
+to save quantized copies for backward (default ``False``) or recompute
+quantization from the raw operands (:doc:`/layers`, "What a layer keeps for
+backward").
 
-:func:`~mptorch.quant.matmul_formats` builds a ``QMatmulFormats`` with the
-three math hooks set to the arithmetic of a ``SplitMac`` or ``FusedMac``. It
-sets nothing else, so quantizers are added separately.
-:class:`~mptorch.quant.QMatmul` is the module form: an ``nn.Module`` holding
-a ``QMatmulFormats``, so that a quantizer with state is registered in the
-model. A quantized attention head calls two of them:
+:func:`~mptorch.quant.matmul_formats` constructs a ``QMatmulFormats`` with all
+three math hooks populated from a ``SplitMac`` or ``FusedMac``; assign operand
+and gradient quantizers afterward. :class:`~mptorch.quant.QMatmul` wraps a
+``QMatmulFormats`` as an ``nn.Module`` so stateful quantizers register in the
+parent model's ``state_dict``—for example, in an attention head:
 
 .. literalinclude:: ../../snippets/qmatmul_module.py
    :language: python
@@ -133,30 +146,30 @@ model. A quantized attention head calls two of them:
 Palettes: a map per pass, held and reused
 -----------------------------------------
 
-A palette (:doc:`arithmetic`, "Palettes") picks a format per output element
-through an integer map, ``prec_idx``, indexed by *output* element. The three
-passes of a differentiable matmul have three output shapes: ``[M, N]``,
-``[M, K]`` and ``[K, N]``. A palette that has to differentiate therefore
-needs one map per pass, given to ``matmul_formats`` as ``prec_idx``,
-``agrad_prec_idx`` and ``bgrad_prec_idx``. If a pass's map is missing, the
-pass raises when it is reached and names the argument. It does not fall back
-to something unquantized.
+Because a palette map ``prec_idx`` is indexed by output element, a
+differentiable matmul needs separate maps for its three passes: ``[M, N]``
+(``prec_idx``), ``[M, K]`` (``agrad_prec_idx``), and ``[K, N]``
+(``bgrad_prec_idx``), passed to :func:`~mptorch.quant.matmul_formats`. If a
+backward pass runs without its map, it raises an error naming the missing
+argument rather than silently falling back to unquantized math.
 
-Keep the map and reuse it. The bounds check on its values is memoized
-against the tensor you pass, and an ``int32``, contiguous map on the
-operands' device is passed to the kernel unchanged. A map rebuilt on every
-call is re-checked and re-packed on every call.
+For best performance, allocate and reuse your map tensors:
+
+- Pass a contiguous ``int32`` tensor on the operands' device to avoid per-call
+  copies or casts.
+- On GPUs, bounds-checking ``prec_idx`` requires a host sync; MPTorch memoizes
+  the check by tensor identity, so reusing the same tensor checks bounds only
+  once.
 
 Block products
 --------------
 
-:func:`~mptorch.quant.block_matmul` multiplies two packed tensors, the
-:class:`~mptorch.quant.BlockPacked` objects that
-:func:`~mptorch.quant.block_pack` returns. ``a`` is logically
-``[..., M, K]`` and ``b`` is ``[..., K, N]``. Each has its own format, so an
-MXFP4 weight can multiply an MXFP8 activation. This is the block product of
-:doc:`block`. It is bit for bit the flat binaryK product on the decoded
-operands with a binary32 multiply:
+:func:`~mptorch.quant.block_matmul` multiplies two
+:class:`~mptorch.quant.BlockPacked` tensors (logically ``[..., M, K]`` and
+``[..., K, N]``), each in its own block format (e.g., ``MXFP8`` activations ×
+``MXFP4`` weights). An operand packed along its non-reduction dimension is
+automatically read transposed—so a ``[N, K]`` weight enters ``x @ w.T`` via
+:attr:`~mptorch.quant.BlockPacked.mT` with no copy.
 
 .. literalinclude:: ../../snippets/block_gemm.py
    :language: python
@@ -166,51 +179,36 @@ operands with a binary32 multiply:
    :language: text
    :caption: output
 
-Each operand is read along K. An operand packed along its K is the natural
-case: a weight ``[N, K]`` blocked along K is read through
-:attr:`~mptorch.quant.BlockPacked.mT`. An operand packed along its other
-dimension is read transposed.
-
-:class:`~mptorch.quant.BlockMac` is the value spelling.
-:func:`~mptorch.quant.qmatmul` and :class:`~mptorch.quant.QMatmul` accept
-one, and a bare ``BlockFormat`` means ``BlockMac(fmt)``. The forward pass
-packs ``a`` and ``b`` along their K. Each gradient pass packs what it
-multiplies along the dimension it sums over, as :doc:`block` explains.
-:func:`~mptorch.quant.block_matmul_formats` builds the ``QMatmulFormats``,
-with one ``BlockMac`` per pass. An operand whose format has a square tile is
-packed once, in the forward pass, and the gradient passes read that packing
-transposed.
-
-``tensor_scale_epilogue=True`` applies the operands' per-tensor scales to
-the result instead of in the decode (:doc:`block`, "Tensor scales"). It is
-accepted by ``block_matmul``, by a ``BlockMac`` and by the layer factory
-:func:`~mptorch.quant.block_gemm_formats`.
+At the differentiable tier, pass a :class:`~mptorch.quant.BlockMac` (or bare
+:class:`~mptorch.BlockFormat`) to ``qmatmul`` / ``QMatmul``, or build per-pass
+formats with :func:`~mptorch.quant.block_matmul_formats`. Square-tiled operands
+are packed once in the forward pass and reused transposed in backward.
+``tensor_scale_epilogue=True`` moves tensor-scale multiplication out of the
+inner loop (:doc:`block`, "Tensor scales: in the loop or after it").
 
 Convolutions
 ------------
 
-The convolutions have ten operators of their own, ``custom_conv_*``, one
-per matrix-product operator family (two of them for the cross-family
-``SplitMac``). They take the convolution's geometry in
-place of the transpose flags. There are no Python functions for them. A
-``QConv1d``/``2d``/``3d`` reaches them through
-:func:`~mptorch.quant.conv_formats`, which fills the layer's three math
-hooks from a mac, as :func:`~mptorch.quant.matmul_formats` does for a matmul
-(:doc:`/layers`, "Convolutions"). :doc:`convolutions` describes what they
-compute.
+Under the hood, MPTorch registers dedicated ``custom_conv_*`` operators (10
+float mac variants plus 10 round-to-odd twins, and 2 fixed-point variants) that
+accept convolution geometry in place of transpose flags. Rather than exposing
+flat Python wrappers, convolutions are configured via
+:func:`~mptorch.quant.conv_formats`, which populates a ``QAffineFormats`` for
+``QConv1d``/``2d``/``3d`` (:doc:`/layers`, "Convolutions", and
+:doc:`convolutions`).
 
 The schema tier
 ---------------
 
-Below the value vocabulary there are ten functions, one per kernel. Each
-spells out every argument of the kernel's schema and has no autograd:
-``binaryK_matmul``, ``superfp_matmul``, their ``_fma`` variants, the
-``_mixed`` (palette) variants of all four, and the two cross-family split
-macs, ``binaryK_superfp_matmul`` (BinaryK products, SuperFP sums) and
-``superfp_binaryK_matmul``. They are for scripts that need to
-state exactly what the kernel receives. The vocabulary resolves to them: the
-test suite asserts that a ``SplitMac`` and the equivalent flat call produce
-the same resolved kernel arguments.
+Below the value objects sit twelve non-differentiable flat functions—one per
+GEMM kernel schema—for scripts that want every kernel argument spelled out
+explicitly:
+
+- ``binaryK_matmul``, ``superfp_matmul``, and their ``_fma`` twins;
+- ``_mixed`` (palette) variants of those four;
+- cross-family split macs: ``binaryK_superfp_matmul`` and
+  ``superfp_binaryK_matmul``;
+- fixed-point macs: ``fixedpoint_matmul`` and ``fixedpoint_matmul_fma``.
 
 .. literalinclude:: ../../snippets/gemm_raw_ops.py
    :language: python
@@ -220,64 +218,138 @@ the same resolved kernel arguments.
    :language: text
    :caption: output
 
-The ten functions share their conventions:
+Naming conventions for the ten float functions:
 
-- ``mul_*`` and ``acc_*`` give the two formats of a split
-  multiply-accumulate. ``acc_*`` default to the ``mul_*`` values, and
-  ``accumulate_quant=False`` leaves the sum unrounded. In the two
-  cross-family functions the ``acc_*`` widths are the other family's, so
-  they are required, and there is no ``accumulate_quant``.
-- ``fma_*`` gives the one format of a fused step, and ``fma_quant=False``
-  leaves it unrounded.
-- ``trans_a`` and ``trans_b`` transpose the last two dimensions of an
-  operand without copying it.
-- ``*_prng_bits`` set the stochastic bits per format.
-- ``carrier`` chooses the arithmetic, as on a ``SplitMac``.
-- The ``_mixed`` variants take sequences for the width arguments, a scalar
-  for anything the palette shares, and ``prec_idx`` as the third positional
-  argument.
+- ``mul_*`` and ``acc_*`` specify split formats (``acc_*`` widths/sign default
+  to ``mul_*``, except ``acc_bias`` uses P3109's default and ``acc_prng_bits``
+  defaults to 0; ``accumulate_quant=False`` leaves sums in the carrier). In
+  cross-family functions, ``acc_*`` widths are required and
+  ``accumulate_quant`` is omitted.
+- ``fma_*`` specifies the fused format (``fma_quant=False`` leaves FMAs in the
+  carrier).
+- ``trans_a`` / ``trans_b`` transpose the trailing two dimensions with no copy.
+- ``rounding_mode`` applies to the whole call; ``saturation_mode`` and
+  ``subnormals_mode`` (unprefixed) apply to the multiply/fused format, while
+  ``acc_*`` and ``outer_*`` configure the accumulate and outer formats.
+- ``_mixed`` functions take ``prec_idx`` as the third positional argument and
+  accept sequences of widths/biases for palette entries.
+- The six non-palette float functions also accept ``accumulate_algorithm``,
+  ``block_size``, ``outer_*``, ``carrier``, and ``carrier_rounding`` (dispatching
+  to the ``*_accumulated``, ``*_odd``, or ``*_accumulated_odd`` kernel twins as
+  needed).
 
-The six single-format functions also take ``accumulate_algorithm``, its
-``block_size`` and the outer format, spelled ``outer_*`` in the same way as
-the accumulate format. An algorithm other than ``NAIVE`` routes the
-call to the kernel's ``*_accumulated`` twin, which is a separate operator. A
-``NAIVE`` call is therefore exactly the call it was before the other three
-algorithms existed.
+The two fixed-point functions take ``mul_wl``/``mul_fl`` and
+``acc_wl``/``acc_fl`` (or ``fma_wl``/``fma_fl``) with ``*_is_signed``,
+``*_symmetric``, ``*_prng_bits``, ``rounding_mode``, ``overflow``, and
+``carrier``, returning ``float64`` for wide accumulators (:doc:`arithmetic`,
+"Fixed-point macs").
 
-Callers that keep one format across many calls should use the factories or
-``qmatmul`` instead. These functions re-derive the format's defaults on
-every call, which the resolved objects avoid. The convolutions' operators
-have no functions at this tier (`Convolutions`_, above), and the block
-product's function is :func:`~mptorch.quant.block_matmul` itself.
+For repeated calls with the same format, prefer ``qmatmul`` or the factories,
+which cache format resolution instead of recomputing defaults on every call.
+
+torch.compile and torch.export
+------------------------------
+
+Every MPTorch operator provides a ``Meta`` (fake) kernel that runs CPU
+validation and allocates the exact output shape, dtype, and layout without
+computing values or touching RNG state. As a result, the ``meta`` device,
+``FakeTensorMode``, :func:`torch.export.export`, and :func:`torch.compile` all
+work out of the box.
+
+Symbolic shapes (batch sizes, matrix extents, channel counts) stay dynamic in
+compiled graphs and exported programs—except for two integer-argument extents
+that specialize to their traced values: convolution spatial output sizes and
+the length of a block format's packed axis.
+
+.. literalinclude:: ../../snippets/compile_export.py
+   :language: python
+   :caption: docs/snippets/compile_export.py
+
+.. literalinclude:: ../../snippets/compile_export.out
+   :language: text
+   :caption: output
+
+Practical notes when compiling or exporting:
+
+- **Single-graph compilation:** Flat ops and quantized layers compile cleanly
+  with ``fullgraph=True``. All MPTorch operator results match eager execution
+  bit for bit (surrounding PyTorch reductions like bias gradients may differ in
+  the last bits under Inductor, just like plain ``nn.Linear``).
+- **Operator boundaries:** Inductor fuses surrounding PyTorch ops around
+  MPTorch operators, not through them. In practice, quantizer passes add only
+  ~1–3% of GPU time on GPT-2 small.
+- **Exported layers are inference-only:** ``torch.export.export`` inlines each
+  layer's autograd function, leaving raw forward GEMM operators; run exported
+  programs under ``torch.no_grad()``.
+- **Recomputed stochastic operands:** Under ``torch.compile``, layers with
+  stochastic operand quantizers save the quantized copy rather than replaying
+  RNG state in backward, preserving identical values.
+- **Warnings and errors during tracing:** ``FormatRangeWarning`` fires once at
+  trace time. Format ``ValueError`` exceptions also raise during tracing (under
+  ``fullgraph=True`` inside autograd functions, Dynamo wraps the message in its
+  own exception). You can safely filter Dynamo's notice about tracing through
+  ``functools.lru_cache`` on the pure format checks (as shown in the snippet).
+- **Stochastic rounding order:** Operators are tagged
+  ``nondeterministic_seeded`` so Inductor never deduplicates distinct random
+  draws. However, Inductor may still reorder or dead-code-eliminate independent
+  random ops; set ``torch._inductor.config.fallback_random = True`` if you need
+  bit-identical draws with eager execution.
+- **Runtime-only value checks:** Three checks inspect tensor values or memory
+  addresses and therefore run at execution time rather than trace time:
+  ``prec_idx`` bounds, CUDA 16-byte alignment for in-place quantizers, and MPS
+  unsupported-op refusals.
 
 Performance notes
 -----------------
 
-- **Resolve once.** ``SplitMac``/``FusedMac``/``BinaryK``/``SuperFP`` are
-  frozen and hashable, and ``qmatmul`` memoizes the resolution of the
-  ``formats`` it is given. Constructing a new ``SplitMac`` per call still
-  hits the cache. Constructing a ``QMatmulFormats`` per call does not.
-  Keeping a ``QMatmul`` module, or the ``QMatmulFormats`` that a factory
-  returned, costs nothing per call beyond the kernel.
-- **One launch per batch.** A batched call is one kernel launch (one
-  parallel region on the CPU) over the whole batch. On attention-shaped
-  operands it is 2-4x faster than the loop of 2D calls it replaces
-  (``dev/benchmarks/benchmark_qmatmul.py``).
-- **Stochastic rounding is not free.** Each rounding draws from a
-  per-element Philox stream, so a ``RoundMode.SR`` GEMM is slower than a
-  deterministic one.
-- **binary64 is slower on a GPU.** On an RTX 4060 a float64 GEMM took
-  2.7-3.1x the time of the same product computed in binary32 (up to 6x for a
-  stochastic split step). On the CPU the two are within a percent. A float64
-  model whose formats binary32 can carry gets the binary32 speed back as a
-  float32 model. A float32 model with ``carrier=torch.float64`` pays the
-  binary64 time plus the widening and narrowing copies.
-- **Block products and convolutions cost what their matrix products cost.**
-  Decoding a block operand adds 5-18% to the flat product on the decoded
-  operands (:doc:`block`, "How the kernel decodes"). A convolution's
-  gathered loads add a few percent of address arithmetic
-  (:doc:`convolutions`, "What it costs").
-- **The kernels are simulators.** They are written for exactness and
-  flexibility, not for speed, and are orders of magnitude slower than
-  cuBLAS. The Linear layers fold their batch into one GEMM, which is the
-  shape the kernels handle best.
+- **Keep format objects alive:** ``SplitMac``, ``FusedMac``, ``BlockMac``, and
+  format objects are cached by value inside ``qmatmul``. Reusing a ``QMatmul``
+  module or ``QMatmulFormats`` avoids all Python-side dispatch overhead.
+- **Prefer batched launches:** A single batched GEMM launches one kernel across
+  the batch—1.9–2.6× faster than looping over 2D calls for attention shapes on
+  an RTX 4060 (``dev/benchmarks/timing/benchmark_qmatmul.py``).
+- **Stochastic rounding cost:** Per-element Philox RNG streams make stochastic
+  GEMMs slower than deterministic modes.
+- **``binary64`` cost:** On an RTX 4060, ``float64`` GEMMs run ~2.5× slower
+  on average (1.7–5.3× depending on policy). On CPU, directed modes are within
+  ~12%, stochastic modes are 1.4–1.7× slower (two random words per draw), and
+  ``binary32`` ``BinaryK`` ``RNE`` is 11–14× faster due to SIMD vector tiles.
+- **Block products & convolutions:** Block decode adds ~1.07–1.30× overhead on
+  fused macs (and runs 0.40–0.55× *faster* than dense split macs because it
+  skips multiply-format casts). Implicit-GEMM convolutions add only a few
+  percent of address-calculation overhead.
+- **Simulator expectations:** MPTorch kernels prioritize exactness and
+  flexibility over peak throughput and are orders of magnitude slower than
+  cuBLAS. Linear layers fold leading batch dimensions into one GEMM, which is
+  the fastest shape for the kernels.
+
+CPU SIMD vector tiles
+~~~~~~~~~~~~~~~~~~~~~
+
+On x86-64 (AVX-512 / AVX2) and arm64 (NEON), MPTorch accelerates ``binary32``
+``BinaryK`` GEMMs, convolutions, and elementwise quantizers using SIMD vector
+tiles that match the scalar loop bit for bit:
+
+- **``RNE`` vector tiles:** Used for single-format (and palette) ``SplitMac`` /
+  ``FusedMac`` in ``binary32`` with ``NAIVE`` accumulation, signed formats with
+  ``SUBNORMALS``, no ``SAT_PROPAGATE``, precision :math:`2 \le P \le 23`, and
+  range well inside ``binary32`` (at most 7 exponent bits). Runs **6–10×**
+  faster on 1 AVX-512 thread (**8–14×** on 16 threads; 3.4 → 0.41 ns/step on a
+  Ryzen 9 7940HS) and **~4×** faster on an Apple M3 Pro (NEON, 0.65 ns/step).
+  Round-to-odd vector tiles (``carrier_rounding=RoundMode.RO``) run at
+  1.04–1.2× (AVX-512), 1.1–1.25× (AVX2), or 1.3–1.4× (NEON) of the default
+  tile time.
+- **Other deterministic modes (``RNA``, ``RU``, ``RD``, ``RZ``, ``RO``):**
+  Branchless vector tiles accelerate single-format ``BinaryK`` macs with
+  :math:`2 \le P \le 23` (default or odd carrier). At :math:`512^3` on 1 Ryzen
+  thread, split-step times drop from 11.6 → 1.5 ns (``RZ``), 10.0 → 2.1 ns
+  (``RU``/``RD``), and 3.4–3.8 → 1.0 ns (``RNA``/``RO``)—3.4–9.3× faster on 16
+  threads.
+- **Elementwise ``binaryK_quantize``:** Vectorized in every deterministic mode
+  for ``float32`` tensors (0.22–1.0 ns/element on 1 Ryzen thread; memory-copy
+  speed on 16 threads).
+- **Small outputs and override:** Tiles with very few outputs (<4 under ``RNE``
+  or <8 under other modes; 4 / 40 on arm64) skip vectorization to avoid lane
+  waste. Stochastic rounding, ``SuperFP``, and non-``NAIVE`` algorithms use the
+  scalar loop. Set ``MPTORCH_CPU_SIMD=0`` before importing ``mptorch`` to
+  disable CPU SIMD entirely.

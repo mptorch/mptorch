@@ -57,7 +57,7 @@ from .markers import available_devices, has_float64, requires_mps
 
 # Every backend; test_mps_is_the_cpu holds MPS to the CPU kernel's words.
 devices = available_devices
-DETERMINISTIC = [m for m in RoundMode if m is not RoundMode.SR]
+DETERMINISTIC = [m for m in RoundMode if not m.is_stochastic]
 SQ_NVFP4 = dataclasses.replace(NVFP4, block_rows=16)
 SQ_FOS = dataclasses.replace(SQ_NVFP4, scale_rounding=ScaleRounding.FOUR_OVER_SIX_MSE)
 SQ_MXFP8 = dataclasses.replace(MXFP8_E4M3, block_rows=32)
@@ -113,7 +113,7 @@ PAIRS = {
         SQ_FOS,
         dataclasses.replace(NVFP4, scale_rounding=ScaleRounding.FOUR_OVER_SIX_ABS_MAX),
     ),
-    # block floating point (phase K, step 2): fixed-point elements against
+    # block floating point (``bfp``): fixed-point elements against
     # float ones, and with a cast scale, square-tiled
     "nvfp4_bfp8": (NVFP4, bfp(8, 16)),
     "bfp8_mxfp8": (bfp(8, 32), MXFP8_E4M3),
@@ -208,7 +208,7 @@ def test_tensor_scale_epilogue(device, mode, fused, pair):
     alpha = _alpha(pa, pb)
     assert alpha != 1.0
     assert torch.equal(got, unit * alpha)
-    if mode is not RoundMode.SR:
+    if not mode.is_stochastic:
         assert torch.equal(got, _flat(_unit(pa), _unit(pb), mode, fused, acc) * alpha)
 
 
@@ -456,7 +456,7 @@ def test_validation(device):
 
 def test_raw_op_refuses_non_uint8_and_grad():
     pa, pb = _ops(4, 64, 4, MXFP8_E4M3, MXFP8_E4M3, "cpu")
-    from mptorch.quant.block import _block_gemm_spec, _format_args
+    from mptorch.quant.ops.block import _block_gemm_spec, _format_args
 
     spec = _block_gemm_spec(None, False, RoundMode.RNE, AccumulateAlgorithm.NAIVE, None, None, None)
     args = (

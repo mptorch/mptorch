@@ -11,14 +11,15 @@ setup.py passes ``-ffp-contract=off`` together with ``-DMPTORCH_FAST_CAST=1``
 and ``FLT_EVAL_METHOD == 0`` holds (mptorch/csrc/common/bit_helper.h states
 the contract). And ``cast_superfp_rne_fast`` is spelled twice, once for each
 backend: the device's form was slower than the integer path on a host, so
-the host has a form of its own (dev/gemm_roadmap.md, C5b).
+the host has a form of its own since f9a6aa9: the integer path's shape with
+the fast path's arithmetic.
 
 So for one format and one rounding mode the two backends can be running
 different code: binaryK RNE is the same float path on both, superfp RNE is
 the float path in two different spellings, and the directed modes take the
 integer path on both. All are meant to be the same function of the input,
 and this file is what says so. The exhaustive proof is
-dev/benchmarks/gemm_cast_{float,superfp,sr}_arith.cu, which compare every one
+dev/benchmarks/sweeps/gemm_cast_{float,superfp,sr}_arith.cu, which compare every one
 of the 2^32 float inputs against a reference and build for the host as well
 as the device, but that runs in minutes rather than in a test suite, and it
 compares a path against its own build. This compares the two builds against
@@ -49,7 +50,7 @@ from tests.markers import requires_cuda
 
 # Every rounding mode but SR, which draws its own randomness and is compared
 # against a reference per backend in tests/test_sr_rng.py.
-DETERMINISTIC = [rm for rm in RoundMode if rm is not RoundMode.SR]
+DETERMINISTIC = [rm for rm in RoundMode if not rm.is_stochastic]
 
 # 100_003 is prime, so no backend's vector width divides it and the scalar
 # tail runs on both, the same argument tests/test_quantize_dispatch.py makes.

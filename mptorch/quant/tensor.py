@@ -16,28 +16,15 @@ binary32 otherwise.
 
 import math
 from dataclasses import KW_ONLY, dataclass, field
-from fractions import Fraction
 from functools import lru_cache
 
 import torch
 
-from mptorch.number import (
-    _BINARY64,
-    BinaryK,
-    BlockFormat,
-    FixedPoint,
-    RoundMode,
-    SuperFP,
-    _binaryK_extent,
-    _binaryK_label,
-    _minifloat,
-    _superfp_extent,
-    _superfp_label,
-)
+from mptorch.number import BinaryK, BlockFormat, FixedPoint, RoundMode, SuperFP
 
-from .block import _amax
 from .mac import Quant
-from .ops import _NARROW_STORAGE, _call_carrier, _checked_carrier, _narrowed
+from .ops._checks import _NARROW_STORAGE, _call_carrier, _checked_carrier, _narrowed
+from .ops.block import _amax
 
 __all__ = ["TensorQuant", "max_finite"]
 
@@ -66,36 +53,11 @@ def max_finite(fmt: BinaryK | SuperFP | FixedPoint) -> float:
     """
     if isinstance(fmt, FixedPoint):
         return fmt.max_value
-    if isinstance(fmt, SuperFP):
-        label = _superfp_label(fmt.man_bits, fmt.exp_bits, fmt.normal_binades, fmt.bias)
-        ext = _superfp_extent(
-            label,
-            fmt.man_bits,
-            fmt.exp_bits,
-            fmt.normal_binades,
-            fmt.bias,
-            fmt.saturation,
-            _BINARY64,
-        )
-    elif isinstance(fmt, BinaryK):
-        mf = _minifloat(fmt)
-        label = _binaryK_label(fmt.K, fmt.P, mf.bias, fmt.is_signed, fmt.subnormals)
-        ext = _binaryK_extent(
-            label,
-            mf.man_bits,
-            mf.exp_bits,
-            mf.bias,
-            fmt.is_signed,
-            fmt.saturation,
-            fmt.subnormals,
-            _BINARY64,
-        )
-    else:
-        raise TypeError(
-            f"max_finite takes a BinaryK, a SuperFP or a FixedPoint, got {type(fmt).__name__}"
-        )
-    top = Fraction((1 << ext.man_bits) + ext.top_code) * Fraction(2) ** (ext.top_exp - ext.man_bits)
-    return float(top)
+    if isinstance(fmt, BinaryK | SuperFP):
+        return fmt.max_finite
+    raise TypeError(
+        f"max_finite takes a BinaryK, a SuperFP or a FixedPoint, got {type(fmt).__name__}"
+    )
 
 
 def _finite_amax(x: torch.Tensor) -> float:

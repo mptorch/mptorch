@@ -1,7 +1,7 @@
 """An independent reference for the block formats (``mptorch.BlockFormat``).
 
 Written from the OCP Microscaling Formats (MX) v1.0 specification, NVIDIA's
-description of NVFP4, SuperFP's definition (``dev/benchmarks/superfp_values.py``
+description of NVFP4, SuperFP's definition (``dev/benchmarks/formats/superfp_values.py``
 enumerates it from its code points), FixedPoint's integer definition (a code
 ``c`` is ``c * 2**-fl``; the kernels run it as a binaryK layout, this does not)
 and each element format's value set, and
@@ -10,9 +10,11 @@ layout are each spelled out again, in numpy, from their definitions. The
 rounding is a search of the element's sorted value set, where the kernels run
 the binaryK cast and a clamp; the scale is the OCP formula on the block's
 largest magnitude; the layout is a Python integer the codes are OR-ed into.
-A reference that shared the kernels' rules would share their bugs (the
-roadmap's lesson on T5 and T8), which is why this one is built from the
-definitions and the value sets instead.
+A reference that shared the kernels' rules would share their bugs: twice,
+below a ``NORMALS`` or ``EXTENDED_NORMALS`` floor, the exhaustive cast sweeps
+agreed with a reference that spelled the kernels' own rule while both were
+wrong, once in every rounding mode and once under SR. That is why this one is
+built from the definitions and the value sets instead.
 
 float64 is exact for everything MX computes here (every value is a dyadic
 rational well inside its range); NVFP4's tensor-scaled arithmetic is what the
@@ -47,7 +49,7 @@ class Layout:
     with the zero's. A ``FixedPoint`` has no exponent field: its magnitude
     code ``c`` is the integer ``c`` times its step, ``2^-fl``."""
 
-    def __init__(self, f: "BinaryK | SuperFP | FixedPoint"):
+    def __init__(self, f: BinaryK | SuperFP | FixedPoint):
         self.signed = f.is_signed
         self.fl = None  # FixedPoint only
         if isinstance(f, FixedPoint):
@@ -471,7 +473,7 @@ def reference(
     last and its leading dimensions folded (numpy integer arrays), and the
     decoded values as a tensor of ``x``'s shape in the carrier's dtype.
     """
-    assert mode is not RoundMode.SR
+    assert not mode.is_stochastic
     xs = x.detach().cpu().double().numpy()
     axis = axis % xs.ndim
     moved = np.moveaxis(xs, axis, -1)

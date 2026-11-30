@@ -30,7 +30,7 @@ from mptorch import (
     SuperFP,
 )
 from mptorch.quant import QAffineFormats, QConv2d, Quant, TensorQuant, max_finite
-from mptorch.quant.ops import _narrowed
+from mptorch.quant.ops._checks import _narrowed
 from mptorch.quant.tensor import _mul_pow2, _scale_exponent
 from tests.markers import available_devices, float64_devices
 
@@ -305,7 +305,7 @@ def test_float64_carrier(device, dtype):
     out = TensorQuant(fmt, carrier=torch.float64)(x)
     assert out.dtype is dtype
     _assert_same_words(out, _narrowed(TensorQuant(fmt)(x.double()), dtype))
-    with pytest.raises(ValueError, match="binary64 holds"):
+    with pytest.raises(ValueError, match="binary64 can hold"):
         TensorQuant(fmt)(x)
 
 

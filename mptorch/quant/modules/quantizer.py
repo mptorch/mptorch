@@ -1,18 +1,18 @@
-"""Straight-through quantization: one format applied forward, another backward.
+"""Straight-through quantization with separate forward pass and backward pass formats.
 
-The elementwise quantize ops (``binaryK_quantize``, ``superfp_quantize``,
-``fixedpoint_quantize``) are not differentiable and do not pretend to be:
-rounding to a coarse format has a derivative of zero almost everywhere, so a
-gradient through it is a modelling choice, not a fact about the op. This module
-is where that choice is made explicit, and it is the reason those ops raise on
-a ``requires_grad`` operand rather than silently dropping the gradient.
+The elementwise quantize ops (``binaryK_quantize``, ``superfp_quantize``, and
+``fixedpoint_quantize``) are not differentiable and do not pretend to be.
+Rounding to a coarse format has zero derivative almost everywhere, so any
+gradient rule is a modeling choice rather than a property of the op. Making
+that choice explicit here lets the raw ops reject tensors requiring gradients
+instead of silently dropping them.
 
-The estimator is the standard one: the forward rounds, the backward passes the
-gradient through, optionally rounded to a *different* format. That asymmetry is
-the point (QAT typically wants a narrow forward format and a wider gradient
-format), and it is why this is a module wrapping two quantizers rather than a
-straight-through kernel registered on the op, which could only ever express the
-symmetric case.
+This module implements the straight-through estimator: the forward pass rounds
+its input, and the backward pass passes the gradient through unchanged or
+rounds it to a *different* format. That asymmetry is essential for QAT, which
+commonly pairs a narrow forward pass format with a wider backward pass format.
+Wrapping two quantizers in an ``nn.Module`` expresses this cleanly, unlike a
+single op-level gradient hook.
 """
 
 from collections.abc import Callable
@@ -22,49 +22,51 @@ from torch import nn
 
 from mptorch.number import Number
 
+from .._opaque import _opaque_backward
 from ..mac import Quant
 
 
 class _StraightThrough(torch.autograd.Function):
     """The straight-through estimator as an autograd Function.
 
-    ``forward`` applies ``forward_quant`` (or nothing) to ``x``; ``backward``
-    applies ``backward_quant`` (or nothing) to the incoming gradient and
-    passes it through unchanged otherwise. The two quantizers are not tensors
-    and get no gradient, hence the two ``None``.
+    ``forward`` applies ``forward_quant`` to ``x``, and ``backward`` applies
+    ``backward_quant`` to the incoming gradient; a ``None`` quantizer passes
+    its tensor through unchanged. The two quantizers are not tensors and get
+    no gradient, hence the two ``None`` that ``backward`` returns.
     """
 
     @staticmethod
     def forward(ctx, x, forward_quant, backward_quant):
-        ctx.backward_quant = backward_quant
-        return forward_quant(x) if forward_quant else x
+        # hidden from torch function modes, as in CustomArithLinear
+        with torch._C.DisableTorchFunction():
+            ctx.backward_quant = backward_quant
+            return forward_quant(x) if forward_quant else x
 
     @staticmethod
     def backward(ctx, *grad_outputs):
-        grad = grad_outputs[0]
-        q = ctx.backward_quant
-        return (q(grad) if q else grad), None, None
+        with _opaque_backward():  # as in forward, except under compile (_opaque.py)
+            grad = grad_outputs[0]
+            q = ctx.backward_quant
+            return (q(grad) if q else grad), None, None
 
 
 class Quantizer(nn.Module):
-    """Quantize in the forward pass, quantize (or pass through) in the backward.
+    """Quantize in the forward pass, and quantize or pass through in the backward pass.
 
-    This is the module form of the straight-through estimator. The output is
-    ``forward_quant(x)``, and the gradient that reaches ``x`` is
-    ``backward_quant(grad)``. A direction whose quantizer is ``None`` is left
-    alone. Because it is an ``nn.Module``, it can sit in any ``*_quant`` slot
-    of a ``QAffineFormats`` or ``QMatmulFormats`` and is registered with the
-    parent model. That matters as soon as the quantizer carries state of its
-    own.
+    This module implements the straight-through estimator. The output is
+    ``forward_quant(x)``, and the gradient reaching ``x`` is
+    ``backward_quant(grad)``. A pass whose quantizer is ``None`` is left
+    unchanged. Because ``Quantizer`` subclasses ``nn.Module``, it can sit in
+    any ``*_quant`` slot of ``QAffineFormats`` or ``QMatmulFormats``. Any
+    stateful quantizers it wraps are registered with the parent model.
 
     Args:
-        forward_quant (Number or Callable, optional): the forward pass's
-            quantizer. A format is wrapped in a :class:`mptorch.quant.Quant`
-            with round-to-nearest-even. Any ``Tensor -> Tensor`` callable is
-            used as it is. ``None`` leaves the forward pass alone. Default:
-            ``None``
-        backward_quant (Number or Callable, optional): the backward's
-            quantizer, in the same forms. Default: ``None``
+        forward_quant: Forward pass quantizer. A :class:`mptorch.Number` format
+            is wrapped in a :class:`mptorch.quant.Quant` using round-to-nearest
+            ties-to-even. Any ``Tensor -> Tensor`` callable is used as given.
+            ``None`` leaves the forward pass unchanged. Default: ``None``
+        backward_quant: Backward pass quantizer, accepting the same forms as
+            ``forward_quant``. Default: ``None``
 
     Shape:
         - Input: any shape.
@@ -75,7 +77,7 @@ class Quantizer(nn.Module):
         >>> import torch
         >>> from mptorch import BinaryK
         >>> from mptorch.quant import QAffineFormats, Quantizer
-        >>> act = Quantizer(BinaryK(8, 4), BinaryK(8, 5))   # narrow fwd, wider bwd
+        >>> act = Quantizer(BinaryK(8, 4), BinaryK(8, 5))   # narrow forward, wider backward
         >>> x = torch.tensor([0.3], requires_grad=True)
         >>> y = act(x)
         >>> y
@@ -100,7 +102,6 @@ class Quantizer(nn.Module):
             Quant(backward_quant) if isinstance(backward_quant, Number) else backward_quant
         )
 
-    # nn.Module declares forward as a writable Callable attribute, which ty
-    # reads a method override as narrowing; every direct subclass does this.
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Round ``x`` with ``forward_quant``; its gradient is rounded with ``backward_quant``."""
         return _StraightThrough.apply(x, self.forward_quant, self.backward_quant)

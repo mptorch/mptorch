@@ -39,10 +39,10 @@ from mptorch.quant import (
     superfp_matmul_fma_mixed,
     superfp_matmul_mixed,
 )
-from mptorch.quant.ops import _narrowed
+from mptorch.quant.ops._checks import _narrowed
 from tests.markers import available_devices, float64_devices
 
-DETERMINISTIC = [rm for rm in RoundMode if rm != RoundMode.SR]
+DETERMINISTIC = [rm for rm in RoundMode if not rm.is_stochastic]
 
 
 def _gemm_calls(a, b, prec_idx, rounding_mode=RoundMode.RNE, prng_bits=0, carrier=None):
@@ -250,7 +250,7 @@ def test_binary64_carrier_is_the_widened_float64_gemm(device, op, dtype, roundin
     a = torch.randn(M, K, generator=gen).to(device, dtype)
     b = torch.randn(N, K, generator=gen).to(device, dtype)
     pidx = torch.randint(0, 2, (M, N), dtype=torch.int32, generator=gen).to(device)
-    pb = 12 if rounding_mode is RoundMode.SR else 0
+    pb = 12 if rounding_mode.is_stochastic else 0
 
     torch.manual_seed(5)
     got = _gemm_calls(a, b, pidx, rounding_mode, pb, carrier=torch.float64)[op]()
@@ -259,7 +259,7 @@ def test_binary64_carrier_is_the_widened_float64_gemm(device, op, dtype, roundin
 
     assert got.dtype == dtype
     assert torch.equal(got, _narrowed(want, dtype))
-    if rounding_mode is RoundMode.SR:
+    if rounding_mode.is_stochastic:
         torch.manual_seed(5)
         assert not torch.equal(_gemm_calls(a, b, pidx, rounding_mode, pb)[op](), got)
 
@@ -373,8 +373,8 @@ def _reference(fused, a, b, prec_idx, mul, acc, rm, *, quant=True):
 
     A split step is ``Q_acc(acc + Q_mul(a * b))`` in float64, which torch's
     elementwise ``*`` and ``+`` are; a fused step is ``Q_acc(fma(a, b, acc))``,
-    which Python 3.12 has no function for, so it is the correctly-rounded
-    conversion of the exact Fraction sum. Each palette slot is computed over
+    here the correctly-rounded conversion of the exact Fraction sum, which
+    shares nothing with ``math.fma``. Each palette slot is computed over
     the whole output and the slot the map names is kept.
     """
     a = a.cpu()
@@ -653,6 +653,30 @@ def test_mixed_prec_idx_rechecked_after_in_place_edit(device):
     # and back again: the repaired map has to be accepted, not stay poisoned
     pidx.fill_(1)
     binaryK_matmul_mixed(a, b, pidx, **kw)
+
+
+@pytest.mark.parametrize("device", available_devices)
+def test_mixed_prec_idx_rechecked_with_many_maps_in_rotation(device):
+    """
+    A model with a map per layer cycles through many maps, each kept in the
+    memo and refreshed on every hit: an in-place edit still invalidates the
+    edited map's entry, and only that one, wherever it sits in the order.
+    """
+    M, K, N = 5, 4, 6
+    a = torch.randn(M, K, device=device)
+    b = torch.randn(N, K, device=device)
+    kw: dict[str, Any] = dict(trans_b=True, mul_K=[8, 8], mul_P=[4, 3])
+    maps = [torch.randint(0, 2, (1, N), dtype=torch.int32, device=device) for _ in range(12)]
+    want = [binaryK_matmul_mixed(a, b, m, **kw) for m in maps]
+    for _ in range(2):  # every call after the first is served by the memo
+        for m, w in zip(maps, want, strict=True):
+            assert torch.equal(binaryK_matmul_mixed(a, b, m, **kw), w)
+
+    maps[5].fill_(7)
+    with pytest.raises(RuntimeError):
+        binaryK_matmul_mixed(a, b, maps[5], **kw)
+    for i in (4, 6, 11):  # the others stay valid
+        assert torch.equal(binaryK_matmul_mixed(a, b, maps[i], **kw), want[i])
 
 
 @pytest.mark.parametrize("device", available_devices)

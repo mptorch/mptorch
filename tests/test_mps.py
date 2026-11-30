@@ -41,6 +41,7 @@ from mptorch import (
     AccumulateAlgorithm,
     BinaryK,
     BlockFormat,
+    FixedPoint,
     ScaleRounding,
     SuperFP,
     bfp,
@@ -48,7 +49,9 @@ from mptorch import (
 from mptorch.number import RoundMode, SaturationMode, SubnormalsMode
 from mptorch.quant import (
     FusedMac,
+    PWLTable,
     QLinear,
+    Quant,
     SplitMac,
     binaryK_gemm_formats,
     binaryK_quantize,
@@ -74,7 +77,7 @@ from mptorch.quant.ops import (
     superfp_matmul_fma_mixed,
     superfp_matmul_mixed,
 )
-from tests.markers import requires_mps
+from tests.markers import HAS_ODD_ACCUMULATED, requires_mps, requires_odd, requires_odd_accumulated
 
 pytestmark = requires_mps
 
@@ -160,7 +163,7 @@ BINARYK = [
 SUPERFP = [
     (3, 4, 1, 7, True, SaturationMode.SAT_NONE),
     (2, 5, 2, 15, True, SaturationMode.SAT_FINITE),
-    (0, 4, 1, 7, True, SaturationMode.SAT_NONE),
+    (0, 4, 2, 7, True, SaturationMode.SAT_NONE),
     (4, 3, 1, 3, False, SaturationMode.SAT_PROPAGATE),
     (9, 3, 1, 3, True, SaturationMode.SAT_NONE),
     (3, 4, 1, 7, True, SaturationMode.SAT_FINITE_EXTENDED),
@@ -635,17 +638,23 @@ CONV_MACS = {
     "binaryK_fma": lambda rm, **kw: FusedMac(_CB12, rounding=rm, **kw),
     "superfp": lambda rm, **kw: SplitMac(_CS8, _CS12, rounding=rm, **kw),
     "superfp_fma": lambda rm, **kw: FusedMac(_CS12, rounding=rm, **kw),
-    "binaryK_mixed": lambda rm: SplitMac(
-        [_CB8, BinaryK(8, 5, prng_bits=8)], [_CB12, BinaryK(12, 8, prng_bits=8)], rounding=rm
+    "binaryK_mixed": lambda rm, **kw: SplitMac(
+        [_CB8, BinaryK(8, 5, prng_bits=8)],
+        [_CB12, BinaryK(12, 8, prng_bits=8)],
+        rounding=rm,
+        **kw,
     ),
-    "binaryK_fma_mixed": lambda rm: FusedMac([_CB12, BinaryK(10, 6, prng_bits=8)], rounding=rm),
-    "superfp_mixed": lambda rm: SplitMac(
+    "binaryK_fma_mixed": lambda rm, **kw: FusedMac(
+        [_CB12, BinaryK(10, 6, prng_bits=8)], rounding=rm, **kw
+    ),
+    "superfp_mixed": lambda rm, **kw: SplitMac(
         [_CS8, SuperFP(2, 4, 8, 7, prng_bits=8)],
         [_CS12, SuperFP(4, 5, 16, 15, prng_bits=8)],
         rounding=rm,
+        **kw,
     ),
-    "superfp_fma_mixed": lambda rm: FusedMac(
-        [_CS12, SuperFP(4, 5, 16, 15, prng_bits=8)], rounding=rm
+    "superfp_fma_mixed": lambda rm, **kw: FusedMac(
+        [_CS12, SuperFP(4, 5, 16, 15, prng_bits=8)], rounding=rm, **kw
     ),
     "binaryK_superfp": lambda rm, **kw: SplitMac(_CB8, _CS12, rounding=rm, **kw),
     "superfp_binaryK": lambda rm, **kw: SplitMac(_CS8, _CB12, rounding=rm, **kw),
@@ -768,7 +777,7 @@ BLOCK_FORMATS = {
     "fos_16x16_mae": dataclasses.replace(_SQ_NVFP4, scale_rounding=ScaleRounding.FOUR_OVER_SIX_MAE),
     "sfp4_elem": BlockFormat(SuperFP(1, 2, 1, 1), E8M0, 32),
     "sfp_scale": BlockFormat(MXFP4_E2M1.elem, SuperFP(3, 4, 2, 7), 16),
-    # block floating point (phase K, step 2): fixed-point elements, 8-bit and
+    # block floating point (``bfp``): fixed-point elements, 8-bit and
     # 12-bit codes (the latter spanning bytes), and one under a 2D tile
     "bfp8": bfp(8, 32),
     "bfp12": bfp(12, 16),
@@ -1043,3 +1052,420 @@ def test_block_gemm_products_flush():
     got = block_matmul(pa.to("mps"), pb.to("mps"), acc=acc, rounding=RoundMode.RU).cpu()
     assert ref.item() == 2.0**-10  # binary8p4's smallest subnormal
     assert got.item() == 0.0
+
+
+# --------------------------------------------------------------------------
+# The odd carrier step (carrier_rounding=RoundMode.RO)
+# --------------------------------------------------------------------------
+#
+# Every odd op is the default op's kernel with its Args wrapped
+# (common/carrier_odd.h), and on the GPU its carrier operations are
+# common/carrier_odd_metal.h's: binary32 error-free transforms on operands a
+# word test admits, every other input rescaled on the word first, and the
+# operations no format rounds next (an unquantized sum, KAHAN's identity
+# differences, a fold with no outer format) flush-proof nearest ones. So an
+# odd op's result is the CPU's word for word, NaN payloads aside, including
+# where the default op's arithmetic flushes (the last test).
+
+RO = RoundMode.RO
+
+
+@requires_odd
+@pytest.mark.parametrize("rounding_mode", MODES, ids=lambda m: m.name)
+@pytest.mark.parametrize("op", list(GEMMS))
+def test_odd_gemm_every_mode(op, rounding_mode):
+    """N's four GEMMs and X's four palettes."""
+    a, b, prec = _operands(37, 70, 29)
+    ref, got = _on_both(
+        lambda x, y, p: GEMMS[op](x, y, p, rounding_mode, carrier_rounding=RO), a, b, prec
+    )
+    _assert_same_words(ref, got)
+
+
+@requires_odd
+@pytest.mark.parametrize("rounding_mode", [RoundMode.RU, RoundMode.SR], ids=lambda m: m.name)
+@pytest.mark.parametrize("op", ["binaryK", "superfp", "binaryK_mixed", "superfp_mixed"])
+def test_odd_gemm_unquantized_sum(op, rounding_mode):
+    """accumulate_quant=False: only the product is odd, and the sum is the
+    carrier's nearest add (on the GPU, flush-proof)."""
+    a, b, prec = _operands(19, 41, 23)
+    ref, got = _on_both(
+        lambda x, y, p: GEMMS[op](
+            x, y, p, rounding_mode, accumulate_quant=False, carrier_rounding=RO
+        ),
+        a,
+        b,
+        prec,
+    )
+    _assert_same_words(ref, got)
+
+
+@requires_odd
+@pytest.mark.parametrize("rounding_mode", [RoundMode.RU, RoundMode.SR], ids=lambda m: m.name)
+@pytest.mark.parametrize(
+    "shapes",
+    [
+        ((17, 33), (33, 15)),  # partial tiles, a partial last K-step
+        ((1, 48), (48, 1)),  # three whole K-steps into one element
+        ((5, 13, 7), (5, 7, 9)),  # batched
+        ((3, 17, 33), (33, 18)),  # a shared weight
+        ((3, 0), (0, 4)),  # K = 0
+    ],
+    ids=str,
+)
+@pytest.mark.parametrize("trans", [(False, False), (True, True)], ids=str)
+def test_odd_gemm_shapes(shapes, trans, rounding_mode):
+    sa, sb = shapes
+    ta, tb = trans
+    g = torch.Generator().manual_seed(3)
+    a = torch.randn(*sa, generator=g)
+    b = torch.randn(*sb, generator=g)
+    if ta:
+        a = a.transpose(-1, -2).contiguous()
+    if tb:
+        b = b.transpose(-1, -2).contiguous()
+    ref, got = _on_both(
+        lambda x, y: binaryK_matmul(
+            x, y, trans_a=ta, trans_b=tb, rounding_mode=rounding_mode, carrier_rounding=RO, **_B
+        ),
+        a,
+        b,
+    )
+    _assert_same_words(ref, got)
+
+
+@requires_odd
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
+@pytest.mark.parametrize("op", ["binaryK", "superfp_fma", "binaryK_mixed"])
+def test_odd_gemm_narrow_dtypes(op, dtype):
+    a, b, prec = _operands(21, 33, 17, dtype)
+    ref, got = _on_both(
+        lambda x, y, p: GEMMS[op](x, y, p, RoundMode.RD, carrier_rounding=RO), a, b, prec
+    )
+    _assert_same_words(ref, got)
+
+
+@requires_odd
+@pytest.mark.parametrize("layout", ["rows", "batched", "on_cpu"])
+def test_odd_gemm_palette_maps(layout):
+    g = torch.Generator().manual_seed(3)
+    a = torch.randn(4, 11, 19, generator=g)
+    b = torch.randn(19, 13, generator=g)
+    p = {
+        "rows": torch.randint(0, 3, (11, 1), generator=g, dtype=torch.int32),
+        "batched": torch.randint(0, 3, (4, 11, 13), generator=g, dtype=torch.int32),
+        "on_cpu": torch.randint(0, 3, (11, 13), generator=g, dtype=torch.int32),
+    }[layout]
+    kw: dict[str, Any] = dict(rounding_mode=RoundMode.SR, carrier_rounding=RO, **_BM)
+    torch.manual_seed(5)
+    ref = binaryK_matmul_mixed(a, b, p, **kw)
+    torch.manual_seed(5)
+    got = binaryK_matmul_mixed(
+        a.to("mps"), b.to("mps"), p if layout == "on_cpu" else p.to("mps"), **kw
+    )
+    _assert_same_words(ref, got)
+
+
+@requires_odd
+def test_odd_gemm_special_operands():
+    """Infinities, NaNs and products past the top: the primitives' cold path
+    answers them from the words, as IEEE and the CPU do."""
+    a, b, _ = _operands(9, 17, 11)
+    a[0, 3] = math.inf
+    a[1, 5] = -math.inf
+    a[2].view(torch.int32)[7] = 0x7FC01234
+    b[4, 2] = 1e30
+    b[6] = -3e38
+    for op in ["binaryK", "binaryK_fma", "superfp", "superfp_fma"]:
+        ref, got = _on_both(
+            lambda x, y, op=op: GEMMS[op](x, y, None, RoundMode.RU, carrier_rounding=RO), a, b
+        )
+        _assert_same_words(ref, got, nan_payloads=False)
+        assert ref.isnan().any()
+
+
+@requires_odd
+@pytest.mark.parametrize("rounding_mode", MODES, ids=lambda m: m.name)
+@pytest.mark.parametrize("op", ["binaryK_superfp", "superfp_binaryK"])
+def test_odd_cross_family_gemm_every_mode(op, rounding_mode):
+    fn, _ = ACC_GEMMS[op]
+    a, b, _ = _operands(37, 70, 29)
+    ref, got = _on_both(lambda x, y: fn(x, y, rounding_mode, carrier_rounding=RO), a, b)
+    _assert_same_words(ref, got)
+
+
+@requires_odd_accumulated
+@pytest.mark.parametrize(
+    "rounding_mode", [RoundMode.RNE, RoundMode.RU, RoundMode.RO, RoundMode.SR], ids=lambda m: m.name
+)
+@pytest.mark.parametrize("acc", list(ACCUMULATIONS))
+@pytest.mark.parametrize("op", list(ACC_GEMMS))
+def test_odd_accumulated_gemm(op, acc, rounding_mode):
+    """Y's six ops under KAHAN, BLOCK and TREE, the outer format's folds
+    included."""
+    fn, outer = ACC_GEMMS[op]
+    kw = dict(ACCUMULATIONS[acc])
+    if kw["accumulate_algorithm"] is TREE and "fma" in op:
+        pytest.skip("TREE sums products pairwise; a fused mac has none")
+    if kw["accumulate_algorithm"] is not KAHAN:
+        kw.update(outer)
+    a, b, _ = _operands(37, 70, 29)
+    ref, got = _on_both(lambda x, y: fn(x, y, rounding_mode, carrier_rounding=RO, **kw), a, b)
+    _assert_same_words(ref, got)
+
+
+@requires_odd_accumulated
+@pytest.mark.parametrize("acc", ["kahan", "block4", "tree8"])
+@pytest.mark.parametrize("op", ["binaryK", "superfp"])
+def test_odd_accumulated_unquantized(op, acc):
+    """Over an identity adder the algorithms' sums and KAHAN's differences
+    stay the carrier's nearest operations, and with no outer format so do
+    BLOCK's and TREE's folds: on the GPU each is flush-proof."""
+    fn, _ = ACC_GEMMS[op]
+    a, b, _ = _operands(37, 70, 29)
+    ref, got = _on_both(
+        lambda x, y: fn(
+            x, y, RoundMode.RU, accumulate_quant=False, carrier_rounding=RO, **ACCUMULATIONS[acc]
+        ),
+        a,
+        b,
+    )
+    _assert_same_words(ref, got)
+
+
+def _odd_conv_check(op, geometry, rounding_mode, **kw):
+    mac = CONV_MACS[op](rounding_mode, carrier_rounding=RO, **kw)
+    palette = "mixed" in op
+    for ref, got in zip(
+        _conv_passes(mac, geometry, "cpu", palette),
+        _conv_passes(mac, geometry, "mps", palette),
+        strict=True,
+    ):
+        assert torch.equal(got.view(torch.int32), ref.view(torch.int32))
+
+
+@requires_odd
+@pytest.mark.parametrize("geometry", list(CONV_GEOMETRIES))
+@pytest.mark.parametrize("op", list(CONV_MACS))
+def test_odd_conv_passes(op, geometry):
+    """X's ten odd conv ops, every pass, over every geometry, under RU."""
+    _odd_conv_check(op, geometry, RoundMode.RU)
+
+
+@requires_odd
+@pytest.mark.parametrize("rounding_mode", [RoundMode.RNE, RoundMode.SR], ids=lambda m: m.name)
+@pytest.mark.parametrize("op", list(CONV_MACS))
+def test_odd_conv_modes(op, rounding_mode):
+    _odd_conv_check(op, "2d", rounding_mode)
+
+
+@requires_odd_accumulated
+@pytest.mark.parametrize("rounding_mode", [RoundMode.RU, RoundMode.SR], ids=lambda m: m.name)
+@pytest.mark.parametrize("acc", ["kahan", "block4", "tree8"])
+@pytest.mark.parametrize("op", ["binaryK", "superfp_fma", "binaryK_superfp"])
+def test_odd_conv_accumulated(op, acc, rounding_mode):
+    kw = dict(ACCUMULATIONS[acc])
+    if kw["accumulate_algorithm"] is TREE and "fma" in op:
+        pytest.skip("TREE sums products pairwise; a fused mac has none")
+    _odd_conv_check(op, "2d", rounding_mode, **kw)
+
+
+@requires_odd
+def test_the_odd_step_does_not_flush():
+    """The inverse of test_subnormal_products_flush: where the default op's
+    arithmetic flushes a binary32 subnormal, the odd step's does not, and the
+    GPU gives the CPU's words.
+
+    A product of 2^-140 is a subnormal, which the odd product keeps and the
+    multiply format's cast (handed it as formed, not times 1) rounds up to
+    binary8p4's smallest value under RU; a fused step's is the same. A
+    subnormal operand times a large one is a normal product. And an
+    unquantized sum (accumulate_quant=False) of two format values 2^-137
+    apart is that subnormal difference, exact: plain, and under KAHAN in a
+    build with MPTORCH_ODD_ACCUMULATED=1, the only one that has the odd
+    step's KAHAN kernels."""
+    tiny = torch.full((1, 1), 2.0**-70)
+    for fn in (
+        lambda x, y: binaryK_matmul(
+            x, y, mul_K=8, mul_P=4, rounding_mode=RoundMode.RU, carrier_rounding=RO
+        ),
+        lambda x, y: binaryK_matmul_fma(
+            x, y, fma_K=8, fma_P=4, rounding_mode=RoundMode.RU, carrier_rounding=RO
+        ),
+    ):
+        ref, got = _on_both(fn, tiny, tiny)
+        assert ref.item() == 2.0**-10
+        _assert_same_words(ref, got)
+
+    sub = torch.tensor([[2.0**-140, -(2.0**-145)]])
+    big = torch.tensor([[2.0**100], [3.0 * 2.0**110]])
+    ref, got = _on_both(
+        lambda x, y: binaryK_matmul(x, y, mul_K=16, mul_P=8, rounding_mode=RoundMode.RD,
+                                    carrier_rounding=RO),
+        sub,
+        big,
+    )  # fmt: skip
+    assert ref.item() != 0.0
+    _assert_same_words(ref, got)
+
+    # A NORMALS floor at 2^-126 and 12 bits of precision hold both terms.
+    fmt: dict[str, Any] = dict(
+        mul_K=16, mul_P=12, mul_bias=127, subnormals_mode=SubnormalsMode.NORMALS,
+        accumulate_quant=False, rounding_mode=RoundMode.RNE, carrier_rounding=RO,
+    )  # fmt: skip
+    a = torch.tensor([[2.0**-126 * (1 + 2.0**-11), -(2.0**-126)]])
+    one = torch.ones(2, 1)
+    algorithms: list[dict[str, Any]] = [{}]
+    if HAS_ODD_ACCUMULATED:
+        algorithms.append(dict(accumulate_algorithm=KAHAN))
+    for extra in algorithms:
+        ref, got = _on_both(lambda x, y, extra=extra: binaryK_matmul(x, y, **fmt, **extra), a, one)
+        assert ref.item() == 2.0**-137
+        _assert_same_words(ref, got)
+    # the default op's sum is the GPU's flushed one
+    default: dict[str, Any] = dict(fmt, carrier_rounding=RoundMode.RNE)
+    ref, got = _on_both(lambda x, y: binaryK_matmul(x, y, **default), a, one)
+    assert ref.item() == 2.0**-137 and got.item() == 0.0
+
+
+# --------------------------------------------------------------------------
+# The fused pointwise and table ops
+# --------------------------------------------------------------------------
+
+# A NaN step is any NaN, as the docs state the fused ops: the GPU's float
+# unit hands a NaN operand's step out as its canonical NaN, where the CPU's
+# keeps the payload, as CUDA's arithmetic does (_assert_same_words).
+#
+# Formats whose values reach binary32's subnormals, so that a step whose
+# result is one shows in the cast: binaryK with its subnormal step at 2^-130,
+# a superfp whose supernormal floor is 2^-126, a fixed point of step 2^-125,
+# and a wide binaryK whose last bits are near binary32's.
+_POINTWISE_FORMATS = {
+    "binaryK-12-5-bias127": BinaryK(12, 5, bias=127, prng_bits=6),
+    "superfp-3-4-1-bias22": SuperFP(3, 4, 1, 22, prng_bits=6),
+    "fixedpoint-8-125": FixedPoint(8, 125, prng_bits=6),
+    "binaryK-28-20": BinaryK(28, 20, prng_bits=3),
+}
+
+
+def _pointwise_operands() -> tuple[torch.Tensor, torch.Tensor]:
+    """Operand pairs whose sums, differences, products, quotients and roots
+    land among binary32's subnormals and near 2^-126 as well as elsewhere:
+    subnormals of both signs against values near 1, near 2^-126 and large;
+    values near 2^-126 against each other (their differences are
+    subnormal); random words; and the specials."""
+    g = torch.Generator().manual_seed(5)
+    sub = _subnormal_words()
+    n = sub.numel()
+    near = torch.ldexp(1 + torch.rand(n, generator=g), torch.randint(-128, -122, (n,), generator=g))
+    near = near * torch.where(torch.rand(n, generator=g) < 0.5, -1.0, 1.0)
+    scale = torch.ldexp(torch.ones(n), torch.randint(-30, 30, (n,), generator=g))
+    wide = torch.randn(n, generator=g) * scale
+    words = _words(torch.float32)[: 2 * n]
+    a = torch.cat([sub, near, near, wide, words[:n]])
+    b = torch.cat([wide, wide, near.flip(0), sub, words[n:]])
+    return a, b
+
+
+@requires_odd
+@pytest.mark.parametrize("rounding_mode", MODES, ids=lambda m: m.name)
+@pytest.mark.parametrize("carrier_rounding", [RoundMode.RNE, RoundMode.RO], ids=lambda m: m.name)
+@pytest.mark.parametrize("fmt", list(_POINTWISE_FORMATS))
+def test_pointwise_ops_on_subnormals(fmt, carrier_rounding, rounding_mode):
+    """Every op of the fused pointwise ops (common/pointwise.h's codes: a + b,
+    a - b, a * b, a / b, sqrt(a), y - a, y / a), its step to nearest and
+    rounded to odd, on subnormal-heavy operands: the step goes through
+    bit_helper.h's exact spellings or carrier_odd_metal.h's primitives, which
+    the GPU's flush does not reach, so every word is the CPU's."""
+    spec = Quant(_POINTWISE_FORMATS[fmt], rounding_mode)._spec
+    assert spec is not None
+    family = spec.name.removesuffix("_quantize")
+    op = getattr(torch.ops.mptorch, f"{family}_pointwise").default
+    a, b = _pointwise_operands()
+    cr = carrier_rounding.value
+    for code in range(7):
+        if code == 4:  # sqrt
+            fn = lambda x, y, code=code: op(x.abs(), None, None, code, cr, *spec.args)  # noqa: E731
+        elif code in (5, 6):  # a number first
+            fn = lambda x, y, code=code: op(x, None, 2.0**-130, code, cr, *spec.args)  # noqa: E731
+        else:
+            fn = lambda x, y, code=code: op(x, y, None, code, cr, *spec.args)  # noqa: E731
+        ref, got = _on_both(fn, a, b)
+        _assert_same_words(ref, got, nan_payloads=False)
+
+
+@pytest.mark.parametrize(
+    "rounding_mode", [RoundMode.RNE, RoundMode.RD, RoundMode.SR], ids=lambda m: m.name
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
+def test_pointwise_ops_on_every_16_bit_word(dtype, rounding_mode):
+    """Every word of the 16-bit dtypes as the first operand, against a
+    spread of second operands, for each op: the loads and stores are the
+    quantizers'."""
+    spec = Quant(_POINTWISE_FORMATS["binaryK-28-20"], rounding_mode)._spec
+    assert spec is not None
+    op = torch.ops.mptorch.binaryK_pointwise.default
+    a = _words(dtype)
+    b = a[torch.randperm(a.numel(), generator=torch.Generator().manual_seed(6))]
+    for code in range(7):
+        y, number = (None, None) if code == 4 else ((None, 0.37) if code in (5, 6) else (b, None))
+        fn = lambda x, y=y, code=code, number=number: op(  # noqa: E731
+            x, None if y is None else y.to(x.device), number, code, 0, *spec.args
+        )
+        ref, got = _on_both(fn, a)
+        _assert_same_words(ref, got, nan_payloads=False)
+
+
+# Tables whose tails meet subnormal inputs: clamped at 0 (a negative
+# subnormal is below the range), relu tails from a tiny positive end (a
+# positive subnormal is below it, and its relu is itself), extended, and the
+# 1/sqrt table, whose reduction reads the exponent field.
+_POINTWISE_TABLES = {
+    "clamp-at-0": (PWLTable(0.0, 2.0, (0.0, 1.0, 0.5, 2.0), tails="clamp"), 1),
+    "relu-from-2^-120": (PWLTable(2.0**-120, 1.0, (0.0, 0.25, 1.0), tails=torch.relu), 2),
+    "extend": (PWLTable(-1.0, 1.0, (0.0, 2.0**-127, -(2.0**-126), 1.0)), 0),
+    "rsqrt": (PWLTable.rsqrt(16), 0),
+}
+
+
+@pytest.mark.parametrize("rounding_mode", MODES, ids=lambda m: m.name)
+@pytest.mark.parametrize("table", list(_POINTWISE_TABLES))
+@pytest.mark.parametrize("fmt", list(_POINTWISE_FORMATS))
+def test_pwl_ops_on_subnormals(fmt, table, rounding_mode):
+    """The fused table ops on subnormal-heavy inputs: the range and relu
+    tests compare on the words on Metal (common/pointwise.h's metal_less),
+    since the GPU's compare would read a subnormal as zero."""
+    spec = Quant(_POINTWISE_FORMATS[fmt], rounding_mode)._spec
+    assert spec is not None
+    family = spec.name.removesuffix("_quantize")
+    op = getattr(torch.ops.mptorch, f"{family}_pwl").default
+    t, tails = _POINTWISE_TABLES[table]
+    a, _ = _pointwise_operands()
+    if table == "rsqrt":
+        a = a.abs()
+    ref, got = _on_both(
+        lambda x: op(x, t._entries(x.device, torch.float32), t.lo, t.hi, tails, table == "rsqrt",
+                     *spec.args),
+        a,
+    )  # fmt: skip
+    _assert_same_words(ref, got, nan_payloads=False)
+
+
+def test_pointwise_ops_strided_and_broadcast():
+    """A transposed operand, a broadcast one, and a geometry the host copies
+    (more than six dimensions after merging), on both backends."""
+    spec = Quant(_POINTWISE_FORMATS["binaryK-12-5-bias127"], RoundMode.SR)._spec
+    assert spec is not None
+    op = torch.ops.mptorch.binaryK_pointwise.default
+    g = torch.Generator().manual_seed(8)
+    x = torch.randn(40, 30, generator=g)
+    y = torch.randn(30, generator=g)
+    w = torch.randn(*([2] * 8), generator=g)
+    v = torch.randn(*([2, 1] * 4), generator=g)
+    for fn, tensors in [
+        (lambda p, q: op(p.t(), q.t(), None, 0, 0, *spec.args), (x, x)),
+        (lambda p, q: op(p, q, None, 3, 0, *spec.args), (x, y)),
+        (lambda p, q: op(p, q, None, 2, 0, *spec.args), (w, v)),
+    ]:
+        ref, got = _on_both(fn, *tensors)
+        _assert_same_words(ref, got, nan_payloads=False)

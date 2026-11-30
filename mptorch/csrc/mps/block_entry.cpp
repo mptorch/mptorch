@@ -1,30 +1,34 @@
 // The MPS entry points of the elementwise block ops: block_pack,
-// block_unpack, block_quant and block_quant_ (common/block_decode.h has the
-// format; mptorch/quant/block.py the Python side). The block GEMM's is
-// custom_matmul_block_entry.cpp.
+// block_unpack, block_quant, block_quant_ and block_project
+// (common/block_decode.h defines the format, common/block_project.h states
+// block_project, mptorch/quant/ops/block.py is the Python side). The block
+// GEMM's entry point is in custom_matmul_block_entry.cpp.
 //
-// Each observes what its CPU twin (cpu/block_kernel.cpp) does, in the same
-// order and with the same checks (common/block_host.h), so an MPS call
-// raises what a CPU call raises: the descriptor is validated for binary32,
-// the outputs are allocated, an empty tensor returns before the SR seed is
-// drawn, and the seed is drawn from the CPU generator as the CPU kernel
-// draws it. MPS has no float64 tensors, so block_unpack refuses a float64
-// result by name.
+// Each does what its CPU twin (cpu/block_kernel.cpp) does, in the same order
+// and with the same checks (common/block_host.h), so an MPS call raises what
+// a CPU call raises: the descriptor is validated for binary32, the outputs
+// are allocated, an empty tensor returns before the SR seed is drawn, and
+// the seed is drawn from the CPU generator as the CPU kernel draws it. MPS
+// has no float64 tensors, so block_unpack refuses a float64 result by name.
 //
-// The kernels are block.metal's, compiled per instantiation: the storage
-// dtype, the rounding mode, whether the call quantizes or packs, whether the
-// scale rule is Four Over Six, and the casts the pack runs, written out as
-// literals by block_cast_source below so that their constants fold. The
-// layout (BlockFormatParams, which holds the extents as well as the format)
-// is bound as a buffer, byte for byte as the host builds it; gemm.metal
+// The kernels are block.metal's, compiled per instantiation. The
+// instantiation's lines name the storage dtype, the rounding mode, whether
+// the call quantizes or packs, whether the scale rule is Four Over Six, and
+// the casts the pack runs, which block_cast_source below writes out as
+// literals so that their constants are known at compile time. The layout
+// (BlockFormatParams, which holds the extents as well as the format) is
+// bound as a buffer, byte for byte as the host builds it; gemm.metal
 // asserts its size and offsets on the GPU side.
 
+#include "../common/stochastic_host.h"
 #include "../common/block_host.h"
+#include "../common/block_project_host.h"
 #include "../cpu/utils.h" // draw_cpu_seed
 #include "../quant_ops.h"
 #include "launch_params.h"
 #include "metal_runtime.h"
 #include <ATen/ops/empty_like.h>
+#include <ATen/ops/zeros.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -37,7 +41,7 @@ using namespace mptorch::block;
 namespace
 {
 
-  // A binary32 value as a Metal literal that is exactly it: its word.
+  // A binary32 value as a Metal literal that is exactly that value: its word.
   std::string word_literal(float v)
   {
     uint32_t w;
@@ -51,9 +55,9 @@ namespace
   std::string i(int64_t v) { return std::to_string(v); }
 
   // The Metal definition of `mpt_block_cast()`: block_decode.h's
-  // make_block_cast, with each cast built on the device by the function
-  // the host builds it with, from the descriptor's widths, and the scale
-  // rule's three constants copied from the host's, word for word.
+  // make_block_cast, with each cast built on the device by the same
+  // function the host builds it with, from the descriptor's widths, and the
+  // scale rule's three constants copied bit-for-bit from the host's.
   std::string block_cast_source(const Fmt &f, double elem_max)
   {
     static_assert(sizeof(BlockCastT<float>) == 324, "write every BlockCastT field in block_cast_source");
@@ -67,7 +71,8 @@ namespace
     if (host.elem_family == static_cast<int>(BlockFamily::SUPERFP))
       s += "    c.elem_sfp = make_superfp_params<float>(" + i(at(BlockFmtField::ELEM_MAN_BITS)) + ", " +
            i(at(BlockFmtField::ELEM_EXP_BITS)) + ", " + i(at(BlockFmtField::ELEM_NORMAL_BINADES)) + ", " +
-           i(at(BlockFmtField::ELEM_BIAS)) + ", SaturationMode::SAT_FINITE);\n";
+           i(at(BlockFmtField::ELEM_BIAS)) + ", " + b(host.elem_signed) +
+           ", SaturationMode::SAT_FINITE);\n";
     else
       s += "    c.elem_bk = make_binaryK_params<float>(" + i(at(BlockFmtField::ELEM_MAN_BITS)) + ", " +
            i(at(BlockFmtField::ELEM_EXP_BITS)) + ", " + i(at(BlockFmtField::ELEM_BIAS)) + ", " +
@@ -79,7 +84,8 @@ namespace
       if (host.scale_family == static_cast<int>(BlockFamily::SUPERFP))
         s += "    c.scale_sfp = make_superfp_params<float>(" + i(at(BlockFmtField::SCALE_MAN_BITS)) + ", " +
              i(at(BlockFmtField::SCALE_EXP_BITS)) + ", " + i(at(BlockFmtField::SCALE_NORMAL_BINADES)) + ", " +
-             i(at(BlockFmtField::SCALE_BIAS)) + ", SaturationMode::SAT_FINITE);\n";
+             i(at(BlockFmtField::SCALE_BIAS)) + ", " + b(at(BlockFmtField::SCALE_SIGNED) != 0) +
+             ", SaturationMode::SAT_FINITE);\n";
       else
         s += "    c.scale_bk = make_binaryK_params<float>(" + i(at(BlockFmtField::SCALE_MAN_BITS)) + ", " +
              i(at(BlockFmtField::SCALE_EXP_BITS)) + ", " + i(at(BlockFmtField::SCALE_BIAS)) + ", " +
@@ -94,11 +100,11 @@ namespace
     return s + "    return c;\n}\n";
   }
 
-  // The BlockFormatParams binding: the host's struct, byte for byte.
+  // BlockFormatParams is bound as the host's struct, byte for byte.
   static_assert(sizeof(BlockFormatParams) == 184, "BlockFormatParams must have one layout on the host and the GPU");
 
-  // The CPU's draw, for the CPU's draw order: an SR call draws one seed,
-  // and only once it has elements to round.
+  // The SR seed, drawn as the CPU draws it and at the same point: one seed
+  // per SR call, and only once the call has elements to round.
   uint64_t seed_for(int64_t round_mode)
   {
     return static_cast<RoundMode>(round_mode) == RoundMode::SR ? draw_cpu_seed() : 0;
@@ -111,11 +117,11 @@ namespace
                                        "tensor");
   }
 
-  // Launches the pack over x's tiles: codes into data and scales (`o`
-  // null), or decoded values into o, which is x itself in place. Each tile
-  // gets one thread (mpt_block_pack) when the call has at least 256 tiles
-  // per element of a tile, and one threadgroup otherwise
-  // (mpt_block_pack_tile, 64 elements a thread, from one simdgroup to
+  // Launches the pack over x's tiles: codes into data and scales (when `o`
+  // is null), or decoded values into o, which is x itself in place. Each
+  // tile gets one thread (mpt_block_pack) when the call has at least 256
+  // tiles per element of a tile, and one threadgroup otherwise
+  // (mpt_block_pack_tile, 64 elements a thread, from one simdgroup up to
   // BLOCK_TILE_THREADS threads). One thread runs its tile in series, so the
   // GPU needs many tiles to hide the latency; given them, it is the cheaper
   // kernel, with no barrier and no idle thread. On an M3 Pro, over 256^2 to
@@ -158,8 +164,8 @@ namespace
         "\n#define MPT_FOS " +
         (is_four_over_six(static_cast<int32_t>(f[static_cast<int>(BlockFmtField::SCALE_ROUNDING)])) ? "1" : "0") +
         "\n#define MPT_TILE " + (grouped ? "1" : "0") + "\n" + block_cast_source(f, elem_max);
-    // The buffers block.metal does not use on this path are bound to x, as
-    // are a scale-free format's empty scales.
+    // The buffers block.metal does not read on this path are bound to x, as
+    // is the scales buffer of a format without scales.
     const Tensor &scales_or_x = !quant && scales->numel() != 0 ? *scales : x;
     const std::vector<mptorch_mps::KernelArg> args{x, quant ? *o : x, quant ? x : *data, scales_or_x,
                                                    mptorch_mps::KernelArg::params(p),
@@ -181,7 +187,10 @@ namespace
     TORCH_CHECK(mptorch::is_round_mode(round_mode), op, ": ", round_mode, " is not a RoundMode");
     const BlockExtents e = block_extents(x, op);
     block_dtype(x.scalar_type(), op);
-    const Fmt f = checked_block_fmt(fmt, elem_max, scale_max, tensor_scale, op, false);
+    Fmt f = checked_block_fmt(fmt, elem_max, scale_max, tensor_scale, op, false);
+    // SR_B and SR_C run as SR, with the variant in the element's prng_bits.
+    mptorch::sr_canonical_fmt(f, static_cast<int>(mptorch::block::BlockFmtField::ELEM_PRNG_BITS),
+                              round_mode, op);
     if (x.numel() == 0)
       return;
     const BlockFormatParams p = block_params<float>(f, elem_max, scale_max, tensor_scale, e.cols, e.rows);
@@ -197,7 +206,10 @@ std::tuple<Tensor, Tensor> block_pack_mps(Tensor x, c10::IntArrayRef fmt, double
   TORCH_CHECK(mptorch::is_round_mode(round_mode), op, ": ", round_mode, " is not a RoundMode");
   const BlockExtents e = block_extents(x, op);
   block_dtype(x.scalar_type(), op);
-  const Fmt f = checked_block_fmt(fmt, elem_max, scale_max, tensor_scale, op, false);
+  Fmt f = checked_block_fmt(fmt, elem_max, scale_max, tensor_scale, op, false);
+  // SR_B and SR_C run as SR, with the variant in the element's prng_bits.
+  mptorch::sr_canonical_fmt(f, static_cast<int>(mptorch::block::BlockFmtField::ELEM_PRNG_BITS),
+                            round_mode, op);
   const BlockFormatParams p = block_params<float>(f, elem_max, scale_max, tensor_scale, e.cols, e.rows);
   Tensor data = at::empty(block_sizes(e, e.rows, p.row_bytes), x.options().dtype(at::kByte));
   Tensor scales = at::empty(block_sizes(e, p.row_tiles, p.scale_cols), x.options().dtype(at::kByte));
@@ -228,8 +240,8 @@ Tensor block_unpack_mps(Tensor data, Tensor scales, int64_t cols, c10::IntArrayR
   const std::string tail = std::string("using mpt_storage_t = ") + mptorch_mps::metal_storage_type(dtype, op) +
                            ";\n#define MPT_UNPACK 1\n";
   constexpr uint32_t threads = 256;
-  // An unquantized scale-free format still binds a scales buffer; its
-  // tensor may be empty, and then the data stands in for it (never read).
+  // A format without scales still binds a scales buffer; when its tensor is
+  // empty, the data is bound in its place (and never read).
   mptorch_mps::launch_groups(mptorch_mps::KernelSource::BlockUnpack, tail,
                              {d, s.numel() != 0 ? s : d, o, mptorch_mps::KernelArg::params(p),
                               mptorch_mps::KernelArg::params(L)},
@@ -240,18 +252,63 @@ Tensor block_unpack_mps(Tensor data, Tensor scales, int64_t cols, c10::IntArrayR
 Tensor block_quantize_mps(Tensor x, c10::IntArrayRef fmt, double elem_max, double scale_max, double tensor_scale,
                           int64_t round_mode)
 {
-  // A result laid out as x is, as on the CPU.
+  // The result is laid out as x is, as on the CPU.
   Tensor o = at::empty_like(x);
   quantize_into(x, o, fmt, elem_max, scale_max, tensor_scale, round_mode, "block_quant");
   return o;
 }
 
-Tensor &block_quantize_mps_(Tensor &x, c10::IntArrayRef fmt, double elem_max, double scale_max,
-                            double tensor_scale, int64_t round_mode)
+void block_quantize_mps_(Tensor &x, c10::IntArrayRef fmt, double elem_max, double scale_max,
+                         double tensor_scale, int64_t round_mode)
 {
   TORCH_CHECK(x.is_non_overlapping_and_dense(), "block_quant_ writes its argument in place and "
               "needs a tensor whose elements do not overlap, got strides ", x.strides(),
               " for sizes ", x.sizes(), ": use block_quant, which writes a new tensor");
   quantize_into(x, x, fmt, elem_max, scale_max, tensor_scale, round_mode, "block_quant_");
-  return x;
+}
+
+Tensor block_project_mps(Tensor x, Tensor scales, c10::IntArrayRef fmt, double elem_max, double scale_max,
+                         double tensor_scale, int64_t round_mode)
+{
+  constexpr const char *op = "block_project";
+  bool wide = false;
+  const Fmt f = check_block_project(x, scales, fmt, elem_max, scale_max, tensor_scale, round_mode, op, wide);
+  Tensor data = at::empty_symint(block_project_sizes(x, f), x.options().dtype(at::kByte));
+  if (x.numel() == 0)
+    return data;
+  const Tensor s = scales.contiguous();
+  const BlockProjectJob j = project_job(x, s, block_dtype(x.scalar_type(), op), round_mode);
+  const BlockFormatParams p = block_params<float>(f, elem_max, scale_max, tensor_scale, j.cols, j.rows);
+  mptorch_mps::BlockProjectLaunch L{};
+  L.batch = j.batch;
+  L.rows = j.rows;
+  L.cols = j.cols;
+  L.xs0 = j.xs0;
+  L.xs1 = j.xs1;
+  L.xs2 = j.xs2;
+  // One thread per block of a row (block_project.metal), whose 32-bit index
+  // arithmetic needs fewer than 2^32 of them.
+  L.per_row = p.n_blocks;
+  L.groups = static_cast<uint64_t>(j.batch * j.rows * L.per_row);
+  TORCH_CHECK(
+      L.groups <= std::numeric_limits<uint32_t>::max(), op,
+      ": an MPS block_project runs one thread per block of a row, at most 2^32 - 1 of them, got ",
+      L.groups);
+  L.seed = seed_for(round_mode);
+  const std::string tail = std::string("using mpt_storage_t = ") +
+                           mptorch_mps::metal_storage_type(x.scalar_type(), op) + ";\n#define MPT_ROUND_MODE " +
+                           mptorch_mps::metal_round_mode(round_mode) + "\n" + block_cast_source(f, elem_max);
+  // The flag is read only for a format that can refuse a NaN; otherwise the
+  // kernel never writes the buffer bound in its place, nor the scales one of
+  // a format without scales.
+  Tensor flag;
+  if (project_can_refuse(p))
+    flag = at::zeros({1}, x.options().dtype(at::kInt));
+  mptorch_mps::launch(mptorch_mps::KernelSource::BlockProject, tail,
+                      {x, s.numel() != 0 ? s : data, data, flag.defined() ? flag : data,
+                       mptorch_mps::KernelArg::params(p), mptorch_mps::KernelArg::params(L)},
+                      L.groups);
+  if (flag.defined())
+    refuse_unstored_nan(flag.item<int32_t>() != 0, op);
+  return data;
 }

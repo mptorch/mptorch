@@ -1,27 +1,36 @@
 Quantized numerical kernels
 ===========================
 
-A quantizer rounds the *operands* of a computation. A matrix product has
-another place where rounding can happen: inside, at every step of every dot
-product. Consider a tensor core that takes 8-bit inputs and keeps a 32-bit
-running sum, an accumulator that keeps only 14 bits, and a fused multiply-add
-that rounds once per step. These are different arithmetics, and they give
-different results on the same operands. MPTorch's kernels simulate them.
+A quantizer rounds the *inputs* of an operation, but a matrix product or
+reduction also has intermediate rounding points at every step of every dot
+product. A tensor core that takes 8-bit inputs with a 32-bit accumulator, an
+accumulator that retains only 14 mantissa bits, and a fused multiply-add that
+rounds once per step all produce different results on the exact same operands.
+MPTorch's numerical kernels let you simulate these internal arithmetics.
 
-Every such computation runs on **one routine**: a batched matrix product in
-which every dot product is computed in the arithmetic you choose. This holds
-for a matrix product, the three products of a linear layer, the three passes
-of a convolution, and a product of two tensors in a block format. This page
-describes that routine. The pages under it cover each part and each
-operation:
+Every dot-product computation in MPTorch shares **one core routine**: a batched
+matrix product whose multiply-accumulate step and summation order you control.
+The same routine powers dense matrix products, linear layers, implicit-GEMM
+convolutions, block-format products, fixed-point GEMMs, and rounded sums.
 
-- :doc:`arithmetic`: what a step of a dot product rounds, and in what order
-  the terms are summed;
-- :doc:`block`: products of block-format tensors, and where their scales
-  enter the sum;
-- :doc:`convolutions`: a convolution and its two gradients as matrix products
-  whose matrices are never built;
-- :doc:`calling`: the functions, objects and modules that run them.
+This section covers the core routine and the functional kernels built around it:
+
+- :doc:`arithmetic`: multiply-accumulate policies (``SplitMac``, ``FusedMac``),
+  summation algorithms (``NAIVE``, ``KAHAN``, ``BLOCK``, ``TREE``),
+  round-to-odd carriers, fixed-point GEMMs, and per-element palettes;
+- :doc:`block`: block-format matrix products, tensor-scale placement, Hadamard
+  rotations, and IEEE P3109 block operations;
+- :doc:`convolutions`: 1D/2D/3D convolutions and both backward passes run as
+  implicit GEMMs without unfolding tensors;
+- :doc:`calling`: Python entry points (``qmatmul``, ``QMatmul``, flat ops),
+  ``torch.compile`` / ``torch.export`` behavior, and performance notes;
+- :doc:`pointwise`: elementwise arithmetic, activations, embeddings, fused
+  one-pass ops, and piecewise-linear lookup tables (``PWLTable``);
+- :doc:`reductions`: rounded sums (``qsum``, ``qmean``), ``qsoftmax``, and
+  normalization ops (including L1/L∞ deviations and approximate inverse square
+  roots);
+- :doc:`attention`: scaled dot-product attention (``qattention``), grouped-query
+  attention, and FlashAttention-2 tiling (``FlashFormats``).
 
 .. toctree::
    :maxdepth: 1
@@ -30,21 +39,24 @@ operation:
    block
    convolutions
    calling
+   pointwise
+   reductions
+   attention
 
 Matrix multiplication as the core routine
 -----------------------------------------
 
-The routine computes
+The core routine computes a batched matrix product:
 
 .. math::
 
    C_\beta = A_\beta B_\beta, \qquad
    A_\beta \in \mathbb{R}^{M \times K},\;
    B_\beta \in \mathbb{R}^{K \times N}, \qquad
-   \beta = 1, \dots, \text{batch},
+   \beta = 1, \dots, \text{batch}.
 
-and each element :math:`c_{\beta i j}` of the result is one dot product of
-length :math:`K`, computed as a running sum in a fixed order:
+Each output entry :math:`c_{\beta i j}` is a length-:math:`K` dot product
+accumulated in a fixed, deterministic order:
 
 .. math::
 
@@ -53,78 +65,73 @@ length :math:`K`, computed as a running sum in a fixed order:
    \quad (k = 1, \dots, K), \qquad
    c_{\beta i j} = s_K .
 
-Only four things vary.
+All GEMM-based operations in MPTorch share this loop and differ in only four
+axes:
 
-**How the operands are read.** The kernel reaches :math:`A` and :math:`B`
-only through its tile loads:
+1. **How operands are loaded into tiles.** The kernel accesses :math:`A` and
+   :math:`B` strictly through its tile loader:
 
-- A dense operand is read through its strides. A transposed operand is then
-  just a flag, and a broadcast one a stride of zero.
-- A convolution's operands are gathered from the convolution's own tensors,
-  with zeros for the padding (:doc:`convolutions`).
-- A block-format operand is decoded from its codes and scales (:doc:`block`).
+   - Dense operands are read through their strides (transposition is just a
+     flag; broadcasting is a zero stride).
+   - Convolution operands are gathered directly from the input, weight, and
+     gradient tensors with zeros inserted for padding (:doc:`convolutions`).
+   - Block-format operands are decoded on the fly from packed codes and scales
+     (:doc:`block`).
 
-Whatever the load, it gives the step the value an explicit matrix would hold
-at that position.
+2. **What each step rounds.** A *mac* specifies the per-step rounding:
+   ``SplitMac`` rounds products and partial sums separately, while ``FusedMac``
+   rounds a single fused multiply-add. Any unrounded arithmetic runs in the
+   active carrier (``binary32`` or ``binary64``; see :doc:`/concepts`,
+   "Carriers").
+3. **In what order terms are summed.** The *accumulate algorithm* chooses
+   ``NAIVE``, ``KAHAN``, ``BLOCK``, or ``TREE`` (:doc:`arithmetic`). Because
+   floating-point rounding is order-dependent, the summation order is fixed and
+   identical across all devices.
+4. **Per-element format and RNG state.** An optional *palette* lets an integer
+   map pick a different format for each output element (:doc:`arithmetic`).
+   Under stochastic rounding, each output element draws from a Philox stream
+   keyed on its global output index :math:`(\beta, i, j)` from one seed per
+   call.
 
-**What a step rounds.** A *mac* specifies it. A ``SplitMac`` rounds the
-product to one format and the sum to another. A ``FusedMac`` rounds one fused
-multiply-add once. Anything the formats leave unrounded is computed in the
-operands' carrier, binary32 or binary64 (:doc:`/concepts`, "Carriers").
+Because summation order and random streams are independent of tiling and thread
+scheduling, deterministic modes are bit-identical across CPU and CUDA, and
+Apple GPUs match the CPU bit for bit—including stochastic rounding—modulo Metal
+subnormal flush-to-zero between roundings (:ref:`apple-gpu`).
 
-**In what order the terms are summed.** The choices are one running sum
-(``NAIVE``), Kahan's compensated sum, and two-level sums over blocks or
-pairwise trees (:doc:`arithmetic`). A rounded sum depends on its order, so
-the order is part of the definition, and it is the same on every device.
+Inside the kernel, GPU thread blocks stage :math:`16 \times 16` operand tiles
+in shared/threadgroup memory (16 steps of :math:`K` at a time), while CPU tasks
+pack :math:`32 \times 32` tiles (32 steps at a time). Only the tile loader
+changes between dense GEMMs, convolutions, and block products—so every entry
+point matches the core routine on explicit matrices bit for bit:
 
-**What each output element has of its own.** A palette gives each element its
-own format through an index map (:doc:`arithmetic`). Under stochastic
-rounding each element draws from its own random stream, keyed on its index
-:math:`(\beta, i, j)` into the result, from one seed per call. A result
-therefore does not depend on how the work is tiled or threaded, or on the
-device. The CPU and CUDA kernels return the same bits in every deterministic
-mode. An Apple GPU returns the CPU's bits, stochastic rounding included,
-except for what the GPU's own float unit does between the roundings
-(:ref:`apple-gpu`).
-
-For each step of its K-loop the kernel stages a :math:`16 \times 16` tile of
-each operand (in shared or threadgroup memory on a GPU, per task on the CPU)
-and runs the step over the tile. The operations below differ only in their
-tile loads. That is how one routine serves them all without slowing any of
-them: each is bit for bit the routine applied to the explicit matrices it
-describes. Each entry point runs the following:
-
-.. list-table::
+.. list-table:: Operations built on the core routine
    :header-rows: 1
    :widths: 28 44 28
 
-   * - entry point
-     - matrix products per call
-     - operands
+   * - Entry point
+     - Matrix products computed
+     - Operand loading
    * - ``qmatmul``, ``QMatmul``
      - :math:`AB` forward; :math:`G B^\top` and :math:`A^\top G` backward
-     - dense; a transpose is a flag, and :math:`[\dots, M, K] \times [K, N]`
-       is one product
-   * - ``QLinear`` with a ``*_gemm_formats`` factory
-     - :math:`x W^\top` forward; :math:`G W` (input gradient) and
-       :math:`G^\top x` (weight gradient)
-     - dense
-   * - ``QConv1d``/``2d``/``3d`` with ``conv_formats``
-     - the forward and the weight gradient, one each; the input gradient,
-       one per residue class of the stride
-     - gathered from the input, the weight and the gradient
+       (float or fixed point)
+     - Dense; transpose is a flag; ``[..., M, K] @ [K, N]`` folds into one GEMM
+   * - ``QLinear`` (``*_gemm_formats``)
+     - :math:`x W^\top` forward; :math:`G W` (igrad) and :math:`G^\top x`
+       (wgrad)
+     - Dense
+   * - ``QConv1d``/``2d``/``3d`` (``conv_formats``)
+     - One GEMM for forward and wgrad; one per stride residue class for igrad
+     - Gathered on the fly from input, weight, and gradient
    * - ``block_matmul``, ``BlockMac``, ``block_gemm_formats``
-     - as the rows above, each operand packed along the dimension its product
-       sums over
-     - decoded from codes and scales
+     - Same passes as above, operands packed along their reduction axis
+     - Decoded on the fly from ``uint8`` codes and scales
+   * - ``qsum``, ``qmean``
+     - :math:`\mathbf{1} \cdot x` along the reduced dimensions
+     - Dense, paired with a ones vector
 
-The run below checks this with one mac and four entry points, each against
-the routine on explicit matrices:
-
-- a batched product, slice by slice;
-- a linear layer's three products;
-- a convolution, against the product of its unfolded input;
-- a block product, against the product of its decoded operands.
+The snippet below verifies that four entry points (batched matmul, linear
+layer, convolution, and block matmul) match the core routine on explicit
+matrices bit for bit:
 
 .. literalinclude:: ../../snippets/kernels_core.py
    :language: python

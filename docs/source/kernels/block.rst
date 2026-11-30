@@ -1,70 +1,67 @@
 Block matrix products
 =====================
 
-A product of two tensors in block formats (:ref:`block-formats`) runs on the
-core routine of :doc:`index`. Its tile load decodes each element from its
-code and its block's scale. This page states what that product computes:
+A **block format** (:ref:`block-formats`) stores narrow element codes grouped
+into blocks (or 2D tiles) that share a scale. Multiplying two block-format
+tensors runs on the same core GEMM routine as dense products (:doc:`index`),
+differing only in its tile loader—which decodes each element on the fly from
+its packed code and block scale.
 
-- where it quantizes;
-- why its blocks must run along the dimension it sums over;
-- when it equals the dot product that OCP MX defines;
-- where a per-tensor scale enters the sum.
+This page covers:
 
-:doc:`calling` has the functions that run it, and :doc:`/layers` the layer
-recipes built on it.
+- where rounding happens inside a block matrix product;
+- why blocks must run along the summed dimension :math:`K`;
+- when a block product matches OCP MX v1.0's two-level dot product;
+- applying per-tensor scales inside the loop versus in an epilogue;
+- Hadamard rotations before block quantization;
+- IEEE P3109's operations on packed blocks.
+
+See :doc:`calling` for the Python functions (``block_matmul``, ``BlockMac``)
+and :doc:`/layers` for layer recipes (``block_gemm_formats``,
+``freeze_packed_``).
 
 Quantization in the loop
 ------------------------
 
 For :math:`C = AB` with :math:`A \in \mathbb{R}^{M \times K}` and
-:math:`B \in \mathbb{R}^{K \times N}`, a block product rounds in two places.
+:math:`B \in \mathbb{R}^{K \times N}`, rounding occurs in two places:
 
-**The operands, once per product.** Each operand is block-quantized along
-:math:`K`, the dimension the product sums over. :math:`A` is split into
-blocks of :math:`\beta` consecutive :math:`k` along each row, and :math:`B`
-along each column. There is one scale per block, or per tile of
-:math:`\rho` rows or columns for a 2D format. The kernel reads each element
-decoded:
+**1. Packing the operands (once per product).** Each operand is block-quantized
+along :math:`K`: rows of :math:`A` and columns of :math:`B` are split into
+blocks of :math:`\beta` consecutive elements (or 2D tiles of :math:`\rho`
+rows/columns by :math:`\beta` elements). During the GEMM, the tile loader
+decodes each element in the active carrier (``binary64`` if either operand was
+packed in ``binary64`` or ``carrier=torch.float64`` is set, else ``binary32``):
 
 .. math::
 
    \tilde a_{ik} = e^A_{ik}\, \sigma^A_{\lfloor i/\rho \rfloor,\, \lfloor k/\beta \rfloor},
    \qquad
-   \tilde b_{kj} = e^B_{kj}\, \sigma^B_{\lfloor j/\rho \rfloor,\, \lfloor k/\beta \rfloor},
+   \tilde b_{kj} = e^B_{kj}\, \sigma^B_{\lfloor j/\rho \rfloor,\, \lfloor k/\beta \rfloor}.
 
-This is an element value times its block's scale, the value that
-:func:`~mptorch.quant.block_unpack` returns, computed in the carrier:
-binary32, or binary64 when either operand was packed in binary64 or the call
-names ``carrier=torch.float64``.
+These decoded values match :func:`~mptorch.quant.block_unpack` bit for bit.
 
-**The sum, at every step.** The loop is the core routine's, with two
-specifics. There is no multiply format: the product is the carrier's own,
-because the decoded element values are what a block-format unit multiplies.
-The sum is rounded to the accumulate format:
+**2. Accumulating the sum (every step).** Because block-format hardware
+multiplies narrow decoded elements directly, there is no separate multiply
+format—each product uses the carrier's multiplication, and only the running sum
+rounds to the optional :class:`~mptorch.BinaryK` accumulate format:
 
 .. math::
 
    s_k = Q_{\text{acc}}\big(s_{k-1} + \operatorname{fl}(\tilde a_{ik}\, \tilde b_{kj})\big)
    \quad \text{(split)}, \qquad
    s_k = Q_{\text{acc}}\big(\tilde a_{ik}\, \tilde b_{kj} + s_{k-1}\big)
-   \quad \text{(fused)},
+   \quad \text{(fused)}.
 
-Here :math:`\operatorname{fl}` is a product in the carrier.
-:math:`Q_{\text{acc}}` rounds to a :class:`~mptorch.BinaryK` accumulate format
-in the call's rounding mode; without an accumulate format it is the carrier's
-own addition.
-Every accumulate algorithm of :doc:`arithmetic` applies, and
-:math:`c_{ij} = s_K`.
+When ``acc=None``, the step uses plain carrier addition or FMA. All four
+accumulate algorithms from :doc:`arithmetic` (``NAIVE``, ``KAHAN``, ``BLOCK``,
+``TREE``) apply, and :math:`c_{ij} = s_K`.
 
 Why the blocks run along K
 --------------------------
 
-When :math:`\beta` consecutive terms of the sum share both operands' scales,
-the scales can be factored out of that part of the sum. Take the block
-:math:`\kappa` of :math:`K`, the set of its :math:`\beta` consecutive
-:math:`k`. Let :math:`\sigma^A_{i\kappa}` and :math:`\sigma^B_{\kappa j}` be
-the scales that row :math:`i` of :math:`A` and column :math:`j` of :math:`B`
-have over it. Then
+When :math:`\beta` consecutive elements along :math:`K` share both operands'
+scales, those scales factor cleanly out of the inner block dot product:
 
 .. math::
 
@@ -72,101 +69,83 @@ have over it. Then
    \;=\; \sigma^A_{i\kappa}\, \sigma^B_{\kappa j}
    \sum_{k \in \kappa} e^A_{ik}\, e^B_{kj} .
 
-OCP MX v1.0 defines the dot product of two blocks this way, and a longer dot
-product as the sum of its blocks' dot products. A block-format unit
-multiplies narrow elements and applies the scales once per block. This
-factorization requires the blocks to run along the summed dimension.
+OCP MX v1.0 defines block dot products this way so hardware can accumulate
+narrow element products first and apply scales once per block. Factoring scales
+out requires blocking along the reduction dimension :math:`K`.
 
-MPTorch's decode is random access, so it could multiply operands blocked
-either way. But the products it simulates are the ones hardware computes.
-And a training step sums over a different dimension in each of its three
-products:
+During training, a linear layer's three passes sum over three different
+dimensions:
 
 .. list-table::
    :header-rows: 1
-   :widths: 22 18 22 38
+   :widths: 20 16 20 44
 
-   * - pass
-     - product
-     - sums over
-     - packs
-   * - forward
+   * - Pass
+     - Product
+     - Reduction axis
+     - Packed axes
+   * - Forward
      - :math:`x W^\top`
-     - input features
-     - :math:`x` along its features, :math:`W` along its input features
-   * - input gradient
+     - Input features
+     - :math:`x` along features, :math:`W` along input features
+   * - Input gradient
      - :math:`G W`
-     - output features
-     - :math:`G` along its features, :math:`W` along its output features
-   * - weight gradient
+     - Output features
+     - :math:`G` along features, :math:`W` along output features
+   * - Weight gradient
      - :math:`G^\top x`
-     - the batch
+     - Batch
      - :math:`G` and :math:`x` along the batch
 
-Each tensor is therefore quantized twice, along two axes: the weight for the
-forward pass and the input gradient, the input for the forward pass and the
-weight gradient, and the output gradient for the two backward passes. With
-1D blocks the two quantizations of a tensor differ, so the input gradient
-multiplies a weight that the forward pass never saw. A square tile holds the
-same elements whichever axis is packed, so one packing serves both passes
-(:ref:`block-formats`, "2D tiles"). :doc:`/layers` has the recipe.
+Each tensor therefore participates along two axes across a training step. With
+1D blocks, quantizing a weight along rows produces different values than
+quantizing it along columns, so the input gradient sees a differently quantized
+weight than the forward pass. Using **square 2D tiles** (:math:`\rho = \beta`,
+such as NVFP4's 16×16 weight tiles) resolves this: one packing of :math:`W`
+serves both the forward pass and (transposed) the input gradient (see
+:doc:`/layers`, "Block formats").
 
 Exact products, and OCP's order of summation
 --------------------------------------------
 
-Under an E8M0 scale a decoded value is an element times a power of two,
-:math:`\tilde a = e \cdot 2^X`, and the element has at most 8 significant
-bits. A product of two decoded values is then a product of two significands
-of at most 16 bits, times a power of two. It is **exact in binary32** as long
-as it stays in binary32's normal range. In that range rounding also commutes
-with a power-of-two scale: :math:`Q(2^X y) = 2^X Q(y)`. Two things follow for
-the MX formats:
+Under an ``E8M0`` power-of-two scale, each decoded value is an element of at
+most 8 significant bits times a power of two. Multiplying two such values
+produces at most 16 significand bits, which is **exact in ``binary32``**
+(within the normal range), and power-of-two scales commute with rounding. Two
+consequences follow for all OCP MX formats:
 
-- The split step rounds only the sum, because :math:`\operatorname{fl}(\tilde
-  a \tilde b) = \tilde a \tilde b`. A fused step is the same step.
-- The block product is exactly OCP's two-level dot product, provided its
-  terms are summed in OCP's order. That order is the ``BLOCK`` accumulate
-  algorithm with ``block_size`` :math:`= \beta` and no ``outer`` format: a
-  block's products are summed on their own and then added to the total,
+- Split and fused steps produce identical results because
+  :math:`\operatorname{fl}(\tilde a \tilde b) = \tilde a \tilde b`.
+- Using ``AccumulateAlgorithm.BLOCK`` with ``block_size`` :math:`= \beta` and
+  ``outer=None`` reproduces OCP MX's exact two-level dot product:
 
   .. math::
 
      c_{ij} = \sum_\kappa \operatorname{fl}\Big( \sigma^A_{i\kappa} \sigma^B_{\kappa j}
      \, D_{ij\kappa} \Big),
-     \qquad D_{ij\kappa} = \sum_{k \in \kappa} e^A_{ik}\, e^B_{kj}
-     \ \text{(rounded as the accumulator rounds)},
+     \qquad D_{ij\kappa} = \sum_{k \in \kappa} e^A_{ik}\, e^B_{kj},
 
-  with the outer sum in binary32. OCP leaves the precision of a block's
-  internal sum to the implementation, and the accumulate format is where you
-  choose it. The default, ``NAIVE``, adds every product to one running total
-  across the blocks. That is a different order and in general a different
-  result.
-
-The run below checks both points on MXFP8 operands whose magnitudes change
-along :math:`K`, by rebuilding OCP's sum from the codes. It then illustrates
-the next section.
+  where ``acc`` sets the inner block-sum precision and the outer sum runs in
+  ``binary32``. (By contrast, the default ``NAIVE`` algorithm keeps a single
+  running sum across all blocks and generally differs.)
 
 Tensor scales: in the loop or after it
 --------------------------------------
 
-A cast scale (NVFP4's E4M3, or a superfp) comes with a float32 scale per
-tensor, :math:`S_t`. The block product can apply it in one of two places.
+Mantissa-scaled formats (such as NVFP4's ``E4M3`` or ``SuperFP`` scales) also
+carry a per-tensor scale :math:`S_t`. MPTorch supports applying :math:`S_t` in
+two ways:
 
-**In the loop** (the default). The decode includes it. A block's scale is
-the scale format's value times the tensor scale,
-:math:`\sigma^A = \operatorname{fl}(s^A S^A_t)` for :math:`A` and likewise
-for :math:`B`, so
+**1. In the loop (default).** Each block's scale is folded into its decode
+factor :math:`\sigma = \operatorname{fl}(s\, S_t)`, so
+:math:`\tilde a_{ik} = \operatorname{fl}(e^A_{ik} \cdot \sigma^A)`. Because
+:math:`\sigma` uses full carrier precision, both decode and product may round,
+while the accumulator sees true operand magnitudes.
 
-.. math::
-
-   \tilde a_{ik} = \operatorname{fl}\big(e^A_{ik} \cdot \operatorname{fl}(s^A S^A_t)\big),
-
-which is a value of up to 24 significant bits. The decode and every product
-can round, and the accumulator sees the operands' own magnitudes.
-
-**After it**, with ``tensor_scale_epilogue=True``, as NVIDIA's NVFP4 GEMMs
-do. The loop runs on the elements times their block scales alone, and the
-result is multiplied once by the product of the two tensor scales:
+**2. In the epilogue (``tensor_scale_epilogue=True``).** Matches NVIDIA's NVFP4
+hardware GEMMs. The inner loop multiplies only elements and block scales
+(:math:`e^A s^A`), and multiplies the final output once by
+:math:`\alpha = \operatorname{fl}(S^A_t S^B_t)`:
 
 .. math::
 
@@ -174,31 +153,25 @@ result is multiplied once by the product of the two tensor scales:
    \alpha = \operatorname{fl}\big(S^A_t S^B_t\big), \qquad
    s_k = Q_{\text{acc}}\big(s_{k-1} + \operatorname{fl}(e^A s^A \, e^B s^B)\big).
 
-Here :math:`s_k` is the running sum, and :math:`s^A` and :math:`s^B` are the
-scale formats' values for the two elements' blocks. With E2M1 elements and
-E4M3 scales, an element times its block's scale, :math:`e^A s^A`, has at most
-six significant bits, and a product of two at most twelve. The loop
-therefore rounds only the sum.
+For NVFP4 (``E2M1`` elements × ``E4M3`` scales), each :math:`e\,s` has at most
+6 significant bits and each product at most 12, so the inner loop rounds only
+the sum.
 
-In exact arithmetic the two options give the same product. They also give
-the same bits when the tensor scales are powers of two and the sum is in
-binary32: every value then differs by a power of two, which commutes with
-each rounding in binary32's normal range. Otherwise they differ in three
-ways:
+Three practical differences between the two modes (for non-power-of-two tensor
+scales):
 
-- **Accuracy.** With a binary32 sum the epilogue rounds less. In the run it
-  is two to three times closer to the exact product.
-- **Range.** In the epilogue the accumulator sums values that the tensor
-  scales have not yet shrunk. Under NVFP4's default
-  :math:`S_t = \max|x| / (6 \cdot 448)`, a tensor's largest element decodes
-  to :math:`6 \cdot 448 = 2688` whatever the tensor's own magnitude, and a
-  product of two such elements to about :math:`7 \cdot 10^6`. A narrow
-  accumulate format can therefore overflow where the in-loop product does
-  not, as the run's last lines show. NVIDIA's GEMMs accumulate in FP32.
-- **The result's values.** The epilogue's result is :math:`\alpha s_K`
-  rounded to binary32. It is not a value of the accumulate format.
+- **Accuracy:** With a ``binary32`` sum, the epilogue avoids decode/product
+  roundings and is typically 2–3× closer to exact arithmetic.
+- **Accumulator range:** Because unscaled values are summed inside the loop,
+  NVFP4's peak decoded element is :math:`6 \times 448 = 2688` (products up to
+  :math:`\sim 7 \times 10^6`). Narrow accumulators can therefore overflow in
+  epilogue mode where in-loop scaling does not (NVIDIA hardware accumulates in
+  ``float32``).
+- **Output values:** The final epilogue multiplication :math:`\alpha s_K`
+  rounds in the carrier, so the output does not sit on ``acc``'s grid.
 
-An E8M0 format has no tensor scale, and the option changes nothing there.
+Power-of-two scale formats (like MX ``E8M0``) have no tensor scale, so
+``tensor_scale_epilogue`` has no effect on them.
 
 .. literalinclude:: ../../snippets/kernels_block.py
    :language: python
@@ -208,38 +181,194 @@ An E8M0 format has no tensor scale, and the option changes nothing there.
    :language: text
    :caption: output
 
+Rotating before block quantization
+----------------------------------
+
+Because a single outlier dictates a block's scale, all remaining elements in
+that block lose precision. Applying an orthonormal rotation before quantization
+spreads outliers evenly across each block—the idea behind QuaRot and SpinQuant.
+
+Setting ``GemmFormats(rotation=Hadamard(size))`` rotates both operands of a
+forward product along :math:`K` before quantization:
+
+.. math::
+
+   y = Q(xR)\,Q(WR)^\top, \qquad R = D\,\operatorname{diag}(H_r, \dots, H_r),
+
+where :math:`H_r` is the orthonormal Walsh-Hadamard matrix of order :math:`r`
+and :math:`D` is a random :math:`\pm 1` sign diagonal (enabled by default via
+``signed=True``). Because :math:`RR^\top = I`, exact matrix products are
+unchanged, preserving pretrained model weights. For :math:`a b`, operands
+become :math:`a R` and :math:`R^\top b`.
+
+Key implementation details:
+
+- **Exact STE gradients:** Backward passes run in the rotated basis and rotate
+  each gradient back along :math:`K`:
+  :math:`\partial x = (\partial y\, Q(WR))\,R^\top` and
+  :math:`\partial W = (\partial y^\top Q(xR))\,R^\top`. (Gradient passes pack
+  along :math:`N` or batch, which the rotation does not mix.)
+- **Automatic block size fallback:** If ``size`` does not divide :math:`K`, the
+  rotation uses :math:`r = \gcd(\text{size}, K)` (largest shared power of two);
+  odd :math:`K` is left unrotated.
+- **Deterministic butterfly transform:** :func:`~mptorch.quant.hadamard_rotate`
+  runs an :math:`O(K \log r)` butterfly of carrier additions followed by
+  scaling by :math:`1/\sqrt{r}`—avoiding CUDA TF32 matmul drift. Random signs
+  come from a deterministic integer hash of ``seed`` and channel index on the
+  operand's device (without touching PyTorch's RNG streams), yielding
+  bit-identical results across CPU, CUDA, and MPS.
+- **Integration:** ``presets.mx(rotation=Hadamard(128))`` enables rotation
+  across all linear layers, :meth:`~mptorch.quant.QLinear.freeze_packed_`
+  stores rotated weight codes (recording the rotation in checkpoints), and
+  :func:`~mptorch.quant.profile` counts rotations as element records.
+  Convolutions do not support ``rotation``.
+
+Impact on pretrained GPT-2 small
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Evaluating Hugging Face's pretrained GPT-2 small on the first 32,768 tokens of
+WikiText-2 test (all projections except tied ``lm_head``, float32 baseline
+**26.76** perplexity; ``dev/experiments/hadamard_rotation.py perplexity
+--library``, RTX 4060, 2026-11-25):
+
+==========  ========  ======  ======================  ======  ======
+Format      None      H, 1×   DH, 1× (seeds 0, 1, 2)  H, 4×   DH, 4×
+==========  ========  ======  ======================  ======  ======
+MXFP8 E4M3  27.83     27.29   26.94, 27.24, 26.94     26.99   27.01
+MXFP4 E2M1  123.23    49.84   41.07, 41.67, 41.82     41.44   39.19
+NVFP4       33.15     37.68   36.05, 35.89, 34.95     33.66   35.24
+==========  ========  ======  ======================  ======  ======
+
+*(1× uses the format's block size—32 for MX, 16 for NVFP4; 4× uses four times
+that size.)*
+
+- **MXFP4 and MXFP8 gain substantially:** Rotation removes up to 87% of
+  MXFP4's perplexity degradation (DH, 4×) and 55–83% of MXFP8's (DH, 1×).
+- **NVFP4 degrades slightly:** Rotation Gaussianizes each block. While MXFP4's
+  power-of-two scale handles Gaussian blocks better than raw outlier-heavy GPT-2
+  activations, NVFP4's fine E4M3 scale over 16 elements already outperforms its
+  Gaussian error level on GPT-2 activations—so Gaussianizing raises error.
+- **Runtime overhead:** Four elementwise rotation passes add 9–22% to a
+  forward+backward MXFP8 linear step on CUDA (20–22% on 8 CPU threads).
+
+.. literalinclude:: ../../snippets/kernels_block_rotation.py
+   :language: python
+   :caption: docs/snippets/kernels_block_rotation.py
+
+.. literalinclude:: ../../snippets/kernels_block_rotation.out
+   :language: text
+   :caption: output
+
+IEEE P3109's block operations
+-----------------------------
+
+MPTorch implements the packed-block operations defined in Section VIII of the
+IEEE P3109 paper (`arXiv:2606.04028 <https://arxiv.org/abs/2606.04028>`__),
+plus two reduction operations (``block_reduce_add`` and ``block_dot``). Every
+operation decodes operands into the carrier, computes there, and packs/stores
+the result:
+
+.. list-table:: Packed-block operations
+   :header-rows: 1
+   :widths: 30 28 42
+
+   * - MPTorch function
+     - P3109 name
+     - Behavior
+   * - :func:`~mptorch.quant.block_project`
+     - ``BlockProject``
+     - Pack a tensor under caller-supplied ``scales`` instead of computing them
+   * - :func:`~mptorch.quant.block_map`
+     - ``BlockMap``
+     - Apply a function to decoded packed tensor(s) and re-pack (given or auto scales)
+   * - :func:`~mptorch.quant.block_exp`
+     - ``BlockExp``
+     - Elementwise exponential on a packed tensor
+   * - :func:`~mptorch.quant.block_scaled_add`
+     - ``ScaledAdd``
+     - Elementwise sum of two packed tensors of the same shape
+   * - :func:`~mptorch.quant.convert_to_block_max_abs_finite`
+     - ``ConvertToBlockMaxAbsFinite``
+     - Choose scales by rounding :math:`\max|x|` to nearest (peak lands near :math:`\pm 1`)
+   * - :func:`~mptorch.quant.block_reduce_add`
+     - ``BlockReduceAdd`` (MPTorch)
+     - Sum each block's decoded values via :func:`~mptorch.quant.qsum`
+   * - :func:`~mptorch.quant.block_dot`
+     - ``BlockDotProduct`` (MPTorch)
+     - Dot product per pair of blocks via :func:`~mptorch.quant.qbmm`
+
+Key behavioral details:
+
+- **``block_project`` rules:** With :math:`S` denoting the decoded block scale
+  (including tensor scale for mantissa scales), each element :math:`X_i` maps
+  to:
+
+  .. math::
+
+     Z_i = \begin{cases}
+       \text{NaN} & \text{if } S \text{ or } X_i \text{ is NaN,} \\
+       0 & \text{if } S = 0 \text{ (even for infinite } X_i\text{),} \\
+       X_i / S & \text{otherwise,}
+     \end{cases}
+
+  and rounds once under ``SAT_FINITE`` clamped to ``elem_max``. Projecting onto
+  ``block_pack``'s own scales matches ``block_pack`` bit for bit (except when a
+  NaN scale zeroes elements instead of keeping prior codes; both decode to
+  NaN). Passing a NaN element under a non-NaN scale in a format without a
+  ``nan_code`` (E2M1, E2M3, E3M2) raises—which requires checking on-device and
+  therefore synchronizes GPUs.
+- **``convert_to_block_max_abs_finite``:** Unlike OCP's rule (which places the
+  block maximum near ``elem_max``), this rounds each block's maximum finite
+  magnitude directly to nearest in the scale format (ties to even exponent for
+  power-of-two scales; divided by ``tensor_scale`` defaulting to
+  :math:`\max|x| / \text{scale\_max}` for cast scales), placing the block peak
+  near :math:`\pm 1`.
+- **Reductions:** ``block_reduce_add`` and ``block_dot`` accept any mac (so all
+  rounding modes and accumulate algorithms apply) and return one value per
+  1D block of length :math:`\beta` (one row of a 2D tile) in the carrier dtype.
+- **Performance:** ``block_project`` is a dedicated kernel on CPU, CUDA, and
+  MPS (0.81–0.94× ``block_pack``'s time on CPU and 0.99–1.35× on an RTX 4060 at
+  :math:`4096^2`, since it skips the max-reduction pass). The other functions
+  compose existing ops.
+
+.. literalinclude:: ../../snippets/kernels_block_p3109.py
+   :language: python
+   :caption: docs/snippets/kernels_block_p3109.py
+
+.. literalinclude:: ../../snippets/kernels_block_p3109.out
+   :language: text
+   :caption: output
+
 How the kernel decodes
 ----------------------
 
-When it starts, each thread block fills two tables per operand from the
-operand's format: the values of its 256 element codes and of its 256 scale
-codes. The scale table has the tensor scale folded in, unless that scale is
-applied after the loop. A tile load is then two table reads, one product
-in the carrier, and a test that keeps a zero unsigned.
+Before starting its reduction loop, each CUDA thread block, CPU task, or Metal
+threadgroup builds two 256-entry lookup tables per operand: one mapping each
+element code to its decoded value, and one mapping each scale code to its scale
+factor (already multiplied by the tensor scale unless
+``tensor_scale_epilogue=True``). Every tile load simply reads the element and
+scale codes, indexes both tables, multiplies them in the carrier, and
+normalizes zeros to ``+0.0``.
 
-Because of the tables, the block product takes element codes of at most 8
-bits. That covers every OCP and NVFP4 format, every superfp element up to a
-byte, and block floating point from ``bfp(2)`` to ``bfp(8)``, whose integer
-codes the tables decode as the binaryK layout they are (:doc:`/concepts`,
-"Block floating point"). The elementwise block operations take up to 16
-bits. An arithmetic
-decode compiled in for wider codes took the kernels from 30-38 registers to
-48-80, so it was left out.
+- **Element width limit:** Because the lookup tables have 256 entries, the
+  block GEMM supports element codes up to **8 bits** (covering all OCP MX
+  formats, NVFP4, byte-sized ``SuperFP``, and ``bfp(2)``–``bfp(8)``). Wider
+  elements (up to 16 bits) work in ``block_pack``/``block_unpack``/``block_quantize``
+  and can be unpacked before calling a dense float GEMM. (Keeping an arithmetic
+  fallback in CUDA increased register pressure from 30–38 to 48–80 registers.)
+- **Transposed reads:** Square-tiled weights packed along the other trailing
+  dimension are read transposed at the cost of a single index select.
+- **Carrier support:** Computes in ``binary32`` or ``binary64`` on CPU and CUDA
+  (``binary32`` only on Apple GPUs).
 
-An operand packed along its other dimension is read transposed, which costs
-one select in the load. Under stochastic rounding each output element draws
-as in every product of the routine.
+.. note::
 
-The decode costs little compared with the arithmetic. At :math:`1024^3` on
-an RTX 4060 laptop GPU, the block product was compared with the flat product
-on the decoded float32 operands (``dev/benchmarks/benchmark_block.py``):
+   **Decode overhead:** At :math:`1024^3` on an RTX 4060 laptop GPU compared
+   with dense GEMMs on already-decoded ``float32`` operands
+   (``dev/benchmarks/timing/benchmark_block.py``):
 
-- with a fused mac under round-to-nearest, the cheapest arithmetic and so
-  the one where the decode shows most, it takes 1.15 to 1.18 times as long;
-- with a fused mac under stochastic rounding, 1.05 to 1.08 times;
-- with a split mac, less than half as long, because the flat product also
-  rounds every product to a multiply format and the block product does not.
-
-The kernels compute in binary32 or binary64 on the CPU and CUDA, and return
-a float32 or a float64 result accordingly. An Apple GPU has no float64, so
-it computes in binary32 only.
+   - **Fused mac, ``RNE``:** 1.29–1.30× (cheapest inner step, so decode is most
+     visible).
+   - **Fused mac, ``SR``:** 1.07–1.09×.
+   - **Split mac:** 0.40–0.41× (``RNE``) and 0.54–0.55× (``SR``)—faster than
+     dense split mac because the block product skips the multiply-format cast.

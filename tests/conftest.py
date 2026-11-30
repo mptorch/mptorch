@@ -1,5 +1,14 @@
+import os
+
 import pytest
 import torch
+
+# Triton 3.9 contracts a multiply and an add into an FMA in the kernels Inductor
+# generates around the ops (our kernels are not Triton's), unless told
+# otherwise, and warns that 3.10 stops by default. The suite takes 3.10's
+# default now, which is also eager's: eager runs the two as separate kernels.
+# Triton reads it when it compiles a kernel, after this module is imported.
+os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "0")
 
 
 @pytest.fixture(scope="function", autouse=True)
@@ -9,13 +18,31 @@ def seed(request):
     to run. The seed is 1234 unless the test carries
     ``tests.markers.parametrize_seed(...)``, which supplies each of its values
     through ``request.param``. Returns the seed in use, for a test that wants
-    to seed a generator of its own the same way."""
+    to seed a generator of its own the same way.
+
+    A CUDA error such as an illegal memory access is sticky: once a kernel has
+    raised one, every later CUDA call in the process fails, and this fixture
+    would turn each remaining test, CPU ones included, into an error. The
+    session stops at the first such call instead, so that the report ends at
+    the test that broke the context rather than burying it under thousands of
+    errors."""
     if hasattr(request, "param"):
         value = request.param
     else:
         value = 1234  # no parametrize_seed on the test
-    torch.manual_seed(value)
-    torch.cuda.manual_seed(value)
+    try:
+        # torch.manual_seed seeds every CUDA device too, so it is the first
+        # call to fail
+        torch.manual_seed(value)
+        torch.cuda.manual_seed(value)
+    except RuntimeError as error:  # torch.AcceleratorError is a RuntimeError
+        pytest.exit(
+            f"CUDA is unusable before {request.node.nodeid}: {error}\n"
+            "An earlier CUDA test left a sticky error; it is the first CUDA failure "
+            "reported above. Rerun that test alone with CUDA_LAUNCH_BLOCKING=1 to see "
+            "the kernel that raised it.",
+            returncode=1,
+        )
     torch.backends.cudnn.deterministic = True
     return value
 

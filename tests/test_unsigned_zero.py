@@ -2,19 +2,19 @@
 No quantizer and no GEMM returns -0.0.
 
 IEEE P3109 has a single zero, code point 0, and it is unsigned: in a signed
-binaryK the encoding that would hold -0.0 is the format's NaN, and superfp
-spends no code on a negative zero either. The kernels simulate a format's
-values in a carrier, binary32 or binary64, that does have -0.0 and produces it
-readily: an underflow that keeps its sign, a directed mode negating a magnitude
-that rounded away, a -0.0 input passed through. So every zero a cast returns
-has to be made +0.0, and the casts do it where the zero is made rather than on
-the way out: the clip functions of mptorch/csrc/common/bit_helper.h drop the
-sign with the magnitude, superfp's region arms return a bare zero, the
-float-arithmetic fast paths select +0.0, and the one signed zero that can still
-arise afterwards, a directed mode's negation of a magnitude that rounded to
-zero, is handled by bit_helper.h's negate_magnitude. The checks here are on
-the sign bit, because -0.0 == 0.0 is true and a value comparison, which is what
-the rest of the suite makes, lets a -0.0 through.
+format, binaryK or superfp, the encoding that would hold -0.0 is the format's
+NaN. The kernels simulate a format's values in a carrier, binary32 or binary64,
+that does have -0.0 and produces it readily: an underflow that keeps its sign,
+a directed mode negating a magnitude that rounded away, a -0.0 input passed
+through. So every zero a cast returns has to be made +0.0, and the casts do it
+where the zero is made rather than on the way out: the clip functions of
+mptorch/csrc/common/bit_helper.h drop the sign with the magnitude, superfp's
+region arms return a bare zero, the float-arithmetic fast paths select +0.0,
+and the one signed zero that can still arise afterwards, a directed mode's
+negation of a magnitude that rounded to zero, is handled by bit_helper.h's
+negate_magnitude. The checks here are on the sign bit, because -0.0 == 0.0 is
+true and a value comparison, which is what the rest of the suite makes, lets a
+-0.0 through.
 
 A float64 tensor is rounded in binary64 by separate instantiations of the same
 casts, so the elementwise and GEMM checks run again on float64 inputs down to
@@ -84,7 +84,7 @@ SUPERFP_FORMATS = [
     (3, 4, 1, 7),
     (4, 4, 2, 7),
     (2, 3, 1, 3),
-    (0, 4, 1, 7),
+    (0, 4, 3, 7),
     (5, 5, 1, 15),
     (3, 4, 8, 7),
 ]
@@ -92,7 +92,7 @@ SUPERFP_FORMATS = [
 # SR repeats the probe so each input draws several times, which is what
 # reaches the rounding-up and the rounding-down arm of every value.
 SR_REPEATS = 16
-DETERMINISTIC = [m for m in RoundMode if m is not RoundMode.SR]
+DETERMINISTIC = [m for m in RoundMode if not m.is_stochastic]
 
 
 def _probe() -> torch.Tensor:
@@ -126,7 +126,7 @@ BINARYK_FORMATS64 = [
     (63, 53, None),
     (14, 4, 1019),
 ]
-SUPERFP_FORMATS64 = [(3, 4, 1, 7), (0, 4, 1, 7), (20, 10, 1020, 511), (3, 4, 1, 917)]
+SUPERFP_FORMATS64 = [(3, 4, 1, 7), (0, 4, 3, 7), (20, 10, 1020, 511), (3, 4, 1, 917)]
 
 # (wl, fl): a step below 1, of 4, of 2**-120 near binary32's subnormals, and
 # 22 or 23 magnitude bits, all of binary32's mantissa unsigned; in binary64 the
@@ -166,14 +166,14 @@ def test_binaryK_quantize(device, inplace, carrier, signed, subnormals_mode):
     for (K, P, bias), saturation_mode, mode in itertools.product(
         BINARYK_FORMATS64 if wide else BINARYK_FORMATS, SaturationMode, RoundMode
     ):
-        xs = x.repeat(SR_REPEATS) if mode is RoundMode.SR else x
+        xs = x.repeat(SR_REPEATS) if mode.is_stochastic else x
         out = quantize(
             xs.to(device, copy=inplace),
             K,
             P,
             bias=bias,
             # binary64 draws from its 52 significand bits, which P = 53 fills
-            prng_bits=(min(8, 52 - (P - 1)) if wide else 8) if mode is RoundMode.SR else 0,
+            prng_bits=(min(8, 52 - (P - 1)) if wide else 8) if mode.is_stochastic else 0,
             is_signed=signed,
             rounding_mode=mode,
             saturation_mode=saturation_mode,
@@ -199,14 +199,14 @@ def test_superfp_quantize(device, inplace, carrier, signed):
     for (man_bits, exp_bits, normal_binades, bias), saturation_mode, mode in itertools.product(
         SUPERFP_FORMATS64 if wide else SUPERFP_FORMATS, SaturationMode, RoundMode
     ):
-        xs = x.repeat(SR_REPEATS) if mode is RoundMode.SR else x
+        xs = x.repeat(SR_REPEATS) if mode.is_stochastic else x
         out = quantize(
             xs.to(device, copy=inplace),
             man_bits,
             exp_bits,
             normal_binades,
             bias,
-            prng_bits=8 if mode is RoundMode.SR else 0,
+            prng_bits=8 if mode.is_stochastic else 0,
             is_signed=signed,
             rounding_mode=mode,
             saturation_mode=saturation_mode,
@@ -236,10 +236,10 @@ def test_fixedpoint_quantize(device, inplace, carrier, signed, symmetric):
     for (wl, fl), mode in itertools.product(
         FIXEDPOINT_FORMATS64 if wide else FIXEDPOINT_FORMATS, RoundMode
     ):
-        xs = x.repeat(SR_REPEATS) if mode is RoundMode.SR else x
+        xs = x.repeat(SR_REPEATS) if mode.is_stochastic else x
         mag_bits = wl - (1 if signed else 0)
         # the random bits fit beside the magnitude bits in the carrier's mantissa
-        prng_bits = min(8, (52 if wide else 23) - mag_bits) if mode is RoundMode.SR else 0
+        prng_bits = min(8, (52 if wide else 23) - mag_bits) if mode.is_stochastic else 0
         out = quantize(
             xs.to(device, copy=inplace),
             wl,
@@ -264,7 +264,7 @@ def test_storage_dtypes(device, dtype):
     x = _probe().to(dtype)
     failures = []
     for mode in RoundMode:
-        prng_bits = 4 if mode is RoundMode.SR else 0
+        prng_bits = 4 if mode.is_stochastic else 0
         for subnormals_mode in (SubnormalsMode.SUBNORMALS, SubnormalsMode.NORMALS):
             out = binaryK_quantize(
                 x.to(device),
@@ -325,7 +325,7 @@ def _gemm(op: str, a, b, mode: RoundMode, subnormals_mode: SubnormalsMode) -> to
     (smallest subnormal 2^-10). superfp: multiply in m12e8n254b127 (normal down
     to 2^-125), accumulate in m3e4n1b7 (underflows below 2^-112). The mixed ops
     put every element on slot 0, which is the same pair."""
-    prng = 4 if mode is RoundMode.SR else 0
+    prng = 4 if mode.is_stochastic else 0
     idx = torch.zeros(M, N, dtype=torch.int32, device=a.device)
     if op == "binaryK split":
         return binaryK_matmul(
@@ -485,9 +485,9 @@ def test_gemm_backends_agree_on_zero(op, dtype):
 #
 # KAHAN's `t - s` and its compensation, BLOCK's and TREE's fold into an
 # unrounded total: carrier arithmetic with, in some configurations, no cast
-# after it, which is where T2 found the NAIVE GEMM's leak. The argument that
-# none of them can return -0.0 (every sum starts from +0.0, no cast returns
-# -0.0, and x + y is -0.0 only when both are) is in
+# after it, which is where a NAIVE GEMM leaked -0.0 before c7da4c6. The
+# argument that none of them can return -0.0 (every sum starts from +0.0, no
+# cast returns -0.0, and x + y is -0.0 only when both are) is in
 # csrc/common/gemm_accumulate.h; this is the check.
 
 ALGORITHMS = [
@@ -503,7 +503,7 @@ MAC_KINDS = ["split", "split exact sum", "fused", "fused unrounded"]
 def _accumulated_mac(family: str, kind: str, algorithm, block_size, mode: RoundMode, outer: bool):
     """`_gemm`'s formats as a mac under `algorithm`: a multiply format that
     holds the products and an accumulate format they cancel below."""
-    prng = 4 if mode is RoundMode.SR else 0
+    prng = 4 if mode.is_stochastic else 0
     if family == "binaryK":
         mul, acc = BinaryK(16, 13, prng_bits=prng), BinaryK(8, 4, prng_bits=prng)
     else:
@@ -621,9 +621,9 @@ def _block_formats():
 @pytest.mark.parametrize("fmt", range(10))
 def test_block_formats(device, fmt):
     """block_quantize, block_quantize_ and block_unpack return no -0.0 in any
-    rounding mode (dev/continuation_plan.md, phase D, decision 7): the encoder
-    never writes the sign-only code, the decoder reads it as +0.0, and a
-    product that underflows is +0.0. The probe reaches every binade, so some
+    rounding mode (the library's one zero, though OCP MX allows both): the
+    encoder never writes the sign-only code, the decoder reads it as +0.0, and
+    a product that underflows is +0.0. The probe reaches every binade, so some
     of every block's values round to zero from below its smallest value."""
     from mptorch.quant import block_pack, block_quantize, block_quantize_, block_unpack
 

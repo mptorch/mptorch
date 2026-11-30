@@ -1,7 +1,7 @@
 """The format vocabulary of ``mptorch.quant.mac`` against the flat GEMM wrappers.
 
 Formats have two spellings. The schema tier is the eight ``*_matmul*`` wrappers
-in ``quant/ops.py``, one per op with every schema argument spelled out. The value
+in ``mptorch.quant.ops``, one per op with every schema argument spelled out. The value
 tier is ``BinaryK``/``SuperFP``, ``Quant``, ``SplitMac``/``FusedMac`` and
 ``Palette``, with ``qmm``/``qbmm``/``qmatmul``, ``QMatmul`` and ``Quantizer`` as the
 differentiable entry points built on it. The ops themselves take rank 2 or 3
@@ -25,9 +25,11 @@ import pytest
 import torch
 
 from mptorch import (
+    MXFP8_E4M3,
     AccumulateAlgorithm,
     BinaryK,
     FixedPoint,
+    Overflow,
     RoundMode,
     SaturationMode,
     SubnormalsMode,
@@ -51,17 +53,43 @@ from mptorch.quant import (
     superfp_quantize,
 )
 from mptorch.quant.mac import spec_for_mac
-from mptorch.quant.ops import (
+from mptorch.quant.ops.binaryk import (
+    _binaryK_accumulated_odd_spec,
     _binaryK_accumulated_spec,
+    _binaryK_fma_accumulated_odd_spec,
     _binaryK_fma_accumulated_spec,
+    _binaryK_fma_mixed_odd_spec,
     _binaryK_fma_mixed_spec,
+    _binaryK_fma_odd_spec,
     _binaryK_fma_spec,
+    _binaryK_mixed_odd_spec,
     _binaryK_mixed_spec,
+    _binaryK_odd_spec,
     _binaryK_spec,
+)
+from mptorch.quant.ops.cross import (
+    _binaryK_superfp_accumulated_odd_spec,
+    _binaryK_superfp_accumulated_spec,
+    _binaryK_superfp_odd_spec,
+    _binaryK_superfp_spec,
+    _superfp_binaryK_accumulated_odd_spec,
+    _superfp_binaryK_accumulated_spec,
+    _superfp_binaryK_odd_spec,
+    _superfp_binaryK_spec,
+)
+from mptorch.quant.ops.fixedpoint import _fixedpoint_fma_spec, _fixedpoint_spec
+from mptorch.quant.ops.superfp import (
+    _superfp_accumulated_odd_spec,
     _superfp_accumulated_spec,
+    _superfp_fma_accumulated_odd_spec,
+    _superfp_fma_accumulated_spec,
+    _superfp_fma_mixed_odd_spec,
     _superfp_fma_mixed_spec,
+    _superfp_fma_odd_spec,
     _superfp_fma_spec,
+    _superfp_mixed_odd_spec,
     _superfp_mixed_spec,
+    _superfp_odd_spec,
     _superfp_spec,
 )
 from tests.markers import available_devices, float64_devices
@@ -153,6 +181,180 @@ def test_fused_macs_resolve_to_flat_specs(rm):
     assert spec_for_mac(FusedMac(SuperFP(3, 4, 8, 7), rounding=rm)) == _superfp_fma_spec(
         fma_man_bits=3, fma_exp_bits=4, fma_normal_binades=8, fma_bias=7, rounding_mode=rm
     )
+
+
+@pytest.mark.parametrize("overflow", list(Overflow))
+@pytest.mark.parametrize("rm", [RoundMode.RNE, RoundMode.SR])
+def test_fixed_point_macs_resolve_to_flat_specs(rm, overflow):
+    """A ``SplitMac`` or ``FusedMac`` of ``FixedPoint`` formats equals its
+    ``_fixedpoint*_spec``, every field of either format carried over."""
+    mul = FixedPoint(12, 6, is_signed=False, prng_bits=4)
+    acc = FixedPoint(24, 8, symmetric=True, prng_bits=3)
+    if overflow is Overflow.SATURATE:  # a symmetric accumulator has no modulus to wrap in
+        assert spec_for_mac(SplitMac(mul, acc, rounding=rm)) == _fixedpoint_spec(
+            mul_wl=12, mul_fl=6, mul_is_signed=False, mul_prng_bits=4, acc_wl=24, acc_fl=8,
+            acc_symmetric=True, acc_prng_bits=3, rounding_mode=rm,
+        )  # fmt: skip
+    fma = FixedPoint(20, 4, prng_bits=2)
+    assert spec_for_mac(FusedMac(fma, rounding=rm, overflow=overflow)) == _fixedpoint_fma_spec(
+        fma_wl=20, fma_fl=4, fma_prng_bits=2, rounding_mode=rm, overflow=overflow
+    )
+
+
+@pytest.mark.parametrize("rm", [RoundMode.RNE, RoundMode.RU, RoundMode.SR])
+def test_odd_macs_resolve_to_flat_specs(rm):
+    """``carrier_rounding=RoundMode.RO`` resolves to the ``*_odd`` builders'
+    specs: the twin's schema arguments, the odd op, and the findings of the
+    twin plus the guarantee's (none for these formats)."""
+    odd: dict[str, Any] = dict(rounding=rm, carrier_rounding=RoundMode.RO)
+    assert spec_for_mac(FusedMac(BinaryK(8, 4), **odd)) == _binaryK_fma_odd_spec(
+        fma_K=8, fma_P=4, rounding_mode=rm
+    )
+    assert spec_for_mac(FusedMac(SuperFP(3, 4, 8, 7), **odd)) == _superfp_fma_odd_spec(
+        fma_man_bits=3, fma_exp_bits=4, fma_normal_binades=8, fma_bias=7, rounding_mode=rm
+    )
+    assert spec_for_mac(SplitMac(BinaryK(8, 4), BinaryK(16, 11), **odd)) == _binaryK_odd_spec(
+        mul_K=8, mul_P=4, acc_K=16, acc_P=11, rounding_mode=rm
+    )
+    sfp: dict[str, Any] = dict(man_bits=3, exp_bits=4, normal_binades=8, bias=7)
+    assert spec_for_mac(SplitMac(SuperFP(**sfp), None, **odd)) == _superfp_odd_spec(
+        **{f"mul_{k}": v for k, v in sfp.items()}, accumulate_quant=False, rounding_mode=rm
+    )
+    spec = spec_for_mac(FusedMac(BinaryK(8, 4), **odd))
+    plain = spec_for_mac(FusedMac(BinaryK(8, 4), rounding=rm))
+    assert spec.op is torch.ops.mptorch.custom_matmul_binaryK_fma_odd.default
+    assert spec.args == plain.args  # the twin's schema, argument for argument
+    assert FusedMac(BinaryK(8, 4), **odd) != FusedMac(BinaryK(8, 4), rounding=rm)  # memo key
+
+
+@pytest.mark.parametrize("rm", [RoundMode.RNE, RoundMode.RU, RoundMode.SR])
+def test_odd_palette_and_cross_family_macs_resolve_to_flat_specs(rm):
+    """The palette and cross-family macs under ``carrier_rounding=RoundMode.RO``
+    resolve to their ``*_odd`` builders' specs, on the twins' schemas."""
+    odd: dict[str, Any] = dict(rounding=rm, carrier_rounding=RoundMode.RO)
+    bk = Palette([BinaryK(8, 4), BinaryK(8, 3)])
+    sf = Palette([SuperFP(3, 4, 8, 7), SuperFP(2, 4, 8, 7)])
+    sfp: dict[str, Any] = dict(man_bits=[3, 2], exp_bits=[4, 4], normal_binades=[8, 8], bias=[7, 7])
+    bk_flat: dict[str, Any] = dict(mul_K=[8, 8], mul_P=[4, 3], acc_K=16, acc_P=11)
+    pairs = [
+        (
+            SplitMac(bk, BinaryK(16, 11), **odd),
+            _binaryK_mixed_odd_spec(**bk_flat, rounding_mode=rm),
+            _binaryK_mixed_spec(**bk_flat, rounding_mode=rm),
+        ),
+        (
+            SplitMac(sf, None, **odd),
+            _superfp_mixed_odd_spec(
+                **{f"mul_{k}": v for k, v in sfp.items()}, accumulate_quant=False, rounding_mode=rm
+            ),
+            _superfp_mixed_spec(
+                **{f"mul_{k}": v for k, v in sfp.items()}, accumulate_quant=False, rounding_mode=rm
+            ),
+        ),
+        (
+            FusedMac(bk, **odd),
+            _binaryK_fma_mixed_odd_spec(fma_K=[8, 8], fma_P=[4, 3], rounding_mode=rm),
+            _binaryK_fma_mixed_spec(fma_K=[8, 8], fma_P=[4, 3], rounding_mode=rm),
+        ),
+        (
+            FusedMac(sf, **odd),
+            _superfp_fma_mixed_odd_spec(
+                **{f"fma_{k}": v for k, v in sfp.items()}, rounding_mode=rm
+            ),
+            _superfp_fma_mixed_spec(**{f"fma_{k}": v for k, v in sfp.items()}, rounding_mode=rm),
+        ),
+        (
+            SplitMac(BinaryK(8, 4), SuperFP(3, 4, 8, 7), **odd),
+            _binaryK_superfp_odd_spec(
+                mul_K=8, mul_P=4, acc_man_bits=3, acc_exp_bits=4, acc_normal_binades=8,
+                acc_bias=7, rounding_mode=rm,
+            ),
+            _binaryK_superfp_spec(
+                mul_K=8, mul_P=4, acc_man_bits=3, acc_exp_bits=4, acc_normal_binades=8,
+                acc_bias=7, rounding_mode=rm,
+            ),
+        ),
+        (
+            SplitMac(SuperFP(3, 4, 8, 7), BinaryK(16, 11), **odd),
+            _superfp_binaryK_odd_spec(
+                mul_man_bits=3, mul_exp_bits=4, mul_normal_binades=8, mul_bias=7, acc_K=16,
+                acc_P=11, rounding_mode=rm,
+            ),
+            _superfp_binaryK_spec(
+                mul_man_bits=3, mul_exp_bits=4, mul_normal_binades=8, mul_bias=7, acc_K=16,
+                acc_P=11, rounding_mode=rm,
+            ),
+        ),
+    ]  # fmt: skip
+    for mac, want, plain in pairs:
+        spec = spec_for_mac(mac)
+        assert spec == want
+        assert str(spec.op) == str(plain.op).replace(".default", "_odd.default")
+        assert spec.args == plain.args and spec.mixed == plain.mixed
+
+
+@pytest.mark.parametrize("rm", [RoundMode.RNE, RoundMode.RU, RoundMode.SR])
+def test_odd_accumulated_macs_resolve_to_flat_specs(rm):
+    """KAHAN, BLOCK and TREE under ``carrier_rounding=RoundMode.RO`` resolve
+    to the ``*_accumulated_odd`` builders' specs, on the ``*_accumulated``
+    twins' schemas, the outer format included."""
+    odd: dict[str, Any] = dict(rounding=rm, carrier_rounding=RoundMode.RO)
+    K, B, T = AccumulateAlgorithm.KAHAN, AccumulateAlgorithm.BLOCK, AccumulateAlgorithm.TREE
+    sfp: dict[str, Any] = dict(man_bits=3, exp_bits=4, normal_binades=8, bias=7)
+    sf_outer: dict[str, Any] = dict(
+        outer_man_bits=5, outer_exp_bits=5, outer_normal_binades=16, outer_bias=15
+    )
+    pairs: list[tuple[SplitMac | FusedMac, dict[str, Any], Any, Any]] = [
+        (
+            SplitMac(BinaryK(8, 4), BinaryK(16, 11), accumulate_algorithm=K, **odd),
+            dict(mul_K=8, mul_P=4, acc_K=16, acc_P=11, accumulate_algorithm=K),
+            _binaryK_accumulated_odd_spec,
+            _binaryK_accumulated_spec,
+        ),
+        (
+            SplitMac(SuperFP(**sfp), None, accumulate_algorithm=T, block_size=4,
+                     outer=SuperFP(5, 5, 16, 15), **odd),
+            dict(**{f"mul_{k}": v for k, v in sfp.items()}, accumulate_quant=False,
+                 accumulate_algorithm=T, block_size=4, **sf_outer),
+            _superfp_accumulated_odd_spec,
+            _superfp_accumulated_spec,
+        ),
+        (
+            FusedMac(BinaryK(16, 11), accumulate_algorithm=B, block_size=8,
+                     outer=BinaryK(20, 14), **odd),
+            dict(fma_K=16, fma_P=11, accumulate_algorithm=B, block_size=8, outer_K=20,
+                 outer_P=14),
+            _binaryK_fma_accumulated_odd_spec,
+            _binaryK_fma_accumulated_spec,
+        ),
+        (
+            FusedMac(SuperFP(**sfp), accumulate_algorithm=K, **odd),
+            dict(**{f"fma_{k}": v for k, v in sfp.items()}, accumulate_algorithm=K),
+            _superfp_fma_accumulated_odd_spec,
+            _superfp_fma_accumulated_spec,
+        ),
+        (
+            SplitMac(BinaryK(8, 4), SuperFP(**sfp), accumulate_algorithm=B, block_size=4,
+                     outer=SuperFP(5, 5, 16, 15), **odd),
+            dict(mul_K=8, mul_P=4, **{f"acc_{k}": v for k, v in sfp.items()},
+                 accumulate_algorithm=B, block_size=4, **sf_outer),
+            _binaryK_superfp_accumulated_odd_spec,
+            _binaryK_superfp_accumulated_spec,
+        ),
+        (
+            SplitMac(SuperFP(**sfp), BinaryK(16, 11), accumulate_algorithm=T, block_size=16, **odd),
+            dict(**{f"mul_{k}": v for k, v in sfp.items()}, acc_K=16, acc_P=11,
+                 accumulate_algorithm=T, block_size=16),
+            _superfp_binaryK_accumulated_odd_spec,
+            _superfp_binaryK_accumulated_spec,
+        ),
+    ]  # fmt: skip
+    for mac, flat, odd_builder, builder in pairs:
+        spec = spec_for_mac(mac)
+        assert spec == odd_builder(**flat, rounding_mode=rm)
+        plain = builder(**flat, rounding_mode=rm)
+        assert str(spec.op) == str(plain.op).replace(".default", "_odd.default")
+        assert spec.args == plain.args and spec.stored == plain.stored
 
 
 def test_fused_mac_without_a_format_is_the_unrounded_step():
@@ -312,7 +514,7 @@ def test_a_naive_spec_is_what_it_was_before_the_other_algorithms():
     op and the arguments it named before they existed, and calling it costs
     what it did."""
     ops = torch.ops.mptorch
-    sfp = dict(man_bits=3, exp_bits=4, normal_binades=8, bias=7)
+    sfp: dict[str, Any] = dict(man_bits=3, exp_bits=4, normal_binades=8, bias=7)
     sfp_mul: dict[str, Any] = {f"mul_{k}": v for k, v in sfp.items()}
     sfp_fma: dict[str, Any] = {f"fma_{k}": v for k, v in sfp.items()}
     for spec, op, n_args in (
@@ -388,6 +590,143 @@ def test_a_carrier_must_name_one(build, error, match):
     raises ``ValueError`` naming the valid ones, and a string raises ``TypeError``."""
     with pytest.raises(error, match=match):
         build()
+
+
+# ------------------------------------------------------------------------------------
+# The namespace of ``mptorch.number``.
+
+# The names ``mptorch.number`` had as a single module: its ``__all__``, and
+# beside it the checks ``mptorch.quant`` and ``dev/benchmarks`` call and
+# ``ScaleRounding``.
+_NUMBER_ALL = (
+    "SaturationMode",
+    "Domain",
+    "SubnormalsMode",
+    "RoundMode",
+    "AccumulateAlgorithm",
+    "Number",
+    "FloatFormat",
+    "BinaryK",
+    "SuperFP",
+    "BlockFormat",
+    "FixedPoint",
+    "FormatRangeWarning",
+    "E8M0",
+    "E4M3",
+    "E5M2",
+    "E2M1",
+    "E2M3",
+    "E3M2",
+    "MXFP8_E4M3",
+    "MXFP8_E5M2",
+    "MXFP6_E2M3",
+    "MXFP6_E3M2",
+    "MXFP4_E2M1",
+    "NVFP4",
+    "bfp",
+)
+# The names ``__all__`` gained after the split.
+_NUMBER_SINCE = ("Overflow", "ScaleRounding")
+_NUMBER_BESIDE_ALL = (
+    "check_binaryK",
+    "check_superfp",
+    "check_fixedpoint",
+    "check_binaryK_carrier",
+    "check_superfp_carrier",
+    "check_fixedpoint_carrier",
+    "check_binaryK_storage",
+    "check_superfp_storage",
+    "check_fixedpoint_storage",
+    "check_block_carrier",
+    "check_block_storage",
+)
+
+
+def test_the_package_keeps_every_name_number_py_had():
+    """``mptorch.number`` became a package of one module per format family. Its
+    ``__all__`` is the module's and the names added since, every name a caller
+    imported from it resolves,
+    each class is its submodule's own, and a pickle written before the split,
+    which names ``mptorch.number.BinaryK``, still loads."""
+    import pickle
+
+    import mptorch.number as number
+    from mptorch.number import binaryk, modes
+
+    assert tuple(n for n in number.__all__ if n not in _NUMBER_SINCE) == _NUMBER_ALL
+    assert set(_NUMBER_SINCE) <= set(number.__all__)
+    for name in _NUMBER_ALL + _NUMBER_SINCE + _NUMBER_BESIDE_ALL:
+        assert hasattr(number, name), name
+    assert number.BinaryK is binaryk.BinaryK and number.RoundMode is modes.RoundMode
+
+    f = BinaryK(8, 4, saturation=SaturationMode.SAT_FINITE)
+    now = pickle.dumps(f, protocol=0)  # protocol 0 names each class as text
+    assert b"mptorch.number.binaryk\nBinaryK" in now
+    before = now.replace(b"mptorch.number.binaryk\n", b"mptorch.number\n").replace(
+        b"mptorch.number.modes\n", b"mptorch.number\n"
+    )
+    assert b"mptorch.number.binaryk" not in before and b"mptorch.number.modes" not in before
+    assert pickle.loads(now) == f and pickle.loads(before) == f
+
+
+# What `mptorch/quant/ops.py` exported, and the public names of `quant/block.py`,
+# which moved into the package as `ops/block.py`.
+_OPS_ALL = (
+    "binaryK_quantize",
+    "binaryK_quantize_",
+    "superfp_quantize",
+    "superfp_quantize_",
+    "fixedpoint_quantize",
+    "fixedpoint_quantize_",
+    "binaryK_matmul",
+    "superfp_matmul",
+    "binaryK_matmul_fma",
+    "superfp_matmul_fma",
+    "binaryK_matmul_mixed",
+    "superfp_matmul_mixed",
+    "binaryK_matmul_fma_mixed",
+    "superfp_matmul_fma_mixed",
+    "binaryK_superfp_matmul",
+    "superfp_binaryK_matmul",
+)
+# The fixed-point GEMMs, which the package gained after the split.
+_FIXEDPOINT_GEMMS = ("fixedpoint_matmul", "fixedpoint_matmul_fma")
+_BLOCK_PUBLIC = (
+    "BlockPacked",
+    "block_matmul",
+    "block_pack",
+    "block_quantize",
+    "block_quantize_",
+    "block_project",
+    "block_unpack",
+)
+
+
+def test_the_ops_package_keeps_every_public_name():
+    """``mptorch.quant.ops`` became a package of one module per format family,
+    and ``quant/block.py`` moved into it. Every public name of the two old
+    modules resolves from ``mptorch.quant.ops`` and from ``mptorch.quant``,
+    each is its family module's own, and a pickle that names a quantizer by
+    its old path, ``mptorch.quant.ops.binaryK_quantize``, still loads."""
+    import functools
+    import pickle
+
+    import mptorch.quant as quant
+    import mptorch.quant.ops as ops
+    from mptorch.quant.ops import binaryk, block
+
+    assert tuple(ops.__all__) == _OPS_ALL + _FIXEDPOINT_GEMMS + _BLOCK_PUBLIC
+    for name in _OPS_ALL + _FIXEDPOINT_GEMMS + _BLOCK_PUBLIC:
+        assert getattr(ops, name) is getattr(quant, name), name
+    assert ops.binaryK_matmul is binaryk.binaryK_matmul
+    assert quant.BlockPacked is block.BlockPacked
+
+    q = functools.partial(ops.binaryK_quantize, K=8, P=4)
+    now = pickle.dumps(q, protocol=0)  # protocol 0 names each function as text
+    assert b"mptorch.quant.ops.binaryk\nbinaryK_quantize" in now
+    before = now.replace(b"mptorch.quant.ops.binaryk\n", b"mptorch.quant.ops\n")
+    assert b"mptorch.quant.ops.binaryk" not in before
+    assert pickle.loads(before).func is ops.binaryK_quantize
 
 
 # ------------------------------------------------------------------------------------
@@ -495,10 +834,14 @@ def test_palette_rejects_mixed_families():
         Palette([BinaryK(8, 4), SuperFP(3, 4, 8, 7)])
 
 
-def test_palette_rejects_a_family_with_no_gemm():
-    """A fixed-point format has an elementwise quantizer and no GEMM kernel yet."""
-    with pytest.raises(TypeError, match="no GEMM kernel takes FixedPoint"):
-        Palette([FixedPoint(8, 4)])
+def test_palette_rejects_a_family_no_mac_slot_takes():
+    """A block format's GEMM is ``BlockMac``'s. A fixed-point slot is a palette
+    of one format, which the mac then holds to one."""
+    with pytest.raises(TypeError, match="got BlockFormat: a block format's GEMM is BlockMac's"):
+        Palette([MXFP8_E4M3])
+    with pytest.raises(TypeError, match="got str"):
+        Palette(["E4M3"])  # ty: ignore[invalid-argument-type]
+    assert len(Palette([FixedPoint(8, 4)])) == 1
 
 
 def test_palette_rejects_empty_and_oversized():
@@ -510,9 +853,11 @@ def test_palette_rejects_empty_and_oversized():
 
 
 def test_split_mac_mixes_families_one_format_per_slot():
-    """A multiply in one family and an accumulate in the other is roadmap item
-    R-1's cross-family op (``tests/test_cross_family.py`` holds its numbers);
-    a palette in either slot has no op to select, and says so."""
+    """A multiply in one family and an accumulate in the other is a
+    cross-family op, ``custom_matmul_binaryK_superfp`` or
+    ``custom_matmul_superfp_binaryK`` (``tests/test_cross_family.py`` holds
+    their numbers); a palette in either slot has no op to select, and says
+    so."""
     bk, sf = BinaryK(8, 4), SuperFP(3, 4, 8, 7)
     ops = torch.ops.mptorch
     assert spec_for_mac(SplitMac(bk, sf)).op is ops.custom_matmul_binaryK_superfp.default
@@ -925,8 +1270,8 @@ def test_scale_rounding_resolves_and_compares_by_the_rule():
 def test_block_mac_resolves_to_the_flat_spec():
     from mptorch import MXFP8_E4M3
     from mptorch.quant import BlockMac
-    from mptorch.quant.block import _block_gemm_spec
     from mptorch.quant.mac import spec_for_block_mac
+    from mptorch.quant.ops.block import _block_gemm_spec
 
     for acc, fused, rm, alg, bs, outer, epilogue in itertools.product(
         (None, BinaryK(16, 11)),

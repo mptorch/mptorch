@@ -1,4 +1,10 @@
 #include "gemm_backend.h"
+#include "../common/carrier_odd_accumulate.h"
+#include "../common/carrier_odd_mixed.h"
+#if defined(MPTORCH_COUNTING)
+#include "../common/fixedpoint_counted.h"
+#include "../common/gemm_counted.h"
+#endif
 #include "../cpu/utils.h" // draw_cpu_seed
 #include "launch_params.h"
 #include "metal_runtime.h"
@@ -15,10 +21,10 @@ namespace mptorch::gemm_mps
 
     // Writes `mpt_args()` for gemm.metal: the Args struct value-initialized,
     // then every field the schema set, by name, so that the Metal compiler
-    // checks each name against the struct it is compiled from. What cannot
-    // be checked there is a field this file does not know about, which would
-    // stay zero on the device; the size assertions in the args_source
-    // functions below catch the struct growing one.
+    // checks each name against the struct it compiles. What it cannot check
+    // is a field this file does not know about, which would stay zero on the
+    // device; the size assertions in the write functions below catch a
+    // struct that grows one.
     class ArgsWriter
     {
     public:
@@ -65,6 +71,17 @@ namespace mptorch::gemm_mps
         set(field + ".sat", c.sat);
         set(field + ".prng_bits", int64_t{c.prng_bits});
       }
+      void set(const std::string &field, const FixedPointWidths &w)
+      {
+        set(field + ".wl", int64_t{w.wl});
+        set(field + ".fl", int64_t{w.fl});
+      }
+      void set(const std::string &field, const FixedPointCommon &c)
+      {
+        set(field + ".is_signed", c.is_signed);
+        set(field + ".symmetric", c.symmetric);
+        set(field + ".prng_bits", int64_t{c.prng_bits});
+      }
       // A palette's per-slot list: only the n_fmt slots the op fills.
       template <class W>
       void set_slots(const std::string &field, const W (&slots)[MAX_GEMM_FORMATS], int n_fmt)
@@ -90,16 +107,18 @@ namespace mptorch::gemm_mps
       std::string out_;
     };
 
-    // The component structs, whose every field the writer above sets.
+    // The component structs, every field of which the writer above sets.
     static_assert(sizeof(BinaryKWidths) == 3 * sizeof(int), "set() every new BinaryKWidths field");
     static_assert(sizeof(SuperfpWidths) == 4 * sizeof(int), "set() every new SuperfpWidths field");
     static_assert(sizeof(BinaryKCommon) == 16, "set() every new BinaryKCommon field");
     static_assert(sizeof(SuperfpCommon) == 12, "set() every new SuperfpCommon field");
+    static_assert(sizeof(FixedPointWidths) == 2 * sizeof(int), "set() every new FixedPointWidths field");
+    static_assert(sizeof(FixedPointCommon) == 8, "set() every new FixedPointCommon field");
 
-    // The fields of the single-format Args, under `at` ("" for the Args
-    // itself, "base." inside an AccumulateArgs). The size assertions are each
-    // struct's size with the fields written here; a new field changes it and
-    // stops the build here.
+    // The fields of the single-format Args, under the prefix `at` ("" for the
+    // Args itself, "base." inside an AccumulateArgs). Each size assertion is
+    // the struct's size with exactly the fields written here, so a new field
+    // changes the size and stops the build here.
     void write(ArgsWriter &w, const std::string &at, const BinaryKSplitArgs &a)
     {
       static_assert(sizeof(BinaryKSplitArgs) == 60, "write every BinaryKSplitArgs field");
@@ -137,7 +156,7 @@ namespace mptorch::gemm_mps
     }
 
     // The cross-family split macs (common/gemm_cross.h): their accumulate
-    // format is always there, so there is no flag.
+    // format is always present, so there is no accumulate_quant flag.
     template <class MulW, class MulC, class AccW, class AccC>
     void write(ArgsWriter &w, const std::string &at, const CrossSplitArgs<MulW, MulC, AccW, AccC> &a)
     {
@@ -149,8 +168,8 @@ namespace mptorch::gemm_mps
       w.set(at + "acc_c", a.acc_c);
     }
 
-    // The block GEMM's split mac (common/gemm_block.h): the carrier's
-    // product, and the sum's format.
+    // The block GEMM's split mac (common/gemm_block.h): the product in the
+    // carrier, and the sum's format.
     void write(ArgsWriter &w, const std::string &at, const BlockSplitArgs &a)
     {
       static_assert(sizeof(BlockSplitArgs) == 32, "write every BlockSplitArgs field");
@@ -159,7 +178,100 @@ namespace mptorch::gemm_mps
       w.set(at + "acc_c", a.acc_c);
     }
 
-    // An AccumulateArgs: its base's fields, then the accumulation's.
+    // The fixed-point GEMM's Args (common/fixedpoint_gemm.h): the carrier
+    // path's, and the integer accumulator's, which also carries `wide` (always
+    // false here: the drivers refuse a wide result on MPS).
+    void write(ArgsWriter &w, const std::string &at, const FixedPointSplitArgs &a)
+    {
+      static_assert(sizeof(FixedPointSplitArgs) == 32, "write every FixedPointSplitArgs field");
+      w.set(at + "mul", a.mul);
+      w.set(at + "acc", a.acc);
+      w.set(at + "mul_c", a.mul_c);
+      w.set(at + "acc_c", a.acc_c);
+    }
+
+    template <bool FUSED, bool WRAP>
+    void write(ArgsWriter &w, const std::string &at, const FixedPointIntArgs<FUSED, WRAP> &a)
+    {
+      static_assert(sizeof(FixedPointIntArgs<FUSED, WRAP>) == 36, "write every FixedPointIntArgs field");
+      w.set(at + "mul", a.mul);
+      w.set(at + "acc", a.acc);
+      w.set(at + "mul_c", a.mul_c);
+      w.set(at + "acc_c", a.acc_c);
+      w.set(at + "wide", a.wide);
+    }
+
+    // The palette Args: one list per format field, n_fmt slots of each.
+    void write(ArgsWriter &w, const std::string &at, const BinaryKSplitMixedArgs &a)
+    {
+      static_assert(sizeof(BinaryKSplitMixedArgs) == 232, "write every BinaryKSplitMixedArgs field");
+      w.set(at + "n_fmt", int64_t{a.n_fmt});
+      w.set_slots(at + "mul", a.mul, a.n_fmt);
+      w.set(at + "mul_c", a.mul_c);
+      w.set(at + "accumulate_quant", a.accumulate_quant);
+      w.set_slots(at + "acc", a.acc, a.n_fmt);
+      w.set(at + "acc_c", a.acc_c);
+    }
+
+    void write(ArgsWriter &w, const std::string &at, const SuperfpSplitMixedArgs &a)
+    {
+      static_assert(sizeof(SuperfpSplitMixedArgs) == 288, "write every SuperfpSplitMixedArgs field");
+      w.set(at + "n_fmt", int64_t{a.n_fmt});
+      w.set_slots(at + "mul", a.mul, a.n_fmt);
+      w.set(at + "mul_c", a.mul_c);
+      w.set(at + "accumulate_quant", a.accumulate_quant);
+      w.set_slots(at + "acc", a.acc, a.n_fmt);
+      w.set(at + "acc_c", a.acc_c);
+    }
+
+    void write(ArgsWriter &w, const std::string &at, const BinaryKFusedMixedArgs &a)
+    {
+      static_assert(sizeof(BinaryKFusedMixedArgs) == 116, "write every BinaryKFusedMixedArgs field");
+      w.set(at + "n_fmt", int64_t{a.n_fmt});
+      w.set_slots(at + "fma", a.fma, a.n_fmt);
+      w.set(at + "fma_c", a.fma_c);
+    }
+
+    void write(ArgsWriter &w, const std::string &at, const SuperfpFusedMixedArgs &a)
+    {
+      static_assert(sizeof(SuperfpFusedMixedArgs) == 144, "write every SuperfpFusedMixedArgs field");
+      w.set(at + "n_fmt", int64_t{a.n_fmt});
+      w.set_slots(at + "fma", a.fma, a.n_fmt);
+      w.set(at + "fma_c", a.fma_c);
+    }
+
+    // The odd carrier step's Args (common/carrier_odd.h, carrier_odd_mixed.h):
+    // a wrapper around the op's Args, which is all it holds, plus, for a
+    // palette, its own copy of n_fmt.
+    template <class Base>
+    void write(ArgsWriter &w, const std::string &at, const OddArgs<Base> &a)
+    {
+      static_assert(sizeof(OddArgs<Base>) == sizeof(Base), "write every OddArgs field");
+      write(w, at + "base.", a.base);
+    }
+
+    template <class Base>
+    void write(ArgsWriter &w, const std::string &at, const OddPaletteArgs<Base> &a)
+    {
+      static_assert(sizeof(OddPaletteArgs<Base>) == sizeof(Base) + sizeof(int),
+                    "write every OddPaletteArgs field");
+      write(w, at + "base.", a.base);
+      w.set(at + "n_fmt", int64_t{a.n_fmt});
+    }
+
+    // The Metal name of each Args type the odd ops wrap.
+    const char *name_of(const BinaryKSplitArgs &) { return "BinaryKSplitArgs"; }
+    const char *name_of(const BinaryKFusedArgs &) { return "BinaryKFusedArgs"; }
+    const char *name_of(const SuperfpSplitArgs &) { return "SuperfpSplitArgs"; }
+    const char *name_of(const SuperfpFusedArgs &) { return "SuperfpFusedArgs"; }
+    const char *name_of(const BinaryKSuperfpArgs &) { return "BinaryKSuperfpArgs"; }
+    const char *name_of(const SuperfpBinaryKArgs &) { return "SuperfpBinaryKArgs"; }
+    const char *name_of(const BinaryKSplitMixedArgs &) { return "BinaryKSplitMixedArgs"; }
+    const char *name_of(const BinaryKFusedMixedArgs &) { return "BinaryKFusedMixedArgs"; }
+    const char *name_of(const SuperfpSplitMixedArgs &) { return "SuperfpSplitMixedArgs"; }
+    const char *name_of(const SuperfpFusedMixedArgs &) { return "SuperfpFusedMixedArgs"; }
+
+    // An AccumulateArgs: its base's fields, then the accumulation's own.
     template <class Base>
     std::string accumulated_source(const char *base, const AccumulateArgs<Base> &a)
     {
@@ -172,8 +284,8 @@ namespace mptorch::gemm_mps
       w.set("alg", a.alg);
       w.set("block_size", int64_t{a.block_size});
       w.set("outer_quant", a.outer_quant);
-      // An outer format that is off arrives as zero widths, which the
-      // device's Builder never derives a cast from (gemm_accumulate.h).
+      // An outer format that is off arrives as zero widths, from which the
+      // device's Builder never derives a cast (gemm_accumulate.h).
       w.set("outer", a.outer);
       w.set("outer_c", a.outer_c);
       return w.str();
@@ -190,14 +302,8 @@ namespace mptorch::gemm_mps
 
   std::string MpsBackend::args_source(const BinaryKSplitMixedArgs &a)
   {
-    static_assert(sizeof(BinaryKSplitMixedArgs) == 232, "write every BinaryKSplitMixedArgs field");
     ArgsWriter w("BinaryKSplitMixedArgs");
-    w.set("n_fmt", int64_t{a.n_fmt});
-    w.set_slots("mul", a.mul, a.n_fmt);
-    w.set("mul_c", a.mul_c);
-    w.set("accumulate_quant", a.accumulate_quant);
-    w.set_slots("acc", a.acc, a.n_fmt);
-    w.set("acc_c", a.acc_c);
+    write(w, "", a);
     return w.str();
   }
 
@@ -210,11 +316,8 @@ namespace mptorch::gemm_mps
 
   std::string MpsBackend::args_source(const BinaryKFusedMixedArgs &a)
   {
-    static_assert(sizeof(BinaryKFusedMixedArgs) == 116, "write every BinaryKFusedMixedArgs field");
     ArgsWriter w("BinaryKFusedMixedArgs");
-    w.set("n_fmt", int64_t{a.n_fmt});
-    w.set_slots("fma", a.fma, a.n_fmt);
-    w.set("fma_c", a.fma_c);
+    write(w, "", a);
     return w.str();
   }
 
@@ -227,14 +330,8 @@ namespace mptorch::gemm_mps
 
   std::string MpsBackend::args_source(const SuperfpSplitMixedArgs &a)
   {
-    static_assert(sizeof(SuperfpSplitMixedArgs) == 288, "write every SuperfpSplitMixedArgs field");
     ArgsWriter w("SuperfpSplitMixedArgs");
-    w.set("n_fmt", int64_t{a.n_fmt});
-    w.set_slots("mul", a.mul, a.n_fmt);
-    w.set("mul_c", a.mul_c);
-    w.set("accumulate_quant", a.accumulate_quant);
-    w.set_slots("acc", a.acc, a.n_fmt);
-    w.set("acc_c", a.acc_c);
+    write(w, "", a);
     return w.str();
   }
 
@@ -247,11 +344,8 @@ namespace mptorch::gemm_mps
 
   std::string MpsBackend::args_source(const SuperfpFusedMixedArgs &a)
   {
-    static_assert(sizeof(SuperfpFusedMixedArgs) == 144, "write every SuperfpFusedMixedArgs field");
     ArgsWriter w("SuperfpFusedMixedArgs");
-    w.set("n_fmt", int64_t{a.n_fmt});
-    w.set_slots("fma", a.fma, a.n_fmt);
-    w.set("fma_c", a.fma_c);
+    write(w, "", a);
     return w.str();
   }
 
@@ -311,6 +405,157 @@ namespace mptorch::gemm_mps
     return accumulated_source("BlockSplitArgs", a);
   }
 
+  // The odd carrier step's Args, for the sixteen odd GEMM ops: four
+  // single-format ones, two cross-family ones, four palette ones and six
+  // accumulated ones.
+  template <class Base>
+  std::string MpsBackend::args_source(const OddArgs<Base> &a)
+  {
+    ArgsWriter w((std::string("OddArgs<mptorch::gemm::") + name_of(a.base) + ">").c_str());
+    write(w, "", a);
+    return w.str();
+  }
+
+  template <class Base>
+  std::string MpsBackend::args_source(const OddPaletteArgs<Base> &a)
+  {
+    ArgsWriter w((std::string("OddPaletteArgs<mptorch::gemm::") + name_of(a.base) + ">").c_str());
+    write(w, "", a);
+    return w.str();
+  }
+
+  template <class Base>
+  std::string MpsBackend::args_source(const AccumulateArgs<OddArgs<Base>> &a)
+  {
+    return accumulated_source(
+        (std::string("OddArgs<mptorch::gemm::") + name_of(a.base.base) + ">").c_str(), a);
+  }
+
+  template std::string MpsBackend::args_source(const OddArgs<BinaryKSplitArgs> &);
+  template std::string MpsBackend::args_source(const OddArgs<BinaryKFusedArgs> &);
+  template std::string MpsBackend::args_source(const OddArgs<SuperfpSplitArgs> &);
+  template std::string MpsBackend::args_source(const OddArgs<SuperfpFusedArgs> &);
+  template std::string MpsBackend::args_source(const OddArgs<BinaryKSuperfpArgs> &);
+  template std::string MpsBackend::args_source(const OddArgs<SuperfpBinaryKArgs> &);
+  template std::string MpsBackend::args_source(const OddPaletteArgs<BinaryKSplitMixedArgs> &);
+  template std::string MpsBackend::args_source(const OddPaletteArgs<BinaryKFusedMixedArgs> &);
+  template std::string MpsBackend::args_source(const OddPaletteArgs<SuperfpSplitMixedArgs> &);
+  template std::string MpsBackend::args_source(const OddPaletteArgs<SuperfpFusedMixedArgs> &);
+  template std::string MpsBackend::args_source(const AccumulateArgs<OddArgs<BinaryKSplitArgs>> &);
+  template std::string MpsBackend::args_source(const AccumulateArgs<OddArgs<BinaryKFusedArgs>> &);
+  template std::string MpsBackend::args_source(const AccumulateArgs<OddArgs<SuperfpSplitArgs>> &);
+  template std::string MpsBackend::args_source(const AccumulateArgs<OddArgs<SuperfpFusedArgs>> &);
+  template std::string MpsBackend::args_source(const AccumulateArgs<OddArgs<BinaryKSuperfpArgs>> &);
+  template std::string MpsBackend::args_source(const AccumulateArgs<OddArgs<SuperfpBinaryKArgs>> &);
+
+  // The fixed-point GEMM's Args: the carrier path, and the integer
+  // accumulator in its four instantiations (split or fused, saturating or
+  // wrapping), named with their template arguments.
+  std::string MpsBackend::args_source(const FixedPointSplitArgs &a)
+  {
+    ArgsWriter w("FixedPointSplitArgs");
+    write(w, "", a);
+    return w.str();
+  }
+
+  template <bool FUSED, bool WRAP>
+  std::string MpsBackend::args_source(const FixedPointIntArgs<FUSED, WRAP> &a)
+  {
+    ArgsWriter w((std::string("FixedPointIntArgs<") + (FUSED ? "true" : "false") + ", " +
+                  (WRAP ? "true" : "false") + ">")
+                     .c_str());
+    write(w, "", a);
+    return w.str();
+  }
+
+  template std::string MpsBackend::args_source(const FixedPointIntArgs<false, false> &);
+  template std::string MpsBackend::args_source(const FixedPointIntArgs<false, true> &);
+  template std::string MpsBackend::args_source(const FixedPointIntArgs<true, false> &);
+  template std::string MpsBackend::args_source(const FixedPointIntArgs<true, true> &);
+
+#if defined(MPTORCH_COUNTING)
+  namespace
+  {
+    const char *name_of(const FixedPointSplitArgs &)
+    {
+      return "FixedPointSplitArgs";
+    }
+
+    template <bool FUSED, bool WRAP>
+    std::string name_of(const FixedPointIntArgs<FUSED, WRAP> &)
+    {
+      return std::string("FixedPointIntArgs<") + (FUSED ? "true" : "false") + ", " +
+             (WRAP ? "true" : "false") + ">";
+    }
+  } // namespace
+
+  // The counted ops' Args, for the sixteen CountingArgs the counted binaryK
+  // and superfp ops build (four macs, four algorithms) and the five
+  // FixedPointCountingArgs of the fixed-point ones (the carrier path and the
+  // integer accumulator's four). Every field is written but `counts`, which
+  // the kernel's counts buffer stands for; the size assertions are the
+  // structs' sizes with those fields and the pointer.
+  template <class Base, AccumulateAlgorithm ALG>
+  std::string MpsBackend::args_source(const CountingArgs<Base, ALG> &a)
+  {
+    using Args = CountingArgs<Base, ALG>;
+    constexpr size_t fields = sizeof(Base) + 2 * sizeof(int) + sizeof(typename Args::Widths) +
+                              sizeof(typename Args::Common);
+    static_assert(sizeof(Args) == (fields + sizeof(void *) - 1) / sizeof(void *) * sizeof(void *) +
+                                      sizeof(void *),
+                  "write every CountingArgs field");
+    static const char *const algorithms[] = {"NAIVE", "KAHAN", "BLOCK", "TREE"};
+    ArgsWriter w((std::string("CountingArgs<mptorch::gemm::") + name_of(a.base) +
+                  ", AccumulateAlgorithm::" + algorithms[static_cast<int>(ALG)] + ">")
+                     .c_str());
+    write(w, "base.", a.base);
+    w.set("block_size", int64_t{a.block_size});
+    w.set("outer_quant", a.outer_quant);
+    // An outer format that is off arrives as zero widths, as in an
+    // AccumulateArgs, and the device's Builder never derives a cast from it.
+    w.set("outer", a.outer);
+    w.set("outer_c", a.outer_c);
+    return w.str();
+  }
+
+  template <class Args>
+  std::string MpsBackend::args_source(const FixedPointCountingArgs<Args> &a)
+  {
+    static_assert(sizeof(FixedPointCountingArgs<Args>) ==
+                      (sizeof(Args) + sizeof(void *) - 1) / sizeof(void *) * sizeof(void *) +
+                          sizeof(void *),
+                  "write every FixedPointCountingArgs field");
+    ArgsWriter w(
+        (std::string("FixedPointCountingArgs<mptorch::gemm::") + name_of(a.base) + ">").c_str());
+    write(w, "base.", a.base);
+    return w.str();
+  }
+
+#define MPTORCH_COUNTING_ARGS(BASE)                                                                \
+  template std::string MpsBackend::args_source(                                                    \
+      const CountingArgs<BASE, AccumulateAlgorithm::NAIVE> &);                                     \
+  template std::string MpsBackend::args_source(                                                    \
+      const CountingArgs<BASE, AccumulateAlgorithm::KAHAN> &);                                     \
+  template std::string MpsBackend::args_source(                                                    \
+      const CountingArgs<BASE, AccumulateAlgorithm::BLOCK> &);                                     \
+  template std::string MpsBackend::args_source(                                                    \
+      const CountingArgs<BASE, AccumulateAlgorithm::TREE> &);
+  MPTORCH_COUNTING_ARGS(BinaryKSplitArgs)
+  MPTORCH_COUNTING_ARGS(BinaryKFusedArgs)
+  MPTORCH_COUNTING_ARGS(SuperfpSplitArgs)
+  MPTORCH_COUNTING_ARGS(SuperfpFusedArgs)
+#undef MPTORCH_COUNTING_ARGS
+  template std::string MpsBackend::args_source(const FixedPointCountingArgs<FixedPointSplitArgs> &);
+  template std::string MpsBackend::args_source(
+      const FixedPointCountingArgs<FixedPointIntArgs<false, false>> &);
+  template std::string MpsBackend::args_source(
+      const FixedPointCountingArgs<FixedPointIntArgs<false, true>> &);
+  template std::string MpsBackend::args_source(
+      const FixedPointCountingArgs<FixedPointIntArgs<true, false>> &);
+  template std::string MpsBackend::args_source(
+      const FixedPointCountingArgs<FixedPointIntArgs<true, true>> &);
+#endif
+
   std::string MpsBackend::accumulate_line(AccumulateAlgorithm alg)
   {
     static const char *const names[] = {"NAIVE", "KAHAN", "BLOCK", "TREE"};
@@ -340,7 +585,7 @@ namespace mptorch::gemm_mps
                   s.M, ", ", s.K, ", ", s.N, " and ", s.batch);
     }
 
-    // The tail's first lines: C's dtype (the operands' too, except for the
+    // The tail's first lines: C's dtype (the operands' too, except in the
     // block GEMM, whose operands are codes) and the rounding mode.
     std::string tail_head(const GemmShape &s, const at::Tensor &c)
     {
@@ -371,11 +616,12 @@ namespace mptorch::gemm_mps
 
     // One launch over (ceil(N / tile), ceil(M / tile), batch) threadgroups:
     // the operands, C, the launch parameters and the precision map at
-    // buffers 0 to 4 (gemm.metal binds a map on every op and reads it on the
-    // mixed ones only; the others bind C there, which is never read), and
-    // the variant's buffers after them.
-    void launch_gemm(const GemmShape &s, const std::string &tail, const MpsBackend::LaunchContext &ctx,
-                     std::vector<mptorch_mps::KernelArg> extra)
+    // buffers 0 to 4 (gemm.metal binds a map on every op and reads it only
+    // on the mixed ones; the others bind C there, which is never read), the
+    // variant's buffers after them, and a counted op's counts last.
+    void launch_gemm(const GemmShape &s, const std::string &tail, mptorch_mps::KernelSource source,
+                     const MpsBackend::LaunchContext &ctx,
+                     std::vector<mptorch_mps::KernelArg> extra, void *counts = nullptr)
     {
       TORCH_INTERNAL_ASSERT(ctx.a && ctx.b && ctx.c, "mptorch: the MPS GEMM was not bound its tensors");
       check_extents(s);
@@ -383,8 +629,10 @@ namespace mptorch::gemm_mps
       const at::Tensor &idx = ctx.prec_idx ? *ctx.prec_idx : *ctx.c;
       std::vector<mptorch_mps::KernelArg> args{*ctx.a, *ctx.b, *ctx.c, mptorch_mps::KernelArg::params(g), idx};
       args.insert(args.end(), extra.begin(), extra.end());
+      if (counts != nullptr)
+        args.push_back(mptorch_mps::KernelArg::storage_at(counts));
       constexpr uint64_t tile = mptorch_mps::GEMM_TILE;
-      mptorch_mps::launch_groups(mptorch_mps::KernelSource::Gemm, tail_head(s, *ctx.c) + tail, args,
+      mptorch_mps::launch_groups(source, tail_head(s, *ctx.c) + tail, args,
                                  (static_cast<uint64_t>(s.N) + tile - 1) / tile,
                                  (static_cast<uint64_t>(s.M) + tile - 1) / tile,
                                  static_cast<uint64_t>(s.batch), tile, tile);
@@ -414,17 +662,23 @@ namespace mptorch::gemm_mps
 
   } // namespace
 
-  void MpsBackend::launch_source(const GemmShape &s, const std::string &args, const LaunchContext &ctx)
+  // `source` is the Args' kernel source (gemm_backend.h's
+  // gemm_kernel_source): gemm.metal, after the odd headers for the odd
+  // carrier step's Args and after the fixed-point GEMM's header for its own.
+  void MpsBackend::launch_source(const GemmShape &s, const std::string &args,
+                                 mptorch_mps::KernelSource source, const LaunchContext &ctx,
+                                 void *counts)
   {
-    launch_gemm(s, args, ctx, {});
+    launch_gemm(s, args, source, ctx, {}, counts);
   }
 
   void MpsBackend::launch_conv(const GemmShape &s, const std::string &args, const ConvGeom &geom,
-                               const LaunchContext &ctx)
+                               mptorch_mps::KernelSource source, const LaunchContext &ctx,
+                               void *counts)
   {
     const std::string tail = args + "#define MPT_GATHERED 1\n#define MPT_CONV_PASS mptorch::gemm::ConvPass::" +
                              conv_pass_name(geom.pass) + "\n";
-    launch_gemm(s, tail, ctx, {mptorch_mps::KernelArg::params(geom)});
+    launch_gemm(s, tail, source, ctx, {mptorch_mps::KernelArg::params(geom)}, counts);
   }
 
   void MpsBackend::launch_block(const GemmShape &s, const std::string &args, const BlockOperand &a,
@@ -432,7 +686,7 @@ namespace mptorch::gemm_mps
   {
     TORCH_INTERNAL_ASSERT(ctx.scales_a && ctx.scales_b, "mptorch: the MPS block GEMM was not bound its scales");
     const mptorch_mps::BlockGemmLaunch bl{a.scale_stride, b.scale_stride};
-    launch_gemm(s, args + "#define MPT_BLOCKED 1\n", ctx,
+    launch_gemm(s, args + "#define MPT_BLOCKED 1\n", mptorch_mps::KernelSource::Gemm, ctx,
                 {mptorch_mps::KernelArg::params(a.p), mptorch_mps::KernelArg::params(b.p), *ctx.scales_a,
                  *ctx.scales_b, mptorch_mps::KernelArg::params(bl)});
   }

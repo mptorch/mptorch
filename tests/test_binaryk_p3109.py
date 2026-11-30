@@ -51,7 +51,7 @@ from mptorch.number import BinaryK, Domain, RoundMode, SaturationMode
 from mptorch.quant import Quant, binaryK_quantize
 from tests.markers import available_devices, has_float64
 
-DETERMINISTIC = [rm for rm in RoundMode if rm is not RoundMode.SR]
+DETERMINISTIC = [rm for rm in RoundMode if not rm.is_stochastic]
 
 # Each SaturationMode as P3109's (domain, saturation mode) pair.
 _P3109 = {
@@ -548,10 +548,21 @@ def test_finite_domain_admits_only_sat_finite():
         SaturationMode.SAT_PROPAGATE,
         SaturationMode.SAT_FINITE_EXTENDED,
     ):
-        with pytest.raises(ValueError, match="finite domain admits only SatFinite"):
+        with pytest.raises(ValueError, match="finite domain allows only SaturationMode.SAT_FINITE"):
             BinaryK(8, 4, saturation=mode, domain=Domain.FINITE)
     assert BinaryK(8, 4, saturation=SaturationMode.SAT_FINITE, domain=Domain.FINITE) == BinaryK(
         8, 4, saturation=SaturationMode.SAT_FINITE
     )
     with pytest.raises(TypeError, match="domain must be a Domain"):
         BinaryK(8, 4, domain="finite")  # type: ignore
+
+
+@pytest.mark.parametrize("saturation_mode", list(SaturationMode))
+@pytest.mark.parametrize("signed", [True, False], ids=["signed", "unsigned"])
+def test_max_finite_is_m_hi(signed, saturation_mode):
+    """``BinaryK.max_finite`` is the transcribed M_hi of every format either
+    carrier holds, in the domain its saturation mode names."""
+    finite = _P3109[saturation_mode][0] == "finite"
+    for K, P in dict.fromkeys(_formats(signed) + _formats64(signed)):
+        fmt = BinaryK(K, P, is_signed=signed, saturation=saturation_mode)
+        assert fmt.max_finite == _max_finite(K, P, signed, finite), (K, P)

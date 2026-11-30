@@ -2,7 +2,7 @@
 A layer that keeps an operand raw for backward and quantizes it again there.
 
 ``CustomArithLinear``, ``CustomArithConvNd`` and ``CustomArithMatmul`` need
-each quantized operand again in backward. Since phase V they can keep the raw
+each quantized operand again in backward. Since b35b568 they can keep the raw
 operand instead of the quantized copy and run the quantizer a second time
 (``mptorch/quant/modules/_saved.py``), which saves the copy wherever the raw
 operand is alive anyway. The claims this rests on, each checked here:
@@ -40,6 +40,7 @@ from mptorch.quant import (
     QMatmulFormats,
     Quant,
     Quantizer,
+    ScaledQuant,
     SplitMac,
     binaryK_gemm_formats,
     binaryK_quantize,
@@ -170,7 +171,7 @@ def test_the_node_holds_the_raw_operand_when_it_is_recomputed(device, kind, flag
 @pytest.mark.parametrize("kind", KINDS)
 def test_formats_without_the_flags_take_the_default(kind):
     """
-    A formats object without the attributes (one pickled before phase V)
+    A formats object without the attributes (one pickled before b35b568)
     behaves as if both were ``None``.
     """
     f = _formats(kind, Quant(BinaryK(8, 4)))
@@ -236,13 +237,16 @@ def test_a_users_quantizer_is_replayed_under_its_generators(device, kind):
 
 def test_which_quantizers_are_known_to_be_stateless():
     """
-    ``Quant`` (not in place), ``BlockQuant`` called as a fake quantizer, and a
-    ``Quantizer`` over one of those; nothing else.
+    ``Quant`` (not in place), ``ScaledQuant``, ``BlockQuant`` called as a fake
+    quantizer, and a ``Quantizer`` over one of those; nothing else.
     """
     q = Quant(BinaryK(8, 4))
     bq = BlockQuant(MXFP8_E4M3)
+    sq = ScaledQuant(BinaryK(8, 4))
     assert _saved._known(q) is q
     assert _saved._known(bq) is bq
+    assert _saved._known(sq) is sq
+    assert _saved._known(Quantizer(sq)) is sq
     assert _saved._known(Quantizer(BinaryK(8, 4))) == q
     assert _saved._known(Quantizer(bq, BinaryK(8, 4))) is bq
     for other in (

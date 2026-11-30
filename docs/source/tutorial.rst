@@ -1,53 +1,45 @@
 Tutorial: training in 8-bit floating point
 ==========================================
 
-Since the Hopper and Ada generations, NVIDIA GPUs multiply matrices in two
-8-bit floating-point formats: **E4M3** (four exponent bits, three mantissa
-bits) and **E5M2** (five and two). These are also the formats of the Open
-Compute Project's FP8 specification, and AMD and Intel accelerators implement
-the same pair. The standard recipe for training in them is E4M3 for the
-forward pass, E5M2 for the gradients, 32-bit accumulation, and a scale per
-tensor. It was worked out on hardware that already had the tensor cores.
-MPTorch lets you take that recipe apart on a GPU without them (or on a CPU),
-change any one ingredient, and see what it does to a training run.
+Modern AI accelerators (NVIDIA Hopper/Ada, AMD Instinct, Intel Gaudi) multiply
+matrices in two 8-bit floating-point formats defined by the Open Compute
+Project (OCP) FP8 specification: **E4M3** (4 exponent bits, 3 mantissa bits)
+and **E5M2** (5 exponent bits, 2 mantissa bits). The standard FP8 training
+recipe uses E4M3 for forward activations and weights, E5M2 for gradients,
+32-bit accumulation, and per-tensor scaling.
 
-This tutorial builds up from the formats to a trained network. Every code
-block is a file under ``docs/snippets/tutorial/``, and every output is
-recorded from a run. The training script of the last section took about
-three minutes on a laptop GPU.
+MPTorch lets you run this exact recipe on any CPU, NVIDIA GPU, or Apple GPU—and
+tweak any single component (rounding mode, accumulator width, master-weight
+precision, scaling) to measure its impact on training.
+
+This tutorial progresses from the raw formats to a full MNIST training run in
+five steps. Every script lives under ``docs/snippets/tutorial/`` and is shown
+with its captured output (the final training script runs in about a minute on a
+laptop GPU).
 
 1. The formats
 --------------
 
-An FP8 number is a sign, an exponent and a mantissa, like any binary float
-(:doc:`concepts` has the general form). With the OCP biases:
+With OCP biases, normal E4M3 and E5M2 values follow (:doc:`concepts`):
 
 .. math::
 
    \text{E4M3:}\quad x = (-1)^s \Big(1 + \frac{m}{8}\Big) 2^{\,e-7}, \qquad
    \text{E5M2:}\quad x = (-1)^s \Big(1 + \frac{m}{4}\Big) 2^{\,e-15}.
 
-E4M3 spends its bits on precision: eight values per binade, a largest finite
-value of 448 and a smallest subnormal of :math:`2^{-9}`. E5M2 spends them on
-range: four values per binade, up to 57344 and down to :math:`2^{-16}`, the
-same exponent range as float16.
+- **E4M3** prioritizes precision: 8 values per binade, range from
+  :math:`2^{-9}` (smallest subnormal) up to 448.
+- **E5M2** prioritizes dynamic range: 4 values per binade, range from
+  :math:`2^{-16}` up to 57344 (the same exponent range as ``float16``).
 
-In MPTorch the nearest spellings are ``BinaryK(8, 4, bias=7)`` and
-``BinaryK(8, 3, bias=15)``. The bias has to be given, because a ``BinaryK``
-otherwise takes IEEE P3109's, which is one larger: ``BinaryK(8, 4)`` is
-P3109's ``Binary8p4``, not OCP's E4M3. Only the first spelling is exact:
+In MPTorch, the closest ``BinaryK`` spellings are ``BinaryK(8, 4, bias=7)``
+(also exported as ``mptorch.E4M3``) and ``BinaryK(8, 3, bias=15)``
+(``mptorch.E5M2``). Specifying ``bias=`` explicitly is required because
+``BinaryK`` otherwise defaults to IEEE P3109's bias (one larger).
 
-- E4M3 already spends its top exponent field on numbers, as P3109 does, so
-  ``BinaryK(8, 4, bias=7)`` has exactly its finite values.
-- E5M2 is laid out the IEEE 754 way, with that field kept for infinities
-  and NaNs. No P3109 format keeps it, so no BinaryK format *is* E5M2, for
-  the same reason that none is float16, bfloat16 or float32
-  (:doc:`concepts`).
-
-PyTorch's own ``torch.float8_e4m3fn`` and ``torch.float8_e5m2`` dtypes serve
-as the reference. The run tabulates the ranges from both sides. It then
-rounds *every one of the* :math:`2^{32}` *float32 values* with both and
-counts where they disagree:
+How closely do these match PyTorch's native ``torch.float8_e4m3fn`` and
+``torch.float8_e5m2`` dtypes? The script below checks **all** :math:`2^{32}`
+``float32`` bit patterns exhaustively:
 
 .. literalinclude:: ../snippets/tutorial/fp8_01_formats.py
    :language: python
@@ -57,40 +49,36 @@ counts where they disagree:
    :language: text
    :caption: output
 
-Up to each dtype's largest finite value, the two agree in value on every
-input. The count compares with ``!=``, which cannot see the sign of a zero.
-PyTorch keeps that sign. A BinaryK format has one unsigned zero, so it
-returns :math:`+0.0` for :math:`-0.0` and for a negative input that rounds
-to zero. Beyond the largest finite value the two differ, in a different way
-for each format:
+Up to each dtype's largest finite value, the values agree on every single
+input (note that ``BinaryK`` uses P3109's single unsigned zero, returning
+``+0.0`` where PyTorch keeps ``-0.0``). Above the largest finite value, the two
+formats differ slightly:
 
-- For E4M3 only the overflow convention differs. PyTorch saturates to
-  :math:`\pm 448`, infinite inputs included. A BinaryK format under its
-  default ``SAT_NONE`` policy produces :math:`\pm\infty`. Under
-  ``SAT_FINITE`` it clamps to 480, because the finite domain spends the top
-  code on a number. ``SAT_FINITE_EXTENDED``, which is P3109's ``SatFinite``
-  in the extended domain, is PyTorch's convention: it clamps to 448,
-  infinities included.
-- For E5M2 the value set differs. The first table's largest finite values,
-  98304 against 57344, show it. ``BinaryK(8, 3, bias=15)`` spends the top
-  exponent field, which E5M2 reserves, on three more numbers: 65536, 81920
-  and 98304. So 61440 rounds to 65536 where PyTorch overflows. It is the
-  nearest BinaryK to E5M2, not E5M2.
+- **E4M3:** ``BinaryK(8, 4, bias=7)`` has the exact finite value set of OCP
+  E4M3 (up to 448). Under ``SAT_FINITE_EXTENDED``, it matches PyTorch's
+  ``float8_e4m3fn`` overflow clamping to :math:`\pm 448` (whereas default
+  ``SAT_NONE`` yields :math:`\pm\infty`, and ``SAT_FINITE`` unlocks 480).
+- **E5M2:** Because ``BinaryK`` uses its top exponent field for finite values
+  (where IEEE/OCP E5M2 reserves it for :math:`\pm\infty`/NaN),
+  ``BinaryK(8, 3, bias=15)`` adds three extra values per sign above 57344
+  (65536, 81920, 98304).
 
-A model that keeps its values in range sees neither difference, and the sign
-of a zero changes the value of no sum or product.
+As long as a model's tensors stay within range (or use ``ScaledQuant`` targeting
+448 and 57344), neither boundary difference affects training.
 
 2. What rounding to FP8 costs
 -----------------------------
 
-Rounding a tensor to a format with a few mantissa bits replaces each value
-by one within half a spacing of it. The spacing in :math:`[2^q, 2^{q+1})` is
-:math:`2^{q-3}` for E4M3 and :math:`2^{q-2}` for E5M2. The relative error
-per element is therefore bounded by :math:`2^{-4}` and :math:`2^{-3}`, and
-its root mean square over a Gaussian tensor is near 2.7 % and 5.3 %. The
-rounding *mode* decides the sign of the error: round-to-nearest is unbiased,
-truncation is biased toward zero, rounding up is biased upward, and
-stochastic rounding is unbiased with more variance.
+In binade :math:`[2^q, 2^{q+1})`, adjacent values are spaced :math:`2^{q-3}`
+apart in E4M3 and :math:`2^{q-2}` apart in E5M2—bounding relative round-to-nearest
+error at :math:`2^{-4}` (6.25%) and :math:`2^{-3}` (12.5%). Over a unit
+Gaussian tensor, RMS relative error under ``RNE`` is ~2.7% in E4M3 and ~5.3% in
+E5M2. Different rounding modes shift bias and variance:
+
+- ``RNE``: unbiased, lowest variance;
+- ``RZ`` (truncation): biased toward zero, ~2× higher RMS error;
+- ``RU``: biased upward;
+- ``SR`` (stochastic): unbiased, higher variance than ``RNE``.
 
 .. literalinclude:: ../snippets/tutorial/fp8_02_rounding.py
    :language: python
@@ -100,42 +88,39 @@ stochastic rounding is unbiased with more variance.
    :language: text
    :caption: output
 
-The second table shows why there are two formats. It covers nine decades of
-magnitude:
+The second table shows why FP8 training pairs *both* formats across magnitudes
+from :math:`10^{-7}` to :math:`10^{5}`:
 
-- E4M3 keeps its 2.5 % accuracy only between about :math:`10^{-2}` and
-  :math:`10^{2}`. Below that its subnormals run out of digits and then flush
-  to zero (a relative error of 1.0 means the value *became* zero). Above 448
-  it overflows.
-- E5M2 is twice as coarse everywhere but keeps its 5 % accuracy from
-  :math:`10^{-4}` to :math:`10^{4}`.
+- **E4M3** holds 2–4% error between roughly :math:`10^{-2}` and :math:`10^{2}`,
+  then underflows rapidly to zero below :math:`10^{-3}` (relative error 1.0)
+  and overflows above 448.
+- **E5M2** has twice the error (~5%) in the middle, but stays accurate all the
+  way from :math:`10^{-4}` to :math:`10^{4}`.
 
-Weights and activations stay within a couple of decades of one. Gradients
-shrink layer by layer and step by step, and do not. That is the argument for
-E4M3 forward and E5M2 backward.
+Weights and activations live within a couple of orders of magnitude of 1
+(favoring E4M3), whereas gradients span a much wider range (favoring E5M2).
 
 3. One matrix product, several arithmetics
 ------------------------------------------
 
-An FP8 tensor core takes two 8-bit operands and multiplies them *exactly*:
-the product of two 4-bit significands has 8 bits, which any format wider
-than E4M3 holds. It adds the product to a running sum kept in a wider
-format. On Hopper that accumulator is nominally float32, though it has been
-measured to keep only about 14 mantissa bits for FP8 inputs. On other
-hardware it may be float16 or bfloat16.
+An FP8 tensor core multiplies two 8-bit inputs *exactly* (two 4-bit
+significands yield an 8-bit product) and accumulates into a wider running sum.
+While NVIDIA Hopper nominally accumulates in ``float32``, hardware measurements
+show ~14 mantissa bits of internal precision for FP8 inputs; other accelerators
+accumulate in ``float16`` or ``bfloat16``.
 
-In MPTorch's vocabulary (:doc:`kernels/arithmetic`) this is a ``SplitMac``.
-Its ``mul`` is any format wide enough to hold the product exactly, and its
-``acc`` is the accumulator being studied:
+In MPTorch (:doc:`kernels/arithmetic`), this is a ``SplitMac`` whose ``mul``
+format holds products cleanly and whose ``acc`` format models the hardware
+accumulator:
 
 .. math::
 
    s_k = Q_{\text{acc}}\big(s_{k-1} + a_{ik} b_{kj}\big), \qquad
    a_{ik}, b_{kj} \in \text{E4M3}.
 
-The run quantizes the operands of a :math:`512 \times 1024 \times 512`
-product to E4M3 once, then computes the product in eight arithmetics and
-measures each against a float64 reference:
+The script below quantizes a :math:`512 \times 1024` and a :math:`1024 \times 512`
+matrix to E4M3 once, then compares eight accumulation arithmetics against a
+``float64`` reference:
 
 .. literalinclude:: ../snippets/tutorial/fp8_03_matmul.py
    :language: python
@@ -145,37 +130,27 @@ measures each against a float64 reference:
    :language: text
    :caption: output
 
-The 16-bit formats are named after the dtypes whose field widths they have:
-``fp16`` is P3109's ``Binary16p11`` and ``bf16`` its ``Binary16p8``. They
-are not those dtypes. With P3109's bias, each stops one code short of the
-dtype's largest value, which is its :math:`+\infty`, and reaches a binade
-below the dtype's smallest value (:doc:`concepts`, "The IEEE 754 dtypes are
-not P3109 formats"). Neither end matters in this product. The E4M3 operands
-are multiples of :math:`2^{-9}`, so every product and sum is a multiple of
-:math:`2^{-18}`, and the sums stay many binades below 65472. The rows
-therefore measure the widths and nothing else.
+*(Note: ``fp16`` and ``bf16`` in this script refer to P3109's ``Binary16p11``
+and ``Binary16p8``; because all E4M3 products are multiples of :math:`2^{-18}`
+and sums stay well below 65472, range-edge differences from IEEE 754 dtypes do
+not affect these numbers.)*
 
 Reading down the table:
 
-- Rounding the operands to E4M3 costs 3.9 % relative error, and *nothing the
-  accumulator does above float16's width changes that*. The float32 and
-  14-bit sums give the same number, and the float16-width one is very
-  slightly worse.
-- A bfloat16-width accumulator (7 mantissa bits, for a sum of 1024 terms)
-  adds visibly to the error.
-- Stochastic rounding of that sum adds variance and removes no bias,
-  because the terms have random signs.
-- Rounding the *products* to E4M3 as well costs a further point.
-- Accumulating in E4M3 no longer gives a usable matrix product.
-
-This is the experiment to run when a new accelerator's accumulator width is
-in question: change ``acc`` and read the row.
+- E4M3 operand quantization alone sets an error floor of **3.9%**. Accumulating
+  in ``float32``, 14 mantissa bits, or ``Binary16p11`` adds virtually no extra
+  error.
+- Dropping to ``Binary16p8`` (7 mantissa bits across 1,024 terms) noticeably
+  increases error, and stochastic rounding adds variance because terms have
+  random signs.
+- Rounding *products* to E4M3 costs ~1 extra percentage point; accumulating in
+  E4M3 destroys the result completely.
 
 4. One layer, the FP8 recipe
 ----------------------------
 
-A linear layer has four signals and three matrix products
-(:doc:`layers`), and the standard FP8 training recipe assigns them so:
+Putting the forward and backward passes together for a linear layer
+(:doc:`layers`):
 
 .. math::
 
@@ -185,9 +160,8 @@ A linear layer has four signals and three matrix products
    \frac{\partial L}{\partial W} &= \big[\, Q_{\text{E5M2}}(G)^{\top}\; Q_{\text{E4M3}}(x) \,\big]_{\text{fp32 acc}}
    \end{aligned}
 
-Everything the forward pass reads is in E4M3, every gradient is in E5M2, and
-the products are exact with a wide sum. As a ``QAffineFormats`` this is one
-factory call for the arithmetic and six quantizer assignments:
+Forward operands use E4M3, gradients use E5M2, products are exact, and
+accumulation stays in ``float32``:
 
 .. literalinclude:: ../snippets/tutorial/fp8_04_linear.py
    :language: python
@@ -197,45 +171,32 @@ factory call for the arithmetic and six quantizer assignments:
    :language: text
    :caption: output
 
-The output has three blocks:
+The output demonstrates three points:
 
-- The first confirms that the layer is close to its float32 twin in all
-  three directions.
-- The second makes the range argument of section 2 concrete on a gradient of
-  realistic size: two thirds of it vanishes in E4M3, and almost none in
-  E5M2.
-- The third shows the last ingredient of the recipe, **scaling**. A tensor
-  is multiplied into the format's range before rounding and divided back
-  afterwards. Its largest element then uses the top of the range, and its
-  smallest elements are not lost at the bottom. Hardware FP8 keeps one such
-  scale per tensor (Transformer Engine's "amax" scaling). Here it is eight
-  lines of Python, because a quantizer slot takes any callable. With it,
-  even E4M3 holds the gradient.
+1. All three layer outputs (forward, ``igrad``, ``wgrad``) closely track the
+   ``float32`` baseline.
+2. On small gradients (~:math:`10^{-3}`), two-thirds of values underflow to zero
+   in unscaled E4M3, whereas E5M2 preserves almost all of them.
+3. Wrapping either format in :class:`~mptorch.quant.ScaledQuant` (targeting
+   OCP's 448 or 57344, matching Transformer Engine's current amax scaling)
+   brings even tiny gradients cleanly into range—allowing E4M3 to hold them
+   without underflow.
 
 5. Training the network
 -----------------------
 
-The last script trains a 784-128-96-10 multilayer perceptron on MNIST. This
-is the example of the original MPTorch tutorial, on the current interface.
-It trains nine configurations from the same initial weights and the same
-shuffles, with plain SGD, for five epochs each. Three things vary:
+Finally, we train a 784–128–96–10 MLP on MNIST for five epochs with plain SGD
+from identical initial weights and batch shuffles, sweeping nine configurations
+across three dimensions:
 
-- The **signals**: float32, or E4M3 on everything the forward pass reads and
-  E5M2 on every gradient. The logits are rounded by a ``Quantizer`` (E4M3
-  forward, E5M2 backward), because there is no ``output_quant`` slot.
-- The **matmuls**: float32 (no math hooks), or a ``binaryK_gemm_formats``
-  core with exact products (``mul_K=16, mul_P=8``, wide enough to hold any
-  FP8 product) and a running sum in one of four accumulators: 14 bits;
-  bfloat16's widths (``Binary16p8``, which is not bfloat16 itself, as
-  section 3 says); the same with stochastic rounding; or E4M3.
-- The **master weights**: float32, or rounded to E4M3 after every optimizer
-  step, with round-to-nearest or stochastic rounding. The update
-  :math:`w \leftarrow Q(w - \eta\, g)`, with learning rate :math:`\eta` and
-  gradient :math:`g`, is applied by hand after ``opt.step()``. A
-  low-precision master copy is nothing more than that.
-
-One configuration also scales the loss by 1024 (and the gradients back
-down), the classic remedy for gradient underflow.
+- **Signals:** ``float32`` vs. E4M3 forward + E5M2 gradients (using a
+  :class:`~mptorch.quant.Quantizer` on the logits, since ``QAffineFormats`` has
+  no ``output_quant`` slot).
+- **Accumulators:** ``float32``, 14 mantissa bits (``BinaryK(23, 15)``),
+  ``Binary16p8`` (``RNE`` and ``SR``), and E4M3.
+- **Master weights:** ``float32`` vs. weights quantized back to E4M3 after
+  every ``opt.step()`` using either ``RNE`` or ``SR``. One run also tests
+  1024× loss scaling.
 
 .. literalinclude:: ../snippets/tutorial/fp8_05_mlp_mnist.py
    :language: python
@@ -245,61 +206,43 @@ down), the classic remedy for gradient underflow.
    :language: text
    :caption: output
 
-From epoch to epoch, the test accuracy of any one run moves by a few tenths
-of a percent, so differences of that size between rows are noise. The table
-shows three things:
+Three clear lessons emerge (ignoring ~0.2% epoch-to-epoch noise):
 
-- **FP8 signals cost almost nothing here.** Rounding every activation,
-  weight and gradient of this network to eight bits, with float32 products
-  and sums, trains to the same accuracy as float32. Loss scaling changes
-  nothing on this problem. An MLP three layers deep has no gradient small
-  enough to underflow E5M2, as section 4 already suggested.
-- **The accumulator has a threshold, and it is low.** A 14-bit accumulator
-  is indistinguishable from float32. So is a bfloat16-width one, for this
-  network, whose longest dot product has 784 terms, even though section 3
-  measured a visibly larger error for it on a single product. Stochastic
-  rounding of the sums neither helps nor hurts. An E4M3 accumulator is
-  different: it trains to about 92-95 % for four epochs and then collapses
-  to chance. The run looks as if it is working until it stops working.
-- **Master weights are where stochastic rounding matters.** The update
-  :math:`\eta g` is small compared with the weight it is added to. With the
-  weights held in E4M3 and rounded to nearest after every step, any update
-  below half a spacing (:math:`2^{-4}` of the weight's magnitude) is lost
-  entirely, and the network trains three to four points worse. The same
-  master copy rounded *stochastically* keeps those updates in expectation
-  and recovers most of the gap. This is the accumulator effect of
-  :doc:`concepts`, in a network. It is why every FP8 training recipe keeps
-  its master weights in a wider format or rounds them stochastically.
+- **FP8 signals match ``float32``:** Quantizing activations, weights, and
+  gradients to 8 bits with ``float32`` accumulation reaches full baseline
+  accuracy. Loss scaling has no effect here because a 3-layer MLP's gradients
+  stay inside E5M2's range.
+- **Accumulators have a sharp cliff:** 14-bit and ``Binary16p8`` accumulators
+  match ``float32`` across 784-term dot products (with ``SR`` neither helping
+  nor hurting). An E4M3 accumulator appears to learn for four epochs (~90–95%)
+  before collapsing suddenly to random chance (10%).
+- **Master weights need wide storage or stochastic rounding:** Weight updates
+  :math:`\eta g` are tiny relative to the weights. Rounding E4M3 master weights
+  with ``RNE`` drops updates below half a spacing (:math:`2^{-5}` to
+  :math:`2^{-4}` of weight magnitude), losing 3–4 accuracy points. Switching
+  master-weight rounding to ``SR`` preserves small updates in expectation and
+  recovers almost the entire gap—explaining why real FP8 training keeps wide
+  master weights or rounds weight updates stochastically.
 
 Where to go from here
 ---------------------
 
-- **Attention.** The two matrix products of an attention head are
-  :class:`~mptorch.quant.QMatmul` modules over a ``QMatmulFormats``
-  (:doc:`kernels/calling` shows one). This puts the same recipe inside a
-  transformer block, including the ``q @ k.mT`` shape with no copy.
-- **Convolutions.** ``QConv2d`` takes the same formats, and
-  :func:`~mptorch.quant.conv_formats` runs its three passes in the recipe's
-  arithmetic (:doc:`layers`, "Convolutions").
-- **Block formats.** The next generation of the recipe shares a scale per
-  block of 32 or 16 elements: OCP's MXFP8 and MXFP4, and NVIDIA's NVFP4.
-  :func:`~mptorch.quant.block_gemm_formats` trains the same network in them
-  (:ref:`block-formats`, :doc:`kernels/block`).
-- **Per-element formats.** A ``Palette`` lets the first rows of a product
-  run in E5M2 and the rest in E4M3, or any assignment that a ``prec_idx``
-  map describes.
-- **Other formats.** Everything above uses ``BinaryK``. ``SuperFP`` is a
-  second family with a different trade-off. Any other width is one
-  constructor call away: ``BinaryK(6, 3)``, ``BinaryK(4, 2)``, or a format
-  nobody has built.
-- **Wider arithmetic.** Everything above runs in float32, whose binary32
-  arithmetic carries every format used here. ``model.double()`` moves the
-  same model into binary64, where formats of up to 53 bits of precision are
-  simulated exactly. That gives a reference for measuring what an 8-bit
-  accumulator really costs. ``carrier=torch.float64`` gives the float32
-  model binary64's products and sums while it keeps its dtype
-  (:doc:`layers`).
-- **Other roundings.** Each format in a ``SplitMac`` has its own saturation
-  and subnormal policy, and each ``SplitMac`` its own rounding mode. The
-  scripts in this tutorial take those as arguments and are meant to be
-  edited.
+- **Existing models:** Skip manual layer replacement with
+  ``mptorch.quant.presets.fp8()``, :func:`~mptorch.quant.convert`,
+  :func:`~mptorch.quant.simulate`, and :func:`~mptorch.quant.profile` (see
+  :doc:`instrument`).
+- **Attention:** Use :func:`~mptorch.quant.qattention` (including
+  ``FlashFormats``) or :class:`~mptorch.quant.QMatmul` for transformer blocks
+  (:doc:`kernels/attention`, :doc:`kernels/calling`).
+- **Convolutions:** Configure ``QConv1d``/``2d``/``3d`` with
+  :func:`~mptorch.quant.conv_formats` (:doc:`layers`, :doc:`kernels/convolutions`).
+- **Block formats:** Explore OCP MXFP8/MXFP4 and NVIDIA NVFP4 (with optional
+  Hadamard rotations) via :func:`~mptorch.quant.block_gemm_formats` or
+  ``presets.mx()`` (:ref:`block-formats`, :doc:`kernels/block`).
+- **Per-element precision:** Mix multiple formats in one matrix product with
+  :class:`~mptorch.quant.Palette` and ``prec_idx`` maps
+  (:doc:`kernels/arithmetic`).
+- **Alternative formats & wide carriers:** Try :class:`~mptorch.SuperFP`,
+  :class:`~mptorch.FixedPoint`, or narrower P3109 formats like ``BinaryK(6, 3)``
+  and ``BinaryK(4, 2)``, and use ``model.double()`` or
+  ``carrier=torch.float64`` for wide reference arithmetic (:doc:`layers`).
