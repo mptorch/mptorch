@@ -132,6 +132,8 @@ uv run sphinx-build -b html docs/source docs/_build/html
 
 Every code block in the documentation comes from an executable script under `docs/snippets/` paired with its recorded output. Run `uv run python docs/run_snippets.py` to regenerate all outputs.
 
+For how the library is built—how a layer call reaches a C++, CUDA, or Metal kernel, and how MPTorch plugs into PyTorch's dispatcher, autograd, and `torch.compile`—see [ARCHITECTURE.md](ARCHITECTURE.md).
+
 ## Installation
 
 ### Requirements
