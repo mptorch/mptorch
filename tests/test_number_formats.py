@@ -28,6 +28,7 @@ from mptorch import (
     MXFP8_E4M3,
     AccumulateAlgorithm,
     BinaryK,
+    Domain,
     FixedPoint,
     Overflow,
     RoundMode,
@@ -93,6 +94,7 @@ from mptorch.quant.ops.superfp import (
     _superfp_spec,
 )
 from tests.markers import available_devices, float64_devices
+from tests.saturation_pairs import SATURATION_PAIRS
 
 # ------------------------------------------------------------------------------------
 # The equivalence claim: a mac resolves to the flat wrapper's spec.
@@ -151,6 +153,37 @@ def test_binaryK_split_mac_asymmetric_slots():
         subnormals_mode=SubnormalsMode.SUBNORMALS,
         acc_saturation_mode=SaturationMode.SAT_NONE,
         acc_subnormals_mode=SubnormalsMode.NORMALS,
+    )
+
+
+@pytest.mark.parametrize("sat,domain", SATURATION_PAIRS)
+def test_the_domain_resolves_to_the_flat_spec(sat, domain):
+    """Each slot's domain reaches the flat spec as its own argument, the
+    multiply's as ``domain``, the accumulate's as ``acc_domain``, the fused
+    format's as ``domain`` and a superfp's likewise."""
+    mul = BinaryK(8, 4, saturation=sat, domain=domain)
+    acc = BinaryK(12, 6, saturation=SaturationMode.SAT_FINITE, domain=Domain.EXTENDED)
+    assert spec_for_mac(SplitMac(mul, acc)) == _binaryK_spec(
+        mul_K=8,
+        mul_P=4,
+        acc_K=12,
+        acc_P=6,
+        saturation_mode=sat,
+        domain=domain,
+        acc_saturation_mode=SaturationMode.SAT_FINITE,
+        acc_domain=Domain.EXTENDED,
+    )
+    assert spec_for_mac(FusedMac(mul)) == _binaryK_fma_spec(
+        fma_K=8, fma_P=4, saturation_mode=sat, domain=domain
+    )
+    sfp = SuperFP(3, 4, 8, 7, saturation=sat, domain=domain)
+    assert spec_for_mac(FusedMac(sfp)) == _superfp_fma_spec(
+        fma_man_bits=3,
+        fma_exp_bits=4,
+        fma_normal_binades=8,
+        fma_bias=7,
+        saturation_mode=sat,
+        domain=domain,
     )
 
 

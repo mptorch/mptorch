@@ -41,6 +41,10 @@ namespace mptorch::gemm_mps
       {
         line(field, "SaturationMode(" + std::to_string(static_cast<int>(v)) + ")");
       }
+      void set(const std::string &field, Domain v)
+      {
+        line(field, "Domain(" + std::to_string(static_cast<int>(v)) + ")");
+      }
       void set(const std::string &field, SubnormalsMode v)
       {
         line(field, "SubnormalsMode(" + std::to_string(static_cast<int>(v)) + ")");
@@ -64,12 +68,14 @@ namespace mptorch::gemm_mps
         set(field + ".sat", c.sat);
         set(field + ".sub", c.sub);
         set(field + ".prng_bits", int64_t{c.prng_bits});
+        set(field + ".domain", c.domain);
       }
       void set(const std::string &field, const SuperfpCommon &c)
       {
         set(field + ".is_signed", c.is_signed);
         set(field + ".sat", c.sat);
         set(field + ".prng_bits", int64_t{c.prng_bits});
+        set(field + ".domain", c.domain);
       }
       void set(const std::string &field, const FixedPointWidths &w)
       {
@@ -110,8 +116,8 @@ namespace mptorch::gemm_mps
     // The component structs, every field of which the writer above sets.
     static_assert(sizeof(BinaryKWidths) == 3 * sizeof(int), "set() every new BinaryKWidths field");
     static_assert(sizeof(SuperfpWidths) == 4 * sizeof(int), "set() every new SuperfpWidths field");
-    static_assert(sizeof(BinaryKCommon) == 16, "set() every new BinaryKCommon field");
-    static_assert(sizeof(SuperfpCommon) == 12, "set() every new SuperfpCommon field");
+    static_assert(sizeof(BinaryKCommon) == 20, "set() every new BinaryKCommon field");
+    static_assert(sizeof(SuperfpCommon) == 16, "set() every new SuperfpCommon field");
     static_assert(sizeof(FixedPointWidths) == 2 * sizeof(int), "set() every new FixedPointWidths field");
     static_assert(sizeof(FixedPointCommon) == 8, "set() every new FixedPointCommon field");
 

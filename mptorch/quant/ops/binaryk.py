@@ -12,13 +12,15 @@ from typing import Any
 
 import torch
 
-from mptorch import AccumulateAlgorithm, RoundMode, SaturationMode, SubnormalsMode
+from mptorch import AccumulateAlgorithm, Domain, RoundMode, SaturationMode, SubnormalsMode
+from mptorch.number.base import _resolve_domain
 from mptorch.number.binaryk import (
     _binaryK_findings,
     _binaryK_storage_findings,
+    _check_binaryK_storage,
     check_binaryK_carrier,
-    check_binaryK_storage,
 )
+from mptorch.number.modes import _saturation_code, _saturation_from_code
 
 from ._accumulate import _accumulated, _binaryK_accumulation
 from ._checks import (
@@ -33,6 +35,7 @@ from ._checks import (
     _palette_formats,
     _quantizer_operand,
     _refuse_widening_in_place,
+    _role_saturation,
     _Stored,
 )
 from ._odd import (
@@ -70,6 +73,7 @@ def binaryK_quantize(
     subnormals_mode: SubnormalsMode = SubnormalsMode.SUBNORMALS,
     *,
     carrier: torch.dtype | None = None,
+    domain: Domain | None = None,
 ) -> torch.Tensor:
     """Round every element of ``x`` to a binaryK floating-point format.
 
@@ -97,9 +101,8 @@ def binaryK_quantize(
     warning.
 
     NaN inputs pass through unchanged. Infinities pass through as well, except
-    under ``SaturationMode.SAT_FINITE`` and ``SAT_FINITE_EXTENDED`` (P3109's
-    ``SatFinite`` in its two domains), which clamp them to the largest finite
-    value.
+    under ``SaturationMode.SAT_FINITE`` (P3109's ``SatFinite``, in either
+    domain), which clamps them to the largest finite value.
 
     This function is not differentiable because rounding to a coarse grid has
     zero derivative almost everywhere. On a tensor requiring grad under grad
@@ -123,6 +126,9 @@ def binaryK_quantize(
             Default: ``RoundMode.RNE``.
         saturation_mode: Behavior for values beyond the largest finite value.
             Default: ``SaturationMode.SAT_NONE``.
+        domain: Domain of the same format (:class:`~mptorch.Domain`). ``None`` is the
+            mode's default: finite for ``SAT_FINITE``, extended otherwise. Default:
+            ``None``.
         subnormals_mode: Handling of values below the smallest normal number.
             Default: ``SubnormalsMode.SUBNORMALS``.
         carrier: Carrier dtype for rounding. ``torch.float64`` widens narrower
@@ -160,16 +166,26 @@ def binaryK_quantize(
         bias = _binaryK_bias(K, P, is_signed)
     dtype = x.dtype
     wide, widen = _call_carrier(carrier, dtype)
+    saturation_mode, domain = _resolve_domain(saturation_mode, domain, "binaryK_quantize")
     check_binaryK_carrier(
-        K, P, bias, is_signed, saturation_mode, subnormals_mode, prng_bits, carrier=_CARRIER[wide]
+        K,
+        P,
+        bias,
+        is_signed,
+        saturation_mode,
+        subnormals_mode,
+        prng_bits,
+        carrier=_CARRIER[wide],
+        domain=domain,
     )
     if dtype in (_BELOW_BINARY64 if wide else _NARROW_STORAGE):
-        check_binaryK_storage(
+        _check_binaryK_storage(
             K,
             P,
             bias,
             is_signed,
             saturation_mode,
+            domain,
             subnormals_mode,
             storage=dtype,
             elementwise=True,
@@ -183,7 +199,7 @@ def binaryK_quantize(
         prng_bits,
         is_signed,
         rounding_mode.value,
-        saturation_mode.value,
+        _saturation_code(saturation_mode, domain),
         subnormals_mode.value,
     )
     return _narrowed(out, dtype) if widen else out
@@ -201,6 +217,7 @@ def binaryK_quantize_(
     subnormals_mode: SubnormalsMode = SubnormalsMode.SUBNORMALS,
     *,
     carrier: torch.dtype | None = None,
+    domain: Domain | None = None,
 ) -> torch.Tensor:
     """Round every element of ``x`` to a binaryK format, in place.
 
@@ -236,6 +253,9 @@ def binaryK_quantize_(
             Default: ``RoundMode.RNE``.
         saturation_mode: Overflow behavior (see :func:`binaryK_quantize`).
             Default: ``SaturationMode.SAT_NONE``.
+        domain: Domain of the same format (:class:`~mptorch.Domain`). ``None`` is the
+            mode's default: finite for ``SAT_FINITE``, extended otherwise. Default:
+            ``None``.
         subnormals_mode: Subnormal handling (see :func:`binaryK_quantize`).
             Default: ``SubnormalsMode.SUBNORMALS``.
         carrier: ``None`` or the carrier ``x`` already uses (``torch.float32``
@@ -267,16 +287,26 @@ def binaryK_quantize_(
         bias = _binaryK_bias(K, P, is_signed)
     dtype = x.dtype
     wide, widen = _call_carrier(carrier, dtype)
+    saturation_mode, domain = _resolve_domain(saturation_mode, domain, "binaryK_quantize")
     check_binaryK_carrier(
-        K, P, bias, is_signed, saturation_mode, subnormals_mode, prng_bits, carrier=_CARRIER[wide]
+        K,
+        P,
+        bias,
+        is_signed,
+        saturation_mode,
+        subnormals_mode,
+        prng_bits,
+        carrier=_CARRIER[wide],
+        domain=domain,
     )
     if dtype in (_BELOW_BINARY64 if wide else _NARROW_STORAGE):
-        check_binaryK_storage(
+        _check_binaryK_storage(
             K,
             P,
             bias,
             is_signed,
             saturation_mode,
+            domain,
             subnormals_mode,
             storage=dtype,
             elementwise=True,
@@ -292,7 +322,7 @@ def binaryK_quantize_(
         prng_bits,
         is_signed,
         rounding_mode.value,
-        saturation_mode.value,
+        _saturation_code(saturation_mode, domain),
         subnormals_mode.value,
     )
     return x
@@ -310,9 +340,11 @@ def _binaryK_quant_spec(
     *,
     carrier: torch.dtype | None,
     in_place: bool,
+    domain: Domain,
 ) -> _QuantSpec:
     """Resolve a :func:`binaryK_quantize` call (or a :func:`binaryK_quantize_`
-    one) once, for :class:`mptorch.quant.Quant`. ``bias`` is the resolved bias."""
+    one) once, for :class:`mptorch.quant.Quant`. ``bias`` and the saturation
+    mode and ``domain`` are resolved, as a format stores them."""
     ops = (torch.ops.mptorch.binaryK_quant.default, torch.ops.mptorch.binaryK_quant_.default)
     args = (
         K,
@@ -321,10 +353,10 @@ def _binaryK_quant_spec(
         prng_bits,
         is_signed,
         rounding_mode.value,
-        saturation_mode.value,
+        _saturation_code(saturation_mode, domain),
         subnormals_mode.value,
     )
-    fields = (K, P, bias, is_signed, saturation_mode, subnormals_mode)
+    fields = (K, P, bias, is_signed, saturation_mode, domain, subnormals_mode)
     return _quant_spec(
         ops,
         args,
@@ -355,8 +387,10 @@ def _binaryK_spec(
     accumulate_algorithm: AccumulateAlgorithm = AccumulateAlgorithm.NAIVE,
     rounding_mode: RoundMode = RoundMode.RNE,
     saturation_mode: SaturationMode = SaturationMode.SAT_NONE,
+    domain: Domain | None = None,
     subnormals_mode: SubnormalsMode = SubnormalsMode.SUBNORMALS,
     acc_saturation_mode: SaturationMode | None = None,
+    acc_domain: Domain | None = None,
     acc_subnormals_mode: SubnormalsMode | None = None,
     carrier: torch.dtype | None = None,
 ) -> _GemmSpec:
@@ -369,8 +403,13 @@ def _binaryK_spec(
     """
     if acc_is_signed is None:
         acc_is_signed = mul_is_signed
-    if acc_saturation_mode is None:
-        acc_saturation_mode = saturation_mode
+    saturation_mode, domain = _resolve_domain(saturation_mode, domain, "binaryK_matmul")
+    acc_saturation_mode, acc_domain = _role_saturation(
+        acc_saturation_mode,
+        acc_domain,
+        (saturation_mode, domain),
+        "binaryK_matmul's accumulate format",
+    )
     if acc_subnormals_mode is None:
         acc_subnormals_mode = subnormals_mode
     if accumulate_quant:
@@ -387,15 +426,23 @@ def _binaryK_spec(
     elif acc_bias is None:
         acc_bias = 0
 
-    mul = (mul_K, mul_P, mul_bias, mul_is_signed, saturation_mode, subnormals_mode)
+    mul = (mul_K, mul_P, mul_bias, mul_is_signed, saturation_mode, domain, subnormals_mode)
     rounded: list[_Format] = [(_binaryK_findings, (*mul, mul_prng_bits))]
     # The result holds values of the accumulate format (of no format with
     # accumulate_quant=False); the products are never stored.
     stored: tuple[_Stored, ...] = ()
     if accumulate_quant:
-        acc = (acc_K, acc_P, acc_bias, acc_is_signed, acc_saturation_mode, acc_subnormals_mode)
+        acc = (
+            acc_K,
+            acc_P,
+            acc_bias,
+            acc_is_signed,
+            acc_saturation_mode,
+            acc_domain,
+            acc_subnormals_mode,
+        )
         rounded.append((_binaryK_findings, (*acc, acc_prng_bits)))
-        stored = ((check_binaryK_storage, acc),)
+        stored = ((_check_binaryK_storage, acc),)
 
     return _GemmSpec(
         torch.ops.mptorch.custom_matmul_binaryK.default,
@@ -411,9 +458,9 @@ def _binaryK_spec(
             acc_is_signed,
             accumulate_algorithm.value,
             rounding_mode.value,
-            saturation_mode.value,
+            _saturation_code(saturation_mode, domain),
             subnormals_mode.value,
-            acc_saturation_mode.value,
+            _saturation_code(acc_saturation_mode, acc_domain),
             acc_subnormals_mode.value,
             mul_prng_bits,
             acc_prng_bits,
@@ -444,8 +491,10 @@ def binaryK_matmul(
     accumulate_algorithm: AccumulateAlgorithm = AccumulateAlgorithm.NAIVE,
     rounding_mode: RoundMode = RoundMode.RNE,
     saturation_mode: SaturationMode = SaturationMode.SAT_NONE,
+    domain: Domain | None = None,
     subnormals_mode: SubnormalsMode = SubnormalsMode.SUBNORMALS,
     acc_saturation_mode: SaturationMode | None = None,
+    acc_domain: Domain | None = None,
     acc_subnormals_mode: SubnormalsMode | None = None,
     block_size: int | None = None,
     outer_K: int | None = None,
@@ -454,6 +503,7 @@ def binaryK_matmul(
     outer_is_signed: bool | None = None,
     outer_prng_bits: int = 0,
     outer_saturation_mode: SaturationMode | None = None,
+    outer_domain: Domain | None = None,
     outer_subnormals_mode: SubnormalsMode | None = None,
     carrier: torch.dtype | None = None,
     carrier_rounding: RoundMode = RoundMode.RNE,
@@ -537,10 +587,16 @@ def binaryK_matmul(
             Default: ``RoundMode.RNE``.
         saturation_mode: Overflow behavior of the multiply format.
             Default: ``SaturationMode.SAT_NONE``.
+        domain: Domain of the same format (:class:`~mptorch.Domain`). ``None`` is the
+            mode's default: finite for ``SAT_FINITE``, extended otherwise. Default:
+            ``None``.
         subnormals_mode: Subnormal handling of the multiply format.
             Default: ``SubnormalsMode.SUBNORMALS``.
         acc_saturation_mode: Overflow behavior of the accumulate format.
             Default: ``None`` (uses ``saturation_mode``).
+        acc_domain: Domain of the accumulate format. ``None`` uses ``domain`` when
+            ``acc_saturation_mode`` is ``None`` too, and that mode's default
+            otherwise. Default: ``None``.
         acc_subnormals_mode: Subnormal handling of the accumulate format.
             Default: ``None`` (uses ``subnormals_mode``).
         block_size: Products per block. ``BLOCK`` requires a divisor or
@@ -561,6 +617,9 @@ def binaryK_matmul(
             rounding. Default: ``0``.
         outer_saturation_mode: Overflow behavior of the outer format.
             Default: ``None`` (matches the accumulate format).
+        outer_domain: Domain of the outer format. ``None`` uses the domain of the format
+            whose saturation mode ``outer_saturation_mode`` falls back to when it
+            is ``None`` too, and that mode's default otherwise. Default: ``None``.
         outer_subnormals_mode: Subnormal handling of the outer format.
             Default: ``None`` (matches the accumulate format).
         carrier: Carrier dtype, as for :func:`binaryK_quantize`.
@@ -644,8 +703,10 @@ def binaryK_matmul(
             accumulate_algorithm=accumulate_algorithm,
             rounding_mode=rounding_mode,
             saturation_mode=saturation_mode,
+            domain=domain,
             subnormals_mode=subnormals_mode,
             acc_saturation_mode=acc_saturation_mode,
+            acc_domain=acc_domain,
             acc_subnormals_mode=acc_subnormals_mode,
             carrier=carrier,
         )
@@ -665,8 +726,10 @@ def binaryK_matmul(
             accumulate_algorithm=accumulate_algorithm,
             rounding_mode=rounding_mode,
             saturation_mode=saturation_mode,
+            domain=domain,
             subnormals_mode=subnormals_mode,
             acc_saturation_mode=acc_saturation_mode,
+            acc_domain=acc_domain,
             acc_subnormals_mode=acc_subnormals_mode,
             carrier=carrier,
             block_size=block_size,
@@ -676,6 +739,7 @@ def binaryK_matmul(
             outer_is_signed=outer_is_signed,
             outer_prng_bits=outer_prng_bits,
             outer_saturation_mode=outer_saturation_mode,
+            outer_domain=outer_domain,
             outer_subnormals_mode=outer_subnormals_mode,
         )
     else:
@@ -702,8 +766,10 @@ def binaryK_matmul(
                 accumulate_algorithm=accumulate_algorithm,
                 rounding_mode=rounding_mode,
                 saturation_mode=saturation_mode,
+                domain=domain,
                 subnormals_mode=subnormals_mode,
                 acc_saturation_mode=acc_saturation_mode,
+                acc_domain=acc_domain,
                 acc_subnormals_mode=acc_subnormals_mode,
                 carrier=carrier,
                 block_size=block_size,
@@ -713,6 +779,7 @@ def binaryK_matmul(
                 outer_is_signed=outer_is_signed,
                 outer_prng_bits=outer_prng_bits,
                 outer_saturation_mode=outer_saturation_mode,
+                outer_domain=outer_domain,
                 outer_subnormals_mode=outer_subnormals_mode,
             )
         else:
@@ -731,8 +798,10 @@ def binaryK_matmul(
                 accumulate_algorithm=accumulate_algorithm,
                 rounding_mode=rounding_mode,
                 saturation_mode=saturation_mode,
+                domain=domain,
                 subnormals_mode=subnormals_mode,
                 acc_saturation_mode=acc_saturation_mode,
+                acc_domain=acc_domain,
                 acc_subnormals_mode=acc_subnormals_mode,
                 carrier=carrier,
             )
@@ -750,6 +819,7 @@ def _binaryK_fma_spec(
     accumulate_algorithm: AccumulateAlgorithm = AccumulateAlgorithm.NAIVE,
     rounding_mode: RoundMode = RoundMode.RNE,
     saturation_mode: SaturationMode = SaturationMode.SAT_NONE,
+    domain: Domain | None = None,
     subnormals_mode: SubnormalsMode = SubnormalsMode.SUBNORMALS,
     carrier: torch.dtype | None = None,
 ) -> _GemmSpec:
@@ -761,12 +831,13 @@ def _binaryK_fma_spec(
     """
     if fma_bias is None:
         fma_bias = _binaryK_bias(fma_K, fma_P, fma_is_signed)
+    saturation_mode, domain = _resolve_domain(saturation_mode, domain, "binaryK_matmul_fma")
     rounded: list[_Format] = []
     stored: tuple[_Stored, ...] = ()
     if fma_quant:
-        fma = (fma_K, fma_P, fma_bias, fma_is_signed, saturation_mode, subnormals_mode)
+        fma = (fma_K, fma_P, fma_bias, fma_is_signed, saturation_mode, domain, subnormals_mode)
         rounded.append((_binaryK_findings, (*fma, fma_prng_bits)))
-        stored = ((check_binaryK_storage, fma),)
+        stored = ((_check_binaryK_storage, fma),)
 
     return _GemmSpec(
         torch.ops.mptorch.custom_matmul_binaryK_fma.default,
@@ -778,7 +849,7 @@ def _binaryK_fma_spec(
             fma_is_signed,
             accumulate_algorithm.value,
             rounding_mode.value,
-            saturation_mode.value,
+            _saturation_code(saturation_mode, domain),
             subnormals_mode.value,
             fma_prng_bits,
         ),
@@ -803,6 +874,7 @@ def binaryK_matmul_fma(
     accumulate_algorithm: AccumulateAlgorithm = AccumulateAlgorithm.NAIVE,
     rounding_mode: RoundMode = RoundMode.RNE,
     saturation_mode: SaturationMode = SaturationMode.SAT_NONE,
+    domain: Domain | None = None,
     subnormals_mode: SubnormalsMode = SubnormalsMode.SUBNORMALS,
     block_size: int | None = None,
     outer_K: int | None = None,
@@ -811,6 +883,7 @@ def binaryK_matmul_fma(
     outer_is_signed: bool | None = None,
     outer_prng_bits: int = 0,
     outer_saturation_mode: SaturationMode | None = None,
+    outer_domain: Domain | None = None,
     outer_subnormals_mode: SubnormalsMode | None = None,
     carrier: torch.dtype | None = None,
     carrier_rounding: RoundMode = RoundMode.RNE,
@@ -853,6 +926,9 @@ def binaryK_matmul_fma(
             ``RoundMode.RNE``.
         saturation_mode: Overflow behavior of the format. Default:
             ``SaturationMode.SAT_NONE``.
+        domain: Domain of the same format (:class:`~mptorch.Domain`). ``None`` is the
+            mode's default: finite for ``SAT_FINITE``, extended otherwise. Default:
+            ``None``.
         subnormals_mode: Subnormal handling of the format. Default:
             ``SubnormalsMode.SUBNORMALS``.
         block_size: Products per block, as for :func:`binaryK_matmul`.
@@ -869,6 +945,9 @@ def binaryK_matmul_fma(
             :func:`binaryK_matmul`. Default: ``0``.
         outer_saturation_mode: Overflow behavior of the outer format.
             Default: ``None`` (uses ``saturation_mode``).
+        outer_domain: Domain of the outer format. ``None`` uses the domain of the format
+            whose saturation mode ``outer_saturation_mode`` falls back to when it
+            is ``None`` too, and that mode's default otherwise. Default: ``None``.
         outer_subnormals_mode: Subnormal handling of the outer format.
             Default: ``None`` (uses ``subnormals_mode``).
         carrier: Carrier dtype, as for :func:`binaryK_matmul`. Default:
@@ -921,6 +1000,7 @@ def binaryK_matmul_fma(
             accumulate_algorithm=accumulate_algorithm,
             rounding_mode=rounding_mode,
             saturation_mode=saturation_mode,
+            domain=domain,
             subnormals_mode=subnormals_mode,
             carrier=carrier,
         )
@@ -935,6 +1015,7 @@ def binaryK_matmul_fma(
             accumulate_algorithm=accumulate_algorithm,
             rounding_mode=rounding_mode,
             saturation_mode=saturation_mode,
+            domain=domain,
             subnormals_mode=subnormals_mode,
             carrier=carrier,
             block_size=block_size,
@@ -944,6 +1025,7 @@ def binaryK_matmul_fma(
             outer_is_signed=outer_is_signed,
             outer_prng_bits=outer_prng_bits,
             outer_saturation_mode=outer_saturation_mode,
+            outer_domain=outer_domain,
             outer_subnormals_mode=outer_subnormals_mode,
         )
     else:
@@ -965,6 +1047,7 @@ def binaryK_matmul_fma(
                 accumulate_algorithm=accumulate_algorithm,
                 rounding_mode=rounding_mode,
                 saturation_mode=saturation_mode,
+                domain=domain,
                 subnormals_mode=subnormals_mode,
                 carrier=carrier,
                 block_size=block_size,
@@ -974,6 +1057,7 @@ def binaryK_matmul_fma(
                 outer_is_signed=outer_is_signed,
                 outer_prng_bits=outer_prng_bits,
                 outer_saturation_mode=outer_saturation_mode,
+                outer_domain=outer_domain,
                 outer_subnormals_mode=outer_subnormals_mode,
             )
         else:
@@ -987,6 +1071,7 @@ def binaryK_matmul_fma(
                 accumulate_algorithm=accumulate_algorithm,
                 rounding_mode=rounding_mode,
                 saturation_mode=saturation_mode,
+                domain=domain,
                 subnormals_mode=subnormals_mode,
                 carrier=carrier,
             )
@@ -1012,8 +1097,10 @@ def _binaryK_mixed_spec(
     accumulate_algorithm: AccumulateAlgorithm = AccumulateAlgorithm.NAIVE,
     rounding_mode: RoundMode = RoundMode.RNE,
     saturation_mode: SaturationMode = SaturationMode.SAT_NONE,
+    domain: Domain | None = None,
     subnormals_mode: SubnormalsMode = SubnormalsMode.SUBNORMALS,
     acc_saturation_mode: SaturationMode | None = None,
+    acc_domain: Domain | None = None,
     acc_subnormals_mode: SubnormalsMode | None = None,
     carrier: torch.dtype | None = None,
 ) -> _GemmSpec:
@@ -1026,8 +1113,13 @@ def _binaryK_mixed_spec(
     mul_K_l, mul_P_l, n = _palette_pair(mul_K, mul_P, "mul_P", "binaryK_matmul_mixed")
     if acc_is_signed is None:
         acc_is_signed = mul_is_signed
-    if acc_saturation_mode is None:
-        acc_saturation_mode = saturation_mode
+    saturation_mode, domain = _resolve_domain(saturation_mode, domain, "binaryK_matmul_mixed")
+    acc_saturation_mode, acc_domain = _role_saturation(
+        acc_saturation_mode,
+        acc_domain,
+        (saturation_mode, domain),
+        "binaryK_matmul_mixed's accumulate format",
+    )
     if acc_subnormals_mode is None:
         acc_subnormals_mode = subnormals_mode
 
@@ -1044,14 +1136,14 @@ def _binaryK_mixed_spec(
     rounded = _palette_formats(
         _binaryK_findings,
         zip(mul_K_l, mul_P_l, mul_bias_l, strict=True),
-        (mul_is_signed, saturation_mode, subnormals_mode, mul_prng_bits),
+        (mul_is_signed, saturation_mode, domain, subnormals_mode, mul_prng_bits),
     )
     stored: tuple[_Stored, ...] = ()
     if accumulate_quant:
         acc_widths = tuple(zip(acc_K_l, acc_P_l, acc_bias_l, strict=True))
-        acc_shared = (acc_is_signed, acc_saturation_mode, acc_subnormals_mode)
+        acc_shared = (acc_is_signed, acc_saturation_mode, acc_domain, acc_subnormals_mode)
         rounded += _palette_formats(_binaryK_findings, acc_widths, (*acc_shared, acc_prng_bits))
-        stored = _palette_formats(check_binaryK_storage, acc_widths, acc_shared)
+        stored = _palette_formats(_check_binaryK_storage, acc_widths, acc_shared)
 
     return _GemmSpec(
         torch.ops.mptorch.custom_matmul_binaryK_mixed.default,
@@ -1067,9 +1159,9 @@ def _binaryK_mixed_spec(
             acc_is_signed,
             accumulate_algorithm.value,
             rounding_mode.value,
-            saturation_mode.value,
+            _saturation_code(saturation_mode, domain),
             subnormals_mode.value,
-            acc_saturation_mode.value,
+            _saturation_code(acc_saturation_mode, acc_domain),
             acc_subnormals_mode.value,
             mul_prng_bits,
             acc_prng_bits,
@@ -1102,8 +1194,10 @@ def binaryK_matmul_mixed(
     accumulate_algorithm: AccumulateAlgorithm = AccumulateAlgorithm.NAIVE,
     rounding_mode: RoundMode = RoundMode.RNE,
     saturation_mode: SaturationMode = SaturationMode.SAT_NONE,
+    domain: Domain | None = None,
     subnormals_mode: SubnormalsMode = SubnormalsMode.SUBNORMALS,
     acc_saturation_mode: SaturationMode | None = None,
+    acc_domain: Domain | None = None,
     acc_subnormals_mode: SubnormalsMode | None = None,
     carrier: torch.dtype | None = None,
     carrier_rounding: RoundMode = RoundMode.RNE,
@@ -1168,10 +1262,16 @@ def binaryK_matmul_mixed(
             ``RoundMode.RNE``.
         saturation_mode: Overflow behavior of the multiply formats.
             Default: ``SaturationMode.SAT_NONE``.
+        domain: Domain of the same format (:class:`~mptorch.Domain`). ``None`` is the
+            mode's default: finite for ``SAT_FINITE``, extended otherwise. Default:
+            ``None``.
         subnormals_mode: Subnormal handling of the multiply formats.
             Default: ``SubnormalsMode.SUBNORMALS``.
         acc_saturation_mode: Overflow behavior of the accumulate formats.
             Default: ``None`` (uses ``saturation_mode``).
+        acc_domain: Domain of the accumulate format. ``None`` uses ``domain`` when
+            ``acc_saturation_mode`` is ``None`` too, and that mode's default
+            otherwise. Default: ``None``.
         acc_subnormals_mode: Subnormal handling of the accumulate formats.
             Default: ``None`` (uses ``subnormals_mode``).
         carrier: Carrier dtype, as for :func:`binaryK_matmul`. Default:
@@ -1236,8 +1336,10 @@ def binaryK_matmul_mixed(
             accumulate_algorithm=accumulate_algorithm,
             rounding_mode=rounding_mode,
             saturation_mode=saturation_mode,
+            domain=domain,
             subnormals_mode=subnormals_mode,
             acc_saturation_mode=acc_saturation_mode,
+            acc_domain=acc_domain,
             acc_subnormals_mode=acc_subnormals_mode,
             carrier=carrier,
         ),
@@ -1260,6 +1362,7 @@ def _binaryK_fma_mixed_spec(
     accumulate_algorithm: AccumulateAlgorithm = AccumulateAlgorithm.NAIVE,
     rounding_mode: RoundMode = RoundMode.RNE,
     saturation_mode: SaturationMode = SaturationMode.SAT_NONE,
+    domain: Domain | None = None,
     subnormals_mode: SubnormalsMode = SubnormalsMode.SUBNORMALS,
     carrier: torch.dtype | None = None,
 ) -> _GemmSpec:
@@ -1270,13 +1373,14 @@ def _binaryK_fma_mixed_spec(
     """
     fma_K_l, fma_P_l, _ = _palette_pair(fma_K, fma_P, "fma_P", "binaryK_matmul_fma_mixed")
     fma_bias_l = _binaryK_palette_bias(fma_bias, fma_K_l, fma_P_l, fma_is_signed, "fma_bias")
+    saturation_mode, domain = _resolve_domain(saturation_mode, domain, "binaryK_matmul_fma_mixed")
     rounded: tuple[_Format, ...] = ()
     stored: tuple[_Stored, ...] = ()
     if fma_quant:
         widths = tuple(zip(fma_K_l, fma_P_l, fma_bias_l, strict=True))
-        shared = (fma_is_signed, saturation_mode, subnormals_mode)
+        shared = (fma_is_signed, saturation_mode, domain, subnormals_mode)
         rounded = _palette_formats(_binaryK_findings, widths, (*shared, fma_prng_bits))
-        stored = _palette_formats(check_binaryK_storage, widths, shared)
+        stored = _palette_formats(_check_binaryK_storage, widths, shared)
 
     return _GemmSpec(
         torch.ops.mptorch.custom_matmul_binaryK_fma_mixed.default,
@@ -1288,7 +1392,7 @@ def _binaryK_fma_mixed_spec(
             fma_is_signed,
             accumulate_algorithm.value,
             rounding_mode.value,
-            saturation_mode.value,
+            _saturation_code(saturation_mode, domain),
             subnormals_mode.value,
             fma_prng_bits,
         ),
@@ -1315,6 +1419,7 @@ def binaryK_matmul_fma_mixed(
     accumulate_algorithm: AccumulateAlgorithm = AccumulateAlgorithm.NAIVE,
     rounding_mode: RoundMode = RoundMode.RNE,
     saturation_mode: SaturationMode = SaturationMode.SAT_NONE,
+    domain: Domain | None = None,
     subnormals_mode: SubnormalsMode = SubnormalsMode.SUBNORMALS,
     carrier: torch.dtype | None = None,
     carrier_rounding: RoundMode = RoundMode.RNE,
@@ -1357,6 +1462,9 @@ def binaryK_matmul_fma_mixed(
             ``RoundMode.RNE``.
         saturation_mode: Overflow behavior of the formats. Default:
             ``SaturationMode.SAT_NONE``.
+        domain: Domain of the same format (:class:`~mptorch.Domain`). ``None`` is the
+            mode's default: finite for ``SAT_FINITE``, extended otherwise. Default:
+            ``None``.
         subnormals_mode: Subnormal handling of the formats. Default:
             ``SubnormalsMode.SUBNORMALS``.
         carrier: Carrier dtype, as for :func:`binaryK_matmul`. Default:
@@ -1412,6 +1520,7 @@ def binaryK_matmul_fma_mixed(
             accumulate_algorithm=accumulate_algorithm,
             rounding_mode=rounding_mode,
             saturation_mode=saturation_mode,
+            domain=domain,
             subnormals_mode=subnormals_mode,
             carrier=carrier,
         ),
@@ -1436,6 +1545,7 @@ def _binaryK_accumulated_spec(
     outer_is_signed: bool | None = None,
     outer_prng_bits: int = 0,
     outer_saturation_mode: SaturationMode | None = None,
+    outer_domain: Domain | None = None,
     outer_subnormals_mode: SubnormalsMode | None = None,
     **formats: Any,
 ) -> _GemmSpec:
@@ -1449,7 +1559,12 @@ def _binaryK_accumulated_spec(
         outer_P,
         outer_bias,
         acc_is_signed if outer_is_signed is None else outer_is_signed,
-        SaturationMode(acc_saturation) if outer_saturation_mode is None else outer_saturation_mode,
+        *_role_saturation(
+            outer_saturation_mode,
+            outer_domain,
+            _saturation_from_code(acc_saturation),
+            "binaryK_matmul's outer format",
+        ),
         SubnormalsMode(acc_subnormals) if outer_subnormals_mode is None else outer_subnormals_mode,
         outer_prng_bits,
         has_product=True,
@@ -1471,6 +1586,7 @@ def _binaryK_fma_accumulated_spec(
     outer_is_signed: bool | None = None,
     outer_prng_bits: int = 0,
     outer_saturation_mode: SaturationMode | None = None,
+    outer_domain: Domain | None = None,
     outer_subnormals_mode: SubnormalsMode | None = None,
     **formats: Any,
 ) -> _GemmSpec:
@@ -1484,7 +1600,12 @@ def _binaryK_fma_accumulated_spec(
         outer_P,
         outer_bias,
         fma_is_signed if outer_is_signed is None else outer_is_signed,
-        SaturationMode(fma_saturation) if outer_saturation_mode is None else outer_saturation_mode,
+        *_role_saturation(
+            outer_saturation_mode,
+            outer_domain,
+            _saturation_from_code(fma_saturation),
+            "binaryK_matmul_fma's outer format",
+        ),
         SubnormalsMode(fma_subnormals) if outer_subnormals_mode is None else outer_subnormals_mode,
         outer_prng_bits,
         has_product=False,

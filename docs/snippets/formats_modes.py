@@ -18,25 +18,28 @@ for mode in SubnormalsMode:
     print(f"{mode.name:<20}", q(small).tolist())
 
 # Large values, same layout: the top code, 480, is a number in the finite
-# domain (SAT_FINITE) and infinity in the extended one (the other three),
-# whose largest finite value is 448.
+# domain (SAT_FINITE's default) and infinity in the extended one (the other
+# two modes' default), whose largest finite value is 448. Each mode in its
+# default domain, then SatFinite in the extended domain.
 large = torch.tensor([448.0, 480.0, 500.0, 1e6, float("inf"), -float("inf"), float("nan")])
 print("\ninput               ", large.tolist())
 for mode in SaturationMode:
     q = Quant(BinaryK(8, 4, bias=7, saturation=mode))
     print(f"{mode.name:<20}", q(large).tolist())
+q = Quant(BinaryK(8, 4, bias=7, saturation=SaturationMode.SAT_FINITE, domain=Domain.EXTENDED))
+print(f"{'SAT_FINITE, extended':<20}", q(large).tolist())
 
-# As in P3109, rounding comes before saturation, so SAT_NONE overflows to infinity
-# even when rounding toward zero, where IEEE 754 would stop at 448.
+# Under SAT_NONE a value rounded toward zero stops at the largest finite value, as
+# in IEEE 754 and P3109's interim report v4.1, while an infinite input stays one.
 q = Quant(BinaryK(8, 4, bias=7), RoundMode.RZ)
 print(f"{'SAT_NONE, RZ':<20}", q(large).tolist())
 
-# P3109's own spelling of the pair: SatFinite in the extended domain is
-# SAT_FINITE_EXTENDED, and the two spellings make the same format.
-f = BinaryK(8, 4, bias=7, saturation=SaturationMode.SAT_FINITE, domain=Domain.EXTENDED)
+# In the finite domain SatPropagate is SatFinite (P3109 clamps an infinite
+# input there too), and a format stores it so: the two spellings are one.
+f = BinaryK(8, 4, bias=7, saturation=SaturationMode.SAT_PROPAGATE, domain=Domain.FINITE)
 print(
     f"\n{f.saturation.name}, {f.domain.name}:",
-    f == BinaryK(8, 4, bias=7, saturation=SaturationMode.SAT_FINITE_EXTENDED),
+    f == BinaryK(8, 4, bias=7, saturation=SaturationMode.SAT_FINITE),
 )
 
 # An unsigned format has no sign bit, so negative inputs collapse to zero and

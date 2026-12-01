@@ -39,10 +39,10 @@ namespace
   template <typename scalar_t, bool IsSigned>
   void superfp_kernel_impl(const scalar_t *a, scalar_t *o, int64_t size, int man_bits,
                            int exp_bits, int normal_binades, int bias,
-                           RoundMode round_mode, SaturationMode saturation_mode)
+                           RoundMode round_mode, SaturationMode saturation_mode, Domain domain)
   {
     const SuperfpParamsT<carrier_t<scalar_t>> p = make_superfp_params<carrier_t<scalar_t>>(
-        man_bits, exp_bits, normal_binades, bias, IsSigned, saturation_mode);
+        man_bits, exp_bits, normal_binades, bias, IsSigned, saturation_mode, domain);
 
     switch (round_mode)
     {
@@ -92,10 +92,10 @@ namespace
   template <typename scalar_t, bool IsSigned>
   void superfp_kernel_sr_impl(const scalar_t *a, scalar_t *o, int64_t size,
                               int man_bits, int exp_bits, int normal_binades, int bias,
-                              int prng_bits, uint64_t seed, SaturationMode saturation_mode)
+                              int prng_bits, uint64_t seed, SaturationMode saturation_mode, Domain domain)
   {
     const SuperfpParamsT<carrier_t<scalar_t>> p = make_superfp_params<carrier_t<scalar_t>>(
-        man_bits, exp_bits, normal_binades, bias, IsSigned, saturation_mode);
+        man_bits, exp_bits, normal_binades, bias, IsSigned, saturation_mode, domain);
     // The stochastic rounding's constants, built once; prng_bits holds the
     // number of random bits and the SR variant (common/stochastic_host.h).
     const StochasticT<carrier_t<scalar_t>> st = make_stochastic_superfp<carrier_t<scalar_t>>(p, IsSigned, prng_bits);
@@ -126,7 +126,8 @@ namespace
     }
     const int64_t size = a.numel(); // an int would overflow past 2^31 elements
     RoundMode round_mode_ = static_cast<RoundMode>(round_mode);
-    SaturationMode saturation_mode_ = static_cast<SaturationMode>(saturation_mode);
+    const SaturationMode saturation_mode_ = saturation_of(static_cast<int>(saturation_mode));
+    const Domain domain_ = domain_of(static_cast<int>(saturation_mode));
 
     const int man_bits_ = static_cast<int>(man_bits);
     const int exp_bits_ = static_cast<int>(exp_bits);
@@ -142,10 +143,10 @@ namespace
         scalar_t *p_o = o.data_ptr<scalar_t>();
         if (is_signed)
           superfp_kernel_impl<scalar_t, true>(p_a, p_o, size, man_bits_, exp_bits_, normal_binades_,
-                         bias_, round_mode_, saturation_mode_);
+                         bias_, round_mode_, saturation_mode_, domain_);
         else
           superfp_kernel_impl<scalar_t, false>(p_a, p_o, size, man_bits_, exp_bits_, normal_binades_,
-                         bias_, round_mode_, saturation_mode_); });
+                         bias_, round_mode_, saturation_mode_, domain_); });
     }
     else
     {
@@ -156,10 +157,10 @@ namespace
         scalar_t *p_o = o.data_ptr<scalar_t>();
         if (is_signed)
           superfp_kernel_sr_impl<scalar_t, true>(p_a, p_o, size, man_bits_, exp_bits_,
-                         normal_binades_, bias_, prng_bits_, seed, saturation_mode_);
+                         normal_binades_, bias_, prng_bits_, seed, saturation_mode_, domain_);
         else
           superfp_kernel_sr_impl<scalar_t, false>(p_a, p_o, size, man_bits_, exp_bits_,
-                         normal_binades_, bias_, prng_bits_, seed, saturation_mode_); });
+                         normal_binades_, bias_, prng_bits_, seed, saturation_mode_, domain_); });
     }
   }
 

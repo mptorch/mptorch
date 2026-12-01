@@ -134,7 +134,7 @@ static int run_case(int man, int expb, int bias, bool is_signed, SaturationMode 
                     bool verbose)
 {
     bool ext = (subm == SubnormalsMode::EXTENDED_NORMALS);
-    BinaryKParams pfast = make_binaryK_params(man, expb, bias, is_signed, sat, ext);
+    BinaryKParams pfast = make_binaryK_params(man, expb, bias, is_signed, sat, default_domain(sat), ext);
     BinaryKParams pslow = pfast;
     pslow.fast_rne = false;
     if (!pfast.fast_rne)
@@ -294,7 +294,7 @@ static void chk(const char*n){ std::vector<float> h(M*N); CHECK(cudaMemcpy(h.dat
 
 static void gemm_bench(int man,int expb,int bias)
 {
-    BinaryKParams pf=make_binaryK_params(man,expb,bias,true,SaturationMode::SAT_NONE,false);
+    BinaryKParams pf=make_binaryK_params(man,expb,bias,true,SaturationMode::SAT_NONE, Domain::EXTENDED,false);
     BinaryKParams ps=pf; ps.fast_rne=false;
     printf("\nGEMM 1024^3, split mac, binaryK man=%d exp=%d bias=%d (fast gate: %s)\n",
            man,expb,bias,pf.fast_rne?"on":"OFF");
@@ -332,7 +332,7 @@ static void gemm_bench(int man,int expb,int bias)
 // run is also a (much smaller) correctness check.
 static void gemm_bench(int man,int expb,int bias)
 {
-    BinaryKParams pf=make_binaryK_params(man,expb,bias,true,SaturationMode::SAT_NONE,false);
+    BinaryKParams pf=make_binaryK_params(man,expb,bias,true,SaturationMode::SAT_NONE, Domain::EXTENDED,false);
     BinaryKParams ps=pf; ps.fast_rne=false;
     const int M=256,K=256,N=256; const SubnormalsMode sm=SubnormalsMode::SUBNORMALS;
     std::vector<float> A((size_t)M*K),B((size_t)K*N),C((size_t)M*N),ref;

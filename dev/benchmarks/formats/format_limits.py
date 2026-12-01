@@ -78,6 +78,7 @@ import math
 import os
 import sys
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -106,7 +107,17 @@ CARRIERS = {
 }
 B32 = CARRIERS["binary32"]
 
-SATURATIONS = ("SAT_NONE", "SAT_FINITE", "SAT_PROPAGATE", "SAT_FINITE_EXTENDED")
+SATURATIONS = ("SAT_NONE", "SAT_FINITE", "SAT_PROPAGATE")
+DOMAINS = ("finite", "extended")
+
+
+def _domain(a) -> str:
+    """A format's domain, "finite" or "extended": the one ``a`` names, or its
+    saturation mode's default (finite for SAT_FINITE, extended otherwise)."""
+    d = getattr(a, "domain", None)
+    return d if d is not None else ("finite" if a.saturation == "SAT_FINITE" else "extended")
+
+
 SUBNORMALS = ("SUBNORMALS", "NORMALS", "EXTENDED_NORMALS")
 DTYPES = ("float32", "float16", "bfloat16")
 
@@ -248,11 +259,13 @@ def binaryK_grid(
     saturation: str,
     subnormals: str,
     carrier: Carrier = B32,
+    domain: str | None = None,
 ) -> Grid:
     man_bits = P - 1
     exp_bits = K - P if is_signed else K - P + 1
     min_exp = 1 - bias  # the smallest normal's exponent
-    reserved = (saturation != "SAT_FINITE") + (0 if is_signed else 1)
+    extended = _domain(SimpleNamespace(saturation=saturation, domain=domain)) == "extended"
+    reserved = extended + (0 if is_signed else 1)
     _, top_code, top_exp = _normal_range_top(exp_bits, man_bits, bias, reserved)
     if subnormals == "SUBNORMALS":
         normal_floor, below_step = min_exp, min_exp - man_bits
@@ -266,11 +279,11 @@ def binaryK_grid(
         # a value, and every mode was measured wrong against it.
         normal_floor, below_step = min_exp, min_exp
     sign = "s" if is_signed else "u"
-    domain = "f" if saturation == "SAT_FINITE" else "e"
+    letter = "e" if extended else "f"
     sub = "" if subnormals == "SUBNORMALS" else f" {subnormals}"
     return Grid(
         family="binaryK",
-        label=f"Binary{K}p{P}{sign}{domain} bias={bias}{sub}",
+        label=f"Binary{K}p{P}{sign}{letter} bias={bias}{sub}",
         carrier=carrier,
         man_bits=man_bits,
         exp_bits=exp_bits,
@@ -299,12 +312,14 @@ def superfp_grid(
     is_signed: bool,
     saturation: str,
     carrier: Carrier = B32,
+    domain: str | None = None,
 ) -> Grid:
     normal_cutoff = ((1 << exp_bits) - 1 - bias) - normal_binades + 1
     super_cutoff = normal_cutoff - ((1 << exp_bits) - normal_binades) * (1 << man_bits) + 1
-    # P3109's reserved codes, as for binaryK: the infinity outside the finite
+    # P3109's reserved codes, as for binaryK: the infinity in the extended
     # domain, and in an unsigned format the NaN above it
-    reserved = (saturation != "SAT_FINITE") + (0 if is_signed else 1)
+    extended = _domain(SimpleNamespace(saturation=saturation, domain=domain)) == "extended"
+    reserved = extended + (0 if is_signed else 1)
     _, top_code, top_exp = _normal_range_top(exp_bits, man_bits, bias, reserved)
     sign = "s" if is_signed else "u"
     return Grid(
@@ -579,25 +594,31 @@ def _bracket(ax, grid: Grid):
     return lo, hi, step
 
 
-def _saturate(mag, grid: Grid, saturation: str):
-    """P3109's second step, on a magnitude the first step has already rounded."""
+def _saturate(mag, grid: Grid, saturation: str, toward_zero=None):
+    """P3109's second step, on a magnitude the first step has already rounded.
+
+    ``toward_zero`` marks the magnitudes rounded toward zero (RZ, RD above
+    zero, RU below it), which SAT_NONE saturates to the largest finite value
+    rather than to infinity, as the interim report v4.1 says (section 4.7.5).
+    """
     import torch
 
     maxf = torch.full_like(mag, grid.max_finite)
     over = mag > maxf
     if saturation == "SAT_NONE":
-        return torch.where(over, torch.full_like(mag, math.inf), mag)
+        to_inf = over if toward_zero is None else over & ~toward_zero
+        return torch.where(to_inf, torch.full_like(mag, math.inf), torch.where(over, maxf, mag))
     return torch.where(over, maxf, mag)
 
 
-def _ends(mag, neg, grid: Grid, saturation: str):
+def _ends(mag, neg, grid: Grid, saturation: str, toward_zero=None):
     """`_saturate`, or fixed point's ends: it always saturates, and onto the end
     on the input's side, which in two's complement is a step further out below
     zero than above it."""
     import torch
 
     if grid.family != "fixedpoint":
-        return _saturate(mag, grid, saturation)
+        return _saturate(mag, grid, saturation, toward_zero)
     top = torch.where(
         neg, torch.full_like(mag, grid.max_negative), torch.full_like(mag, grid.max_finite)
     )
@@ -637,19 +658,20 @@ def expected(x, grid: Grid, saturation: str, is_signed: bool, mode: str):
     near = torch.where(d_lo <= d_hi, lo, hi)
     away = torch.where(d_lo < d_hi, lo, hi)
 
+    toward_zero = torch.zeros_like(tie)
     if mode == "RNE" or mode == "RNA":
         # `near` takes zero at that tie and `away` the value, which are the answers
         mag, mask = (near if mode == "RNE" else away), ~(tie & (lo != 0))
     elif mode == "RZ":
-        mag, mask = down, torch.ones_like(tie)
+        mag, mask, toward_zero = down, torch.ones_like(tie), torch.ones_like(tie)
     elif mode == "RU":
-        mag, mask = torch.where(neg, down, up), torch.ones_like(tie)
+        mag, mask, toward_zero = torch.where(neg, down, up), torch.ones_like(tie), neg
     elif mode == "RD":
-        mag, mask = torch.where(neg, up, down), torch.ones_like(tie)
+        mag, mask, toward_zero = torch.where(neg, up, down), torch.ones_like(tie), ~neg
     else:
         raise ValueError(mode)
 
-    want = _ends(mag, neg, grid, saturation)
+    want = _ends(mag, neg, grid, saturation, toward_zero)
     want = torch.where(neg, -want, want)
     if not is_signed:
         want = torch.where(neg, torch.zeros_like(want), want)
@@ -993,7 +1015,8 @@ def _fma(a, b, grid: Grid, args, mode):
     """The fused GEMM, past `mptorch.quant`'s wrappers for the reason `_quantize` gives."""
     import torch
 
-    from mptorch.number import SaturationMode, SubnormalsMode
+    from mptorch.number import Domain, SaturationMode, SubnormalsMode
+    from mptorch.number.modes import _saturation_code
 
     if grid.family == "binaryK":
         return torch.ops.mptorch.custom_matmul_binaryK_fma.default(
@@ -1008,7 +1031,7 @@ def _fma(a, b, grid: Grid, args, mode):
             args.signed,
             0,
             mode.value,
-            SaturationMode[args.saturation].value,
+            _saturation_code(SaturationMode[args.saturation], Domain[_domain(args).upper()]),
             SubnormalsMode[args.subnormals].value,
             0,
         )
@@ -1025,7 +1048,7 @@ def _fma(a, b, grid: Grid, args, mode):
         args.signed,
         0,
         mode.value,
-        SaturationMode[args.saturation].value,
+        _saturation_code(SaturationMode[args.saturation], Domain[_domain(args).upper()]),
         0,
     )
 
@@ -1042,7 +1065,8 @@ def _quantize(x, grid: Grid, args, mode):
     """
     import torch
 
-    from mptorch.number import SaturationMode, SubnormalsMode
+    from mptorch.number import Domain, SaturationMode, SubnormalsMode
+    from mptorch.number.modes import _saturation_code
 
     if grid.family == "fixedpoint":
         return torch.ops.mptorch.fixedpoint_quant.default(
@@ -1057,7 +1081,7 @@ def _quantize(x, grid: Grid, args, mode):
             0,
             args.signed,
             mode.value,
-            SaturationMode[args.saturation].value,
+            _saturation_code(SaturationMode[args.saturation], Domain[_domain(args).upper()]),
             SubnormalsMode[args.subnormals].value,
         )
     return torch.ops.mptorch.superfp_quant.default(
@@ -1069,7 +1093,7 @@ def _quantize(x, grid: Grid, args, mode):
         0,
         args.signed,
         mode.value,
-        SaturationMode[args.saturation].value,
+        _saturation_code(SaturationMode[args.saturation], Domain[_domain(args).upper()]),
     )
 
 
@@ -1139,13 +1163,13 @@ def _format_values(grid: Grid, args) -> list:
         import binaryK_values as enum_mod
 
         entries = enum_mod.enumerate_format(
-            args.K, args.P, args.bias, args.signed, args.saturation, args.subnormals
+            args.K, args.P, args.bias, args.signed, _domain(args), args.subnormals
         )
     else:
         import superfp_values as enum_mod
 
         entries = enum_mod.enumerate_format(
-            args.man, args.exp, args.normal_binades, args.bias, args.signed, args.saturation
+            args.man, args.exp, args.normal_binades, args.bias, args.signed, _domain(args)
         )
     out = []
     for e in entries:
@@ -1187,6 +1211,9 @@ def main() -> int:
     def common(q):
         q.add_argument("--unsigned", dest="signed", action="store_false", help="no sign bit")
         q.add_argument("--saturation", choices=SATURATIONS, default="SAT_NONE")
+        q.add_argument(
+            "--domain", choices=DOMAINS, default=None, help="default: the saturation mode's"
+        )
         q.add_argument(
             "--audit", action="store_true", help="check the kernel against the value set"
         )
@@ -1230,6 +1257,12 @@ def main() -> int:
     )
 
     args = p.parse_args()
+    if getattr(args, "domain", None) == "finite":
+        # SatPropagate is SatFinite in the finite domain (a format stores it
+        # so); SatNone there, NaN on overflow, is not implemented
+        if args.saturation == "SAT_NONE":
+            p.error("SAT_NONE in the finite domain is not implemented")
+        args.saturation = "SAT_FINITE"
     # float32 is no storage question in binary32, and the storage audit
     # enumerates a 16-bit dtype, so a float32 result in binary64 is not asked
     # here: `tests/test_format_limits.py` pins float32's bounds
@@ -1244,7 +1277,14 @@ def main() -> int:
         if args.bias is None:
             args.bias = 2 ** (args.K - args.P - 1) if args.signed else 2 ** (args.K - args.P)
         grid = binaryK_grid(
-            args.K, args.P, args.bias, args.signed, args.saturation, args.subnormals, carrier
+            args.K,
+            args.P,
+            args.bias,
+            args.signed,
+            args.saturation,
+            args.subnormals,
+            carrier,
+            domain=args.domain,
         )
     else:
         args.subnormals = "SUBNORMALS"
@@ -1256,6 +1296,7 @@ def main() -> int:
             args.signed,
             args.saturation,
             carrier,
+            domain=args.domain,
         )
     st = storage(args.dtype) if args.dtype != "float32" else None
     code = report(grid, st=st)
@@ -1323,6 +1364,7 @@ def _enforced(grid: Grid, a) -> str:
     import torch
 
     from mptorch.number import (
+        Domain,
         FormatRangeWarning,
         SaturationMode,
         SubnormalsMode,
@@ -1353,6 +1395,7 @@ def _enforced(grid: Grid, a) -> str:
                     SubnormalsMode[a.subnormals],
                     getattr(a, "prng_bits", 0),
                     carrier=getattr(torch, grid.carrier.dtype),
+                    domain=Domain[_domain(a).upper()],
                 )
             else:
                 check_superfp(
@@ -1364,6 +1407,7 @@ def _enforced(grid: Grid, a) -> str:
                     SaturationMode[a.saturation],
                     getattr(a, "prng_bits", 0),
                     carrier=getattr(torch, grid.carrier.dtype),
+                    domain=Domain[_domain(a).upper()],
                 )
     except ValueError:
         return "raises"
@@ -1377,6 +1421,7 @@ def _enforced_storage(grid: Grid, a, st: Storage, elementwise: bool) -> str:
     import torch
 
     from mptorch.number import (
+        Domain,
         FormatRangeWarning,
         SaturationMode,
         SubnormalsMode,
@@ -1409,6 +1454,7 @@ def _enforced_storage(grid: Grid, a, st: Storage, elementwise: bool) -> str:
                     SubnormalsMode[a.subnormals],
                     storage=getattr(torch, st.name),
                     elementwise=elementwise,
+                    domain=Domain[_domain(a).upper()],
                 )
             else:
                 check_superfp_storage(
@@ -1420,6 +1466,7 @@ def _enforced_storage(grid: Grid, a, st: Storage, elementwise: bool) -> str:
                     SaturationMode[a.saturation],
                     storage=getattr(torch, st.name),
                     elementwise=elementwise,
+                    domain=Domain[_domain(a).upper()],
                 )
     except ValueError:
         return "raises"
@@ -1438,7 +1485,6 @@ def sweep_storage(args) -> int:
     deliberate only in the bfloat16 top-of-range rows, whose bound *is*
     binary32's.
     """
-    from types import SimpleNamespace
 
     st = storage(args.dtype)
     carrier = CARRIERS[args.carrier]
@@ -1527,7 +1573,6 @@ def sweep_storage(args) -> int:
 
 def sweep(args) -> int:
     """Walk one parameter at a time and print where the audit stops agreeing."""
-    from types import SimpleNamespace
 
     if args.dtype != "float32":
         return sweep_storage(args)
@@ -1660,7 +1705,6 @@ def _fixedpoint_rows(run, c: Carrier) -> None:
     write down. The audit is deterministic, so SR is not in it: the cast
     sweeps' ``fixed`` and ``fixed-beyond`` modes hold SR to its definition.
     """
-    from types import SimpleNamespace
 
     def fx(wl, fl, signed=True, symmetric=False):
         a = SimpleNamespace(
@@ -1707,7 +1751,6 @@ def _binary64_rows(run) -> None:
     `tests/test_format_limits.py` pins.
     """
     from dataclasses import replace
-    from types import SimpleNamespace
 
     c = CARRIERS["binary64"]
 

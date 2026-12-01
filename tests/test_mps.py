@@ -46,7 +46,7 @@ from mptorch import (
     SuperFP,
     bfp,
 )
-from mptorch.number import RoundMode, SaturationMode, SubnormalsMode
+from mptorch.number import Domain, RoundMode, SaturationMode, SubnormalsMode
 from mptorch.quant import (
     FusedMac,
     PWLTable,
@@ -142,31 +142,32 @@ def _words(dtype: torch.dtype) -> torch.Tensor:
     return torch.cat([random_words.view(torch.float32), in_range, specials.view(torch.float32)])
 
 
-# (K, P, bias, is_signed, saturation, subnormals). P3109's binary8p4 and its
+# (K, P, bias, is_signed, saturation, subnormals, domain). P3109's binary8p4 and its
 # neighbours, an unsigned format, P = 1 (no stored mantissa), the two
 # non-P3109 subnormal modes, and a 12-bit precision finer than float16's, whose
 # float16 results the store has to round.
 BINARYK = [
-    (8, 4, None, True, SaturationMode.SAT_NONE, SubnormalsMode.SUBNORMALS),
-    (8, 3, None, True, SaturationMode.SAT_FINITE, SubnormalsMode.SUBNORMALS),
-    (8, 5, None, False, SaturationMode.SAT_PROPAGATE, SubnormalsMode.SUBNORMALS),
-    (8, 1, None, True, SaturationMode.SAT_NONE, SubnormalsMode.SUBNORMALS),
-    (8, 4, None, True, SaturationMode.SAT_NONE, SubnormalsMode.NORMALS),
-    (8, 4, None, True, SaturationMode.SAT_FINITE, SubnormalsMode.EXTENDED_NORMALS),
-    (16, 12, None, True, SaturationMode.SAT_NONE, SubnormalsMode.SUBNORMALS),
-    (8, 4, None, True, SaturationMode.SAT_FINITE_EXTENDED, SubnormalsMode.SUBNORMALS),
-    (8, 3, None, False, SaturationMode.SAT_FINITE_EXTENDED, SubnormalsMode.NORMALS),
+    (8, 4, None, True, SaturationMode.SAT_NONE, SubnormalsMode.SUBNORMALS, None),
+    (8, 3, None, True, SaturationMode.SAT_FINITE, SubnormalsMode.SUBNORMALS, None),
+    (8, 5, None, False, SaturationMode.SAT_PROPAGATE, SubnormalsMode.SUBNORMALS, None),
+    (8, 1, None, True, SaturationMode.SAT_NONE, SubnormalsMode.SUBNORMALS, None),
+    (8, 4, None, True, SaturationMode.SAT_NONE, SubnormalsMode.NORMALS, None),
+    (8, 4, None, True, SaturationMode.SAT_FINITE, SubnormalsMode.EXTENDED_NORMALS, None),
+    (16, 12, None, True, SaturationMode.SAT_NONE, SubnormalsMode.SUBNORMALS, None),
+    (8, 4, None, True, SaturationMode.SAT_FINITE, SubnormalsMode.SUBNORMALS, Domain.EXTENDED),
+    (8, 3, None, False, SaturationMode.SAT_FINITE, SubnormalsMode.NORMALS, Domain.EXTENDED),
 ]
 
-# (man_bits, exp_bits, normal_binades, bias, is_signed, saturation). The last
+# (man_bits, exp_bits, normal_binades, bias, is_signed, saturation, domain). The
+# last
 # has so many supernormal binades that nothing underflows at all.
 SUPERFP = [
-    (3, 4, 1, 7, True, SaturationMode.SAT_NONE),
-    (2, 5, 2, 15, True, SaturationMode.SAT_FINITE),
-    (0, 4, 2, 7, True, SaturationMode.SAT_NONE),
-    (4, 3, 1, 3, False, SaturationMode.SAT_PROPAGATE),
-    (9, 3, 1, 3, True, SaturationMode.SAT_NONE),
-    (3, 4, 1, 7, True, SaturationMode.SAT_FINITE_EXTENDED),
+    (3, 4, 1, 7, True, SaturationMode.SAT_NONE, None),
+    (2, 5, 2, 15, True, SaturationMode.SAT_FINITE, None),
+    (0, 4, 2, 7, True, SaturationMode.SAT_NONE, None),
+    (4, 3, 1, 3, False, SaturationMode.SAT_PROPAGATE, None),
+    (9, 3, 1, 3, True, SaturationMode.SAT_NONE, None),
+    (3, 4, 1, 7, True, SaturationMode.SAT_FINITE, Domain.EXTENDED),
 ]
 
 # (wl, fl, is_signed, symmetric). A step below 1, symmetric, unsigned, a step
@@ -206,12 +207,12 @@ def _cases(formats):
 @pytest.mark.parametrize("rounding_mode", MODES, ids=lambda m: m.name)
 @pytest.mark.parametrize("fmt, dtype", _cases(BINARYK))
 def test_binaryK_quantize(fmt, dtype, rounding_mode):
-    K, P, bias, is_signed, sat, subn = fmt
+    K, P, bias, is_signed, sat, subn, domain = fmt
     x = _words(dtype)
     ref, got = _on_both(
         lambda t: binaryK_quantize(
             t, K, P, bias=bias, prng_bits=10, is_signed=is_signed, rounding_mode=rounding_mode,
-            saturation_mode=sat, subnormals_mode=subn,
+            saturation_mode=sat, subnormals_mode=subn, domain=domain,
         ),
         x,
     )  # fmt: skip
@@ -221,12 +222,12 @@ def test_binaryK_quantize(fmt, dtype, rounding_mode):
 @pytest.mark.parametrize("rounding_mode", MODES, ids=lambda m: m.name)
 @pytest.mark.parametrize("fmt, dtype", _cases(SUPERFP))
 def test_superfp_quantize(fmt, dtype, rounding_mode):
-    man, exp, binades, bias, is_signed, sat = fmt
+    man, exp, binades, bias, is_signed, sat, domain = fmt
     x = _words(dtype)
     ref, got = _on_both(
         lambda t: superfp_quantize(
             t, man, exp, binades, bias, prng_bits=10, is_signed=is_signed,
-            rounding_mode=rounding_mode, saturation_mode=sat,
+            rounding_mode=rounding_mode, saturation_mode=sat, domain=domain,
         ),
         x,
     )  # fmt: skip

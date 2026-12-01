@@ -63,6 +63,7 @@ import torch
 from mptorch import (
     AccumulateAlgorithm,
     BinaryK,
+    Domain,
     FixedPoint,
     RoundMode,
     SaturationMode,
@@ -103,6 +104,9 @@ from mptorch.quant.ops.superfp import (
 )
 
 F32, F64 = torch.float32, torch.float64
+# The two domains, each with a saturation mode it is the default of: the
+# domain, not the mode, moves the top of a format's range.
+_DOMAINS = ((SaturationMode.SAT_NONE, Domain.EXTENDED), (SaturationMode.SAT_FINITE, Domain.FINITE))
 
 
 def _silent(call):
@@ -685,24 +689,22 @@ def test_binary64_holds_every_format_binary32_holds():
     for K, P in itertools.product(range(1, 36), range(1, 28)):
         if P > K:
             continue
-        for bias, signed, sat, sub in itertools.product(
+        for bias, signed, (sat, domain), sub in itertools.product(
             (-130, -1, 0, 1, 7, 100, 124, 126, 127, 128, 200, 1000, 1022, 1024),
             (True, False),
-            (SaturationMode.SAT_NONE, SaturationMode.SAT_FINITE),
+            _DOMAINS,
             list(SubnormalsMode),
         ):
             for prng_bits in (0, 20):
-                args = (K, P, bias, signed, sat, sub, prng_bits)
+                args = (K, P, bias, signed, sat, domain, sub, prng_bits)
                 if _binaryK_findings(*args, F32) == (None, None):
                     b32 += 1
                     b64 += _binaryK_findings(*args, F64) == (None, None)
     for man_bits, exp_bits, nb, bias in itertools.product(
         range(0, 24), range(1, 11), (1, 2, 7, 30, 255), (-130, 0, 7, 22, 127, 500)
     ):
-        for signed, sat, prng_bits in itertools.product(
-            (True, False), (SaturationMode.SAT_NONE, SaturationMode.SAT_FINITE), (0, 12)
-        ):
-            args = (man_bits, exp_bits, nb, bias, signed, sat, prng_bits)
+        for signed, (sat, domain), prng_bits in itertools.product((True, False), _DOMAINS, (0, 12)):
+            args = (man_bits, exp_bits, nb, bias, signed, sat, domain, prng_bits)
             if _superfp_findings(*args, F32) == (None, None):
                 b32 += 1
                 b64 += _superfp_findings(*args, F64) == (None, None)

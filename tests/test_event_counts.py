@@ -20,7 +20,7 @@ import math
 import pytest
 import torch
 
-from mptorch import BinaryK, FixedPoint, RoundMode, SaturationMode, SubnormalsMode, SuperFP
+from mptorch import BinaryK, Domain, FixedPoint, RoundMode, SaturationMode, SubnormalsMode, SuperFP
 from mptorch.quant import Quant
 from mptorch.quant.events import EVENTS, _recount, _thresholds
 from tests.markers import available_devices, float64_devices
@@ -56,34 +56,35 @@ BINARYK_ROWS = [
     (nan, {NAN}),
 ]
 
-# Past the top in each saturation mode: SAT_FINITE is the finite domain
-# (largest value 240, infinities onto it); the other three are the extended
-# domain (224), of which SAT_NONE overflows to the infinity, SAT_PROPAGATE
-# onto the largest value with infinities kept, SAT_FINITE_EXTENDED onto it
-# infinities included. An infinite input is never an overflow.
+# Past the top in each (saturation mode, domain) pair: SAT_FINITE in its
+# default, finite domain (largest value 240, infinities onto it); the other
+# three in the extended domain (224), where SAT_NONE overflows to the
+# infinity, SAT_PROPAGATE onto the largest value with infinities kept, and
+# SAT_FINITE onto it infinities included. An infinite input is never an
+# overflow.
 SATURATION_ROWS = {
-    SaturationMode.SAT_NONE: [
+    (SaturationMode.SAT_NONE, Domain.EXTENDED): [
         (inf, set()),
         (-inf, set()),
         (230.0, {OVF, INEX}),
         (240.0, {OVF, INEX}),
         (300.0, {OVF, INEX}),
     ],
-    SaturationMode.SAT_PROPAGATE: [
+    (SaturationMode.SAT_PROPAGATE, Domain.EXTENDED): [
         (inf, set()),
         (-inf, set()),
         (230.0, {OVF, INEX}),
         (240.0, {OVF, INEX}),
         (300.0, {OVF, INEX}),
     ],
-    SaturationMode.SAT_FINITE_EXTENDED: [
+    (SaturationMode.SAT_FINITE, Domain.EXTENDED): [
         (inf, {INEX}),
         (-inf, {INEX}),
         (230.0, {OVF, INEX}),
         (240.0, {OVF, INEX}),
         (300.0, {OVF, INEX}),
     ],
-    SaturationMode.SAT_FINITE: [
+    (SaturationMode.SAT_FINITE, Domain.FINITE): [
         (inf, {INEX}),
         (-inf, {INEX}),
         (230.0, {INEX}),  # below the finite domain's top, 240
@@ -184,8 +185,9 @@ FIXEDPOINT_ROWS = {
 
 def _cases():
     yield "binaryK", E4M3, RoundMode.RNE, BINARYK_ROWS
-    for sat, rows in SATURATION_ROWS.items():
-        yield f"saturation-{sat.name}", BinaryK(8, 4, saturation=sat), RoundMode.RNE, rows
+    for (sat, domain), rows in SATURATION_ROWS.items():
+        fmt = BinaryK(8, 4, saturation=sat, domain=domain)
+        yield f"saturation-{sat.name}-{domain.name.lower()}", fmt, RoundMode.RNE, rows
     for sub, rows in SUBNORMALS_ROWS.items():
         yield f"subnormals-{sub.name}", BinaryK(8, 4, subnormals=sub), RoundMode.RNE, rows
     for mode, rows in DIRECTED_ROWS.items():

@@ -119,10 +119,11 @@ namespace
   template <typename scalar_t, bool IsSigned>
   void binaryK_scaled_impl(const scalar_t *a, scalar_t *o, int64_t size, const carrier_t<scalar_t> *s,
                            mptorch::ScaleLayout l, int K, int P, int bias, RoundMode round_mode,
-                           SaturationMode saturation_mode, SubnormalsMode sm)
+                           SaturationMode saturation_mode, Domain domain,
+                           SubnormalsMode sm)
   {
     const BinaryKParamsT<carrier_t<scalar_t>> p = make_binaryK_params<carrier_t<scalar_t>>(
-        P - 1, IsSigned ? K - P : K - P + 1, bias, IsSigned, saturation_mode,
+        P - 1, IsSigned ? K - P : K - P + 1, bias, IsSigned, saturation_mode, domain,
         sm == SubnormalsMode::EXTENDED_NORMALS);
     switch (round_mode)
     {
@@ -156,11 +157,12 @@ namespace
   template <typename scalar_t, bool IsSigned>
   void binaryK_scaled_sr_impl(const scalar_t *a, scalar_t *o, int64_t size, const carrier_t<scalar_t> *s,
                               mptorch::ScaleLayout l, int K, int P, int bias, int prng_bits, uint64_t seed,
-                              SaturationMode saturation_mode, SubnormalsMode sm)
+                              SaturationMode saturation_mode, Domain domain,
+                           SubnormalsMode sm)
   {
     using T = carrier_t<scalar_t>;
     const BinaryKParamsT<T> p = make_binaryK_params<T>(
-        P - 1, IsSigned ? K - P : K - P + 1, bias, IsSigned, saturation_mode,
+        P - 1, IsSigned ? K - P : K - P + 1, bias, IsSigned, saturation_mode, domain,
         sm == SubnormalsMode::EXTENDED_NORMALS);
     const StochasticT<T> st = make_stochastic_binaryK<T>(p, sm, IsSigned, prng_bits);
     scaled_kernel_sr(a, o, size, s, l, seed, [=](scalar_t x, T sv, word_of<scalar_t> rv) -> scalar_t
@@ -182,10 +184,11 @@ namespace
   template <typename scalar_t, bool IsSigned>
   void superfp_scaled_impl(const scalar_t *a, scalar_t *o, int64_t size, const carrier_t<scalar_t> *s,
                            mptorch::ScaleLayout l, int man_bits, int exp_bits, int normal_binades, int bias,
-                           RoundMode round_mode, SaturationMode saturation_mode)
+                           RoundMode round_mode, SaturationMode saturation_mode,
+                           Domain domain)
   {
     const SuperfpParamsT<carrier_t<scalar_t>> p = make_superfp_params<carrier_t<scalar_t>>(
-        man_bits, exp_bits, normal_binades, bias, IsSigned, saturation_mode);
+        man_bits, exp_bits, normal_binades, bias, IsSigned, saturation_mode, domain);
     switch (round_mode)
     {
     case RoundMode::RNE:
@@ -218,11 +221,12 @@ namespace
   template <typename scalar_t, bool IsSigned>
   void superfp_scaled_sr_impl(const scalar_t *a, scalar_t *o, int64_t size, const carrier_t<scalar_t> *s,
                               mptorch::ScaleLayout l, int man_bits, int exp_bits, int normal_binades,
-                              int bias, int prng_bits, uint64_t seed, SaturationMode saturation_mode)
+                              int bias, int prng_bits, uint64_t seed, SaturationMode saturation_mode,
+                           Domain domain)
   {
     using T = carrier_t<scalar_t>;
     const SuperfpParamsT<T> p = make_superfp_params<T>(man_bits, exp_bits, normal_binades, bias,
-                                                       IsSigned, saturation_mode);
+                                                       IsSigned, saturation_mode, domain);
     const StochasticT<T> st = make_stochastic_superfp<T>(p, IsSigned, prng_bits);
     scaled_kernel_sr(a, o, size, s, l, seed, [=](scalar_t x, T sv, word_of<scalar_t> rv) -> scalar_t
                      { return static_cast<scalar_t>(
@@ -322,7 +326,8 @@ Tensor binaryK_quantize_scaled_cpu(Tensor a, Tensor scale, int64_t block_size, i
     return o;
   const mptorch::ScaleLayout l = mptorch::scale_layout(a_c, block_size);
   const RoundMode rm = static_cast<RoundMode>(canonical_round_mode(round_mode, prng_bits, op));
-  const SaturationMode sat = static_cast<SaturationMode>(saturation_mode);
+  const SaturationMode sat = saturation_of(static_cast<int>(saturation_mode));
+  const Domain dom = domain_of(static_cast<int>(saturation_mode));
   const SubnormalsMode sub = static_cast<SubnormalsMode>(subnormals_mode);
   const int K_ = static_cast<int>(K), P_ = static_cast<int>(P), bias_ = static_cast<int>(bias);
   if (rm != RoundMode::SR)
@@ -333,9 +338,9 @@ Tensor binaryK_quantize_scaled_cpu(Tensor a, Tensor scale, int64_t block_size, i
       scalar_t *po = o.data_ptr<scalar_t>();
       const carrier_t<scalar_t> *ps = s_c.data_ptr<carrier_t<scalar_t>>();
       if (is_signed)
-        binaryK_scaled_impl<scalar_t, true>(pa, po, size, ps, l, K_, P_, bias_, rm, sat, sub);
+        binaryK_scaled_impl<scalar_t, true>(pa, po, size, ps, l, K_, P_, bias_, rm, sat, dom, sub);
       else
-        binaryK_scaled_impl<scalar_t, false>(pa, po, size, ps, l, K_, P_, bias_, rm, sat, sub); });
+        binaryK_scaled_impl<scalar_t, false>(pa, po, size, ps, l, K_, P_, bias_, rm, sat, dom, sub); });
   }
   else
   {
@@ -347,9 +352,9 @@ Tensor binaryK_quantize_scaled_cpu(Tensor a, Tensor scale, int64_t block_size, i
       scalar_t *po = o.data_ptr<scalar_t>();
       const carrier_t<scalar_t> *ps = s_c.data_ptr<carrier_t<scalar_t>>();
       if (is_signed)
-        binaryK_scaled_sr_impl<scalar_t, true>(pa, po, size, ps, l, K_, P_, bias_, prng, seed, sat, sub);
+        binaryK_scaled_sr_impl<scalar_t, true>(pa, po, size, ps, l, K_, P_, bias_, prng, seed, sat, dom, sub);
       else
-        binaryK_scaled_sr_impl<scalar_t, false>(pa, po, size, ps, l, K_, P_, bias_, prng, seed, sat, sub); });
+        binaryK_scaled_sr_impl<scalar_t, false>(pa, po, size, ps, l, K_, P_, bias_, prng, seed, sat, dom, sub); });
   }
   return o;
 }
@@ -372,7 +377,8 @@ Tensor superfp_quantize_scaled_cpu(Tensor a, Tensor scale, int64_t block_size, i
     return o;
   const mptorch::ScaleLayout l = mptorch::scale_layout(a_c, block_size);
   const RoundMode rm = static_cast<RoundMode>(canonical_round_mode(round_mode, prng_bits, op));
-  const SaturationMode sat = static_cast<SaturationMode>(saturation_mode);
+  const SaturationMode sat = saturation_of(static_cast<int>(saturation_mode));
+  const Domain dom = domain_of(static_cast<int>(saturation_mode));
   const int m = static_cast<int>(man_bits), e = static_cast<int>(exp_bits);
   const int nb = static_cast<int>(normal_binades), b = static_cast<int>(bias);
   if (rm != RoundMode::SR)
@@ -383,9 +389,9 @@ Tensor superfp_quantize_scaled_cpu(Tensor a, Tensor scale, int64_t block_size, i
       scalar_t *po = o.data_ptr<scalar_t>();
       const carrier_t<scalar_t> *ps = s_c.data_ptr<carrier_t<scalar_t>>();
       if (is_signed)
-        superfp_scaled_impl<scalar_t, true>(pa, po, size, ps, l, m, e, nb, b, rm, sat);
+        superfp_scaled_impl<scalar_t, true>(pa, po, size, ps, l, m, e, nb, b, rm, sat, dom);
       else
-        superfp_scaled_impl<scalar_t, false>(pa, po, size, ps, l, m, e, nb, b, rm, sat); });
+        superfp_scaled_impl<scalar_t, false>(pa, po, size, ps, l, m, e, nb, b, rm, sat, dom); });
   }
   else
   {
@@ -397,9 +403,9 @@ Tensor superfp_quantize_scaled_cpu(Tensor a, Tensor scale, int64_t block_size, i
       scalar_t *po = o.data_ptr<scalar_t>();
       const carrier_t<scalar_t> *ps = s_c.data_ptr<carrier_t<scalar_t>>();
       if (is_signed)
-        superfp_scaled_sr_impl<scalar_t, true>(pa, po, size, ps, l, m, e, nb, b, prng, seed, sat);
+        superfp_scaled_sr_impl<scalar_t, true>(pa, po, size, ps, l, m, e, nb, b, prng, seed, sat, dom);
       else
-        superfp_scaled_sr_impl<scalar_t, false>(pa, po, size, ps, l, m, e, nb, b, prng, seed, sat); });
+        superfp_scaled_sr_impl<scalar_t, false>(pa, po, size, ps, l, m, e, nb, b, prng, seed, sat, dom); });
   }
   return o;
 }

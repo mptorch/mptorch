@@ -10,12 +10,14 @@ from typing import Any
 
 import torch
 
-from mptorch import AccumulateAlgorithm, RoundMode, SaturationMode
+from mptorch import AccumulateAlgorithm, Domain, RoundMode, SaturationMode
+from mptorch.number.base import _resolve_domain
+from mptorch.number.modes import _saturation_code, _saturation_from_code
 from mptorch.number.superfp import (
+    _check_superfp_storage,
     _superfp_findings,
     _superfp_storage_findings,
     check_superfp_carrier,
-    check_superfp_storage,
 )
 
 from ._accumulate import _accumulated, _superfp_accumulation
@@ -31,6 +33,7 @@ from ._checks import (
     _palette_formats,
     _quantizer_operand,
     _refuse_widening_in_place,
+    _role_saturation,
     _Stored,
 )
 from ._odd import (
@@ -67,6 +70,7 @@ def superfp_quantize(
     saturation_mode: SaturationMode = SaturationMode.SAT_NONE,
     *,
     carrier: torch.dtype | None = None,
+    domain: Domain | None = None,
 ) -> torch.Tensor:
     """Round every element of ``x`` to a superfp (supernormal) format.
 
@@ -98,6 +102,9 @@ def superfp_quantize(
             Default: ``RoundMode.RNE``.
         saturation_mode: Behavior for values beyond the largest finite value.
             Default: ``SaturationMode.SAT_NONE``.
+        domain: Domain of the same format (:class:`~mptorch.Domain`). ``None`` is the
+            mode's default: finite for ``SAT_FINITE``, extended otherwise. Default:
+            ``None``.
         carrier: Carrier dtype, as for :func:`binaryK_quantize`. Default:
             ``None`` (uses ``x``'s own carrier).
 
@@ -131,6 +138,7 @@ def superfp_quantize(
     """
     dtype = x.dtype
     wide, widen = _call_carrier(carrier, dtype)
+    saturation_mode, domain = _resolve_domain(saturation_mode, domain, "superfp_quantize")
     check_superfp_carrier(
         man_bits,
         exp_bits,
@@ -140,15 +148,17 @@ def superfp_quantize(
         saturation_mode,
         prng_bits,
         carrier=_CARRIER[wide],
+        domain=domain,
     )
     if dtype in (_BELOW_BINARY64 if wide else _NARROW_STORAGE):
-        check_superfp_storage(
+        _check_superfp_storage(
             man_bits,
             exp_bits,
             normal_binades,
             bias,
             is_signed,
             saturation_mode,
+            domain,
             storage=dtype,
             elementwise=True,
         )
@@ -162,7 +172,7 @@ def superfp_quantize(
         prng_bits,
         is_signed,
         rounding_mode.value,
-        saturation_mode.value,
+        _saturation_code(saturation_mode, domain),
     )
     return _narrowed(out, dtype) if widen else out
 
@@ -179,6 +189,7 @@ def superfp_quantize_(
     saturation_mode: SaturationMode = SaturationMode.SAT_NONE,
     *,
     carrier: torch.dtype | None = None,
+    domain: Domain | None = None,
 ) -> torch.Tensor:
     """Round every element of ``x`` to a superfp format, in place.
 
@@ -205,6 +216,9 @@ def superfp_quantize_(
             Default: ``RoundMode.RNE``.
         saturation_mode: Overflow behavior (see :func:`superfp_quantize`).
             Default: ``SaturationMode.SAT_NONE``.
+        domain: Domain of the same format (:class:`~mptorch.Domain`). ``None`` is the
+            mode's default: finite for ``SAT_FINITE``, extended otherwise. Default:
+            ``None``.
         carrier: ``None`` or the carrier ``x`` already uses. Default: ``None``.
 
     Returns:
@@ -230,6 +244,7 @@ def superfp_quantize_(
     """
     dtype = x.dtype
     wide, widen = _call_carrier(carrier, dtype)
+    saturation_mode, domain = _resolve_domain(saturation_mode, domain, "superfp_quantize")
     check_superfp_carrier(
         man_bits,
         exp_bits,
@@ -239,15 +254,17 @@ def superfp_quantize_(
         saturation_mode,
         prng_bits,
         carrier=_CARRIER[wide],
+        domain=domain,
     )
     if dtype in (_BELOW_BINARY64 if wide else _NARROW_STORAGE):
-        check_superfp_storage(
+        _check_superfp_storage(
             man_bits,
             exp_bits,
             normal_binades,
             bias,
             is_signed,
             saturation_mode,
+            domain,
             storage=dtype,
             elementwise=True,
         )
@@ -263,7 +280,7 @@ def superfp_quantize_(
         prng_bits,
         is_signed,
         rounding_mode.value,
-        saturation_mode.value,
+        _saturation_code(saturation_mode, domain),
     )
     return x
 
@@ -280,9 +297,11 @@ def _superfp_quant_spec(
     *,
     carrier: torch.dtype | None,
     in_place: bool,
+    domain: Domain,
 ) -> _QuantSpec:
     """Resolve a :func:`superfp_quantize` call (or a :func:`superfp_quantize_`
-    one) once, for :class:`mptorch.quant.Quant`."""
+    one) once, for :class:`mptorch.quant.Quant`. The saturation mode and
+    ``domain`` are resolved, as a format stores them."""
     ops = (torch.ops.mptorch.superfp_quant.default, torch.ops.mptorch.superfp_quant_.default)
     args = (
         man_bits,
@@ -292,9 +311,9 @@ def _superfp_quant_spec(
         prng_bits,
         is_signed,
         rounding_mode.value,
-        saturation_mode.value,
+        _saturation_code(saturation_mode, domain),
     )
-    fields = (man_bits, exp_bits, normal_binades, bias, is_signed, saturation_mode)
+    fields = (man_bits, exp_bits, normal_binades, bias, is_signed, saturation_mode, domain)
     return _quant_spec(
         ops,
         args,
@@ -327,7 +346,9 @@ def _superfp_spec(
     accumulate_algorithm: AccumulateAlgorithm = AccumulateAlgorithm.NAIVE,
     rounding_mode: RoundMode = RoundMode.RNE,
     saturation_mode: SaturationMode = SaturationMode.SAT_NONE,
+    domain: Domain | None = None,
     acc_saturation_mode: SaturationMode | None = None,
+    acc_domain: Domain | None = None,
     carrier: torch.dtype | None = None,
 ) -> _GemmSpec:
     """Resolve :func:`superfp_matmul`'s formats into a ``_GemmSpec``.
@@ -338,8 +359,13 @@ def _superfp_spec(
     """
     if acc_is_signed is None:
         acc_is_signed = mul_is_signed
-    if acc_saturation_mode is None:
-        acc_saturation_mode = saturation_mode
+    saturation_mode, domain = _resolve_domain(saturation_mode, domain, "superfp_matmul")
+    acc_saturation_mode, acc_domain = _role_saturation(
+        acc_saturation_mode,
+        acc_domain,
+        (saturation_mode, domain),
+        "superfp_matmul's accumulate format",
+    )
     if accumulate_quant:
         acc_man_bits = mul_man_bits if acc_man_bits is None else acc_man_bits
         acc_exp_bits = mul_exp_bits if acc_exp_bits is None else acc_exp_bits
@@ -353,7 +379,15 @@ def _superfp_spec(
         acc_normal_binades = acc_normal_binades or 0
         acc_bias = acc_bias or 0
 
-    mul = (mul_man_bits, mul_exp_bits, mul_normal_binades, mul_bias, mul_is_signed, saturation_mode)
+    mul = (
+        mul_man_bits,
+        mul_exp_bits,
+        mul_normal_binades,
+        mul_bias,
+        mul_is_signed,
+        saturation_mode,
+        domain,
+    )
     rounded: list[_Format] = [(_superfp_findings, (*mul, mul_prng_bits))]
     stored: tuple[_Stored, ...] = ()
     if accumulate_quant:
@@ -364,9 +398,10 @@ def _superfp_spec(
             acc_bias,
             acc_is_signed,
             acc_saturation_mode,
+            acc_domain,
         )
         rounded.append((_superfp_findings, (*acc, acc_prng_bits)))
-        stored = ((check_superfp_storage, acc),)
+        stored = ((_check_superfp_storage, acc),)
 
     return _GemmSpec(
         torch.ops.mptorch.custom_matmul_superfp.default,
@@ -384,8 +419,8 @@ def _superfp_spec(
             acc_is_signed,
             accumulate_algorithm.value,
             rounding_mode.value,
-            saturation_mode.value,
-            acc_saturation_mode.value,
+            _saturation_code(saturation_mode, domain),
+            _saturation_code(acc_saturation_mode, acc_domain),
             mul_prng_bits,
             acc_prng_bits,
         ),
@@ -417,7 +452,9 @@ def superfp_matmul(
     accumulate_algorithm: AccumulateAlgorithm = AccumulateAlgorithm.NAIVE,
     rounding_mode: RoundMode = RoundMode.RNE,
     saturation_mode: SaturationMode = SaturationMode.SAT_NONE,
+    domain: Domain | None = None,
     acc_saturation_mode: SaturationMode | None = None,
+    acc_domain: Domain | None = None,
     block_size: int | None = None,
     outer_man_bits: int | None = None,
     outer_exp_bits: int | None = None,
@@ -426,6 +463,7 @@ def superfp_matmul(
     outer_is_signed: bool | None = None,
     outer_prng_bits: int = 0,
     outer_saturation_mode: SaturationMode | None = None,
+    outer_domain: Domain | None = None,
     carrier: torch.dtype | None = None,
     carrier_rounding: RoundMode = RoundMode.RNE,
 ) -> torch.Tensor:
@@ -478,8 +516,14 @@ def superfp_matmul(
             ``RoundMode.RNE``.
         saturation_mode: Overflow behavior of the multiply format.
             Default: ``SaturationMode.SAT_NONE``.
+        domain: Domain of the same format (:class:`~mptorch.Domain`). ``None`` is the
+            mode's default: finite for ``SAT_FINITE``, extended otherwise. Default:
+            ``None``.
         acc_saturation_mode: Overflow behavior of the accumulate format.
             Default: ``None`` (uses ``saturation_mode``).
+        acc_domain: Domain of the accumulate format. ``None`` uses ``domain`` when
+            ``acc_saturation_mode`` is ``None`` too, and that mode's default
+            otherwise. Default: ``None``.
         block_size: Products per block, as for :func:`binaryK_matmul`.
             Default: ``None``.
         outer_man_bits: Mantissa bits of the outer format that ``BLOCK`` and
@@ -498,6 +542,9 @@ def superfp_matmul(
             rounding. Default: ``0``.
         outer_saturation_mode: Overflow behavior of the outer format.
             Default: ``None`` (matches the accumulate format).
+        outer_domain: Domain of the outer format. ``None`` uses the domain of the format
+            whose saturation mode ``outer_saturation_mode`` falls back to when it
+            is ``None`` too, and that mode's default otherwise. Default: ``None``.
         carrier: Carrier dtype, as for :func:`binaryK_matmul`. Default:
             ``None`` (uses the operands' carrier).
         carrier_rounding: Carrier rounding mode, as for :func:`binaryK_matmul`.
@@ -558,7 +605,9 @@ def superfp_matmul(
             accumulate_algorithm=accumulate_algorithm,
             rounding_mode=rounding_mode,
             saturation_mode=saturation_mode,
+            domain=domain,
             acc_saturation_mode=acc_saturation_mode,
+            acc_domain=acc_domain,
             carrier=carrier,
         )
     elif carrier_rounding is _RNE:
@@ -579,7 +628,9 @@ def superfp_matmul(
             accumulate_algorithm=accumulate_algorithm,
             rounding_mode=rounding_mode,
             saturation_mode=saturation_mode,
+            domain=domain,
             acc_saturation_mode=acc_saturation_mode,
+            acc_domain=acc_domain,
             carrier=carrier,
             block_size=block_size,
             outer_man_bits=outer_man_bits,
@@ -589,6 +640,7 @@ def superfp_matmul(
             outer_is_signed=outer_is_signed,
             outer_prng_bits=outer_prng_bits,
             outer_saturation_mode=outer_saturation_mode,
+            outer_domain=outer_domain,
         )
     else:
         _checked_carrier_rounding_call(carrier_rounding)
@@ -617,7 +669,9 @@ def superfp_matmul(
                 accumulate_algorithm=accumulate_algorithm,
                 rounding_mode=rounding_mode,
                 saturation_mode=saturation_mode,
+                domain=domain,
                 acc_saturation_mode=acc_saturation_mode,
+                acc_domain=acc_domain,
                 carrier=carrier,
                 block_size=block_size,
                 outer_man_bits=outer_man_bits,
@@ -627,6 +681,7 @@ def superfp_matmul(
                 outer_is_signed=outer_is_signed,
                 outer_prng_bits=outer_prng_bits,
                 outer_saturation_mode=outer_saturation_mode,
+                outer_domain=outer_domain,
             )
         else:
             spec = _superfp_odd_spec(
@@ -646,7 +701,9 @@ def superfp_matmul(
                 accumulate_algorithm=accumulate_algorithm,
                 rounding_mode=rounding_mode,
                 saturation_mode=saturation_mode,
+                domain=domain,
                 acc_saturation_mode=acc_saturation_mode,
+                acc_domain=acc_domain,
                 carrier=carrier,
             )
     return _gemm_nd(spec, a, b, trans_a, trans_b)
@@ -664,6 +721,7 @@ def _superfp_fma_spec(
     accumulate_algorithm: AccumulateAlgorithm = AccumulateAlgorithm.NAIVE,
     rounding_mode: RoundMode = RoundMode.RNE,
     saturation_mode: SaturationMode = SaturationMode.SAT_NONE,
+    domain: Domain | None = None,
     carrier: torch.dtype | None = None,
 ) -> _GemmSpec:
     """Resolve :func:`superfp_matmul_fma`'s format into a ``_GemmSpec``.
@@ -672,6 +730,7 @@ def _superfp_fma_spec(
     rounds anything and no format's values are stored, so the carriers have
     nothing to check.
     """
+    saturation_mode, domain = _resolve_domain(saturation_mode, domain, "superfp_matmul_fma")
     rounded: list[_Format] = []
     stored: tuple[_Stored, ...] = ()
     if fma_quant:
@@ -682,9 +741,10 @@ def _superfp_fma_spec(
             fma_bias,
             fma_is_signed,
             saturation_mode,
+            domain,
         )
         rounded.append((_superfp_findings, (*fma, fma_prng_bits)))
-        stored = ((check_superfp_storage, fma),)
+        stored = ((_check_superfp_storage, fma),)
 
     return _GemmSpec(
         torch.ops.mptorch.custom_matmul_superfp_fma.default,
@@ -697,7 +757,7 @@ def _superfp_fma_spec(
             fma_is_signed,
             accumulate_algorithm.value,
             rounding_mode.value,
-            saturation_mode.value,
+            _saturation_code(saturation_mode, domain),
             fma_prng_bits,
         ),
         stored,
@@ -722,6 +782,7 @@ def superfp_matmul_fma(
     accumulate_algorithm: AccumulateAlgorithm = AccumulateAlgorithm.NAIVE,
     rounding_mode: RoundMode = RoundMode.RNE,
     saturation_mode: SaturationMode = SaturationMode.SAT_NONE,
+    domain: Domain | None = None,
     block_size: int | None = None,
     outer_man_bits: int | None = None,
     outer_exp_bits: int | None = None,
@@ -730,6 +791,7 @@ def superfp_matmul_fma(
     outer_is_signed: bool | None = None,
     outer_prng_bits: int = 0,
     outer_saturation_mode: SaturationMode | None = None,
+    outer_domain: Domain | None = None,
     carrier: torch.dtype | None = None,
     carrier_rounding: RoundMode = RoundMode.RNE,
 ) -> torch.Tensor:
@@ -769,6 +831,9 @@ def superfp_matmul_fma(
             ``RoundMode.RNE``.
         saturation_mode: Overflow behavior of the format. Default:
             ``SaturationMode.SAT_NONE``.
+        domain: Domain of the same format (:class:`~mptorch.Domain`). ``None`` is the
+            mode's default: finite for ``SAT_FINITE``, extended otherwise. Default:
+            ``None``.
         block_size: Products per block, as for :func:`binaryK_matmul`.
             Default: ``None``.
         outer_man_bits: Mantissa bits of the outer format that ``BLOCK`` rounds
@@ -787,6 +852,9 @@ def superfp_matmul_fma(
             rounding. Default: ``0``.
         outer_saturation_mode: Overflow behavior of the outer format.
             Default: ``None`` (uses ``saturation_mode``).
+        outer_domain: Domain of the outer format. ``None`` uses the domain of the format
+            whose saturation mode ``outer_saturation_mode`` falls back to when it
+            is ``None`` too, and that mode's default otherwise. Default: ``None``.
         carrier: Carrier dtype, as for :func:`binaryK_matmul`. Default:
             ``None`` (uses the operands' carrier).
         carrier_rounding: Carrier rounding mode, as for :func:`binaryK_matmul`;
@@ -841,6 +909,7 @@ def superfp_matmul_fma(
             accumulate_algorithm=accumulate_algorithm,
             rounding_mode=rounding_mode,
             saturation_mode=saturation_mode,
+            domain=domain,
             carrier=carrier,
         )
     elif carrier_rounding is _RNE:
@@ -855,6 +924,7 @@ def superfp_matmul_fma(
             accumulate_algorithm=accumulate_algorithm,
             rounding_mode=rounding_mode,
             saturation_mode=saturation_mode,
+            domain=domain,
             carrier=carrier,
             block_size=block_size,
             outer_man_bits=outer_man_bits,
@@ -864,6 +934,7 @@ def superfp_matmul_fma(
             outer_is_signed=outer_is_signed,
             outer_prng_bits=outer_prng_bits,
             outer_saturation_mode=outer_saturation_mode,
+            outer_domain=outer_domain,
         )
     else:
         _checked_carrier_rounding_call(carrier_rounding)
@@ -886,6 +957,7 @@ def superfp_matmul_fma(
                 accumulate_algorithm=accumulate_algorithm,
                 rounding_mode=rounding_mode,
                 saturation_mode=saturation_mode,
+                domain=domain,
                 carrier=carrier,
                 block_size=block_size,
                 outer_man_bits=outer_man_bits,
@@ -895,6 +967,7 @@ def superfp_matmul_fma(
                 outer_is_signed=outer_is_signed,
                 outer_prng_bits=outer_prng_bits,
                 outer_saturation_mode=outer_saturation_mode,
+                outer_domain=outer_domain,
             )
         else:
             spec = _superfp_fma_odd_spec(
@@ -908,6 +981,7 @@ def superfp_matmul_fma(
                 accumulate_algorithm=accumulate_algorithm,
                 rounding_mode=rounding_mode,
                 saturation_mode=saturation_mode,
+                domain=domain,
                 carrier=carrier,
             )
     return _gemm_nd(spec, a, b, trans_a, trans_b)
@@ -934,7 +1008,9 @@ def _superfp_mixed_spec(
     accumulate_algorithm: AccumulateAlgorithm = AccumulateAlgorithm.NAIVE,
     rounding_mode: RoundMode = RoundMode.RNE,
     saturation_mode: SaturationMode = SaturationMode.SAT_NONE,
+    domain: Domain | None = None,
     acc_saturation_mode: SaturationMode | None = None,
+    acc_domain: Domain | None = None,
     carrier: torch.dtype | None = None,
 ) -> _GemmSpec:
     """Resolve :func:`superfp_matmul_mixed`'s palette into a ``_GemmSpec``.
@@ -948,8 +1024,13 @@ def _superfp_mixed_spec(
     )
     if acc_is_signed is None:
         acc_is_signed = mul_is_signed
-    if acc_saturation_mode is None:
-        acc_saturation_mode = saturation_mode
+    saturation_mode, domain = _resolve_domain(saturation_mode, domain, "superfp_matmul_mixed")
+    acc_saturation_mode, acc_domain = _role_saturation(
+        acc_saturation_mode,
+        acc_domain,
+        (saturation_mode, domain),
+        "superfp_matmul_mixed's accumulate format",
+    )
 
     mul_nb_l = _palette_list(mul_normal_binades, n, "mul_normal_binades")
     mul_bias_l = _palette_list(mul_bias, n, "mul_bias")
@@ -968,17 +1049,14 @@ def _superfp_mixed_spec(
     rounded = _palette_formats(
         _superfp_findings,
         zip(mul_mb_l, mul_eb_l, mul_nb_l, mul_bias_l, strict=True),
-        (mul_is_signed, saturation_mode, mul_prng_bits),
+        (mul_is_signed, saturation_mode, domain, mul_prng_bits),
     )
     stored: tuple[_Stored, ...] = ()
     if accumulate_quant:
         acc_widths = tuple(zip(acc_mb_l, acc_eb_l, acc_nb_l, acc_bias_l, strict=True))
-        rounded += _palette_formats(
-            _superfp_findings, acc_widths, (acc_is_signed, acc_saturation_mode, acc_prng_bits)
-        )
-        stored = _palette_formats(
-            check_superfp_storage, acc_widths, (acc_is_signed, acc_saturation_mode)
-        )
+        acc_shared = (acc_is_signed, acc_saturation_mode, acc_domain)
+        rounded += _palette_formats(_superfp_findings, acc_widths, (*acc_shared, acc_prng_bits))
+        stored = _palette_formats(_check_superfp_storage, acc_widths, acc_shared)
 
     return _GemmSpec(
         torch.ops.mptorch.custom_matmul_superfp_mixed.default,
@@ -996,8 +1074,8 @@ def _superfp_mixed_spec(
             acc_is_signed,
             accumulate_algorithm.value,
             rounding_mode.value,
-            saturation_mode.value,
-            acc_saturation_mode.value,
+            _saturation_code(saturation_mode, domain),
+            _saturation_code(acc_saturation_mode, acc_domain),
             mul_prng_bits,
             acc_prng_bits,
         ),
@@ -1031,7 +1109,9 @@ def superfp_matmul_mixed(
     accumulate_algorithm: AccumulateAlgorithm = AccumulateAlgorithm.NAIVE,
     rounding_mode: RoundMode = RoundMode.RNE,
     saturation_mode: SaturationMode = SaturationMode.SAT_NONE,
+    domain: Domain | None = None,
     acc_saturation_mode: SaturationMode | None = None,
+    acc_domain: Domain | None = None,
     carrier: torch.dtype | None = None,
     carrier_rounding: RoundMode = RoundMode.RNE,
 ) -> torch.Tensor:
@@ -1082,8 +1162,14 @@ def superfp_matmul_mixed(
             ``RoundMode.RNE``.
         saturation_mode: Overflow behavior of the multiply formats.
             Default: ``SaturationMode.SAT_NONE``.
+        domain: Domain of the same format (:class:`~mptorch.Domain`). ``None`` is the
+            mode's default: finite for ``SAT_FINITE``, extended otherwise. Default:
+            ``None``.
         acc_saturation_mode: Overflow behavior of the accumulate formats.
             Default: ``None`` (uses ``saturation_mode``).
+        acc_domain: Domain of the accumulate format. ``None`` uses ``domain`` when
+            ``acc_saturation_mode`` is ``None`` too, and that mode's default
+            otherwise. Default: ``None``.
         carrier: Carrier dtype, as for :func:`binaryK_matmul`. Default:
             ``None`` (uses the operands' carrier).
         carrier_rounding: Carrier rounding mode, as for :func:`binaryK_matmul`,
@@ -1148,7 +1234,9 @@ def superfp_matmul_mixed(
             accumulate_algorithm=accumulate_algorithm,
             rounding_mode=rounding_mode,
             saturation_mode=saturation_mode,
+            domain=domain,
             acc_saturation_mode=acc_saturation_mode,
+            acc_domain=acc_domain,
             carrier=carrier,
         ),
         a,
@@ -1171,6 +1259,7 @@ def _superfp_fma_mixed_spec(
     accumulate_algorithm: AccumulateAlgorithm = AccumulateAlgorithm.NAIVE,
     rounding_mode: RoundMode = RoundMode.RNE,
     saturation_mode: SaturationMode = SaturationMode.SAT_NONE,
+    domain: Domain | None = None,
     carrier: torch.dtype | None = None,
 ) -> _GemmSpec:
     """Resolve :func:`superfp_matmul_fma_mixed`'s palette into a ``_GemmSpec``.
@@ -1183,14 +1272,14 @@ def _superfp_fma_mixed_spec(
     )
     fma_nb_l = _palette_list(fma_normal_binades, n, "fma_normal_binades")
     fma_bias_l = _palette_list(fma_bias, n, "fma_bias")
+    saturation_mode, domain = _resolve_domain(saturation_mode, domain, "superfp_matmul_fma_mixed")
     rounded: tuple[_Format, ...] = ()
     stored: tuple[_Stored, ...] = ()
     if fma_quant:
         widths = tuple(zip(fma_mb_l, fma_eb_l, fma_nb_l, fma_bias_l, strict=True))
-        rounded = _palette_formats(
-            _superfp_findings, widths, (fma_is_signed, saturation_mode, fma_prng_bits)
-        )
-        stored = _palette_formats(check_superfp_storage, widths, (fma_is_signed, saturation_mode))
+        shared = (fma_is_signed, saturation_mode, domain)
+        rounded = _palette_formats(_superfp_findings, widths, (*shared, fma_prng_bits))
+        stored = _palette_formats(_check_superfp_storage, widths, shared)
 
     return _GemmSpec(
         torch.ops.mptorch.custom_matmul_superfp_fma_mixed.default,
@@ -1203,7 +1292,7 @@ def _superfp_fma_mixed_spec(
             fma_is_signed,
             accumulate_algorithm.value,
             rounding_mode.value,
-            saturation_mode.value,
+            _saturation_code(saturation_mode, domain),
             fma_prng_bits,
         ),
         stored,
@@ -1230,6 +1319,7 @@ def superfp_matmul_fma_mixed(
     accumulate_algorithm: AccumulateAlgorithm = AccumulateAlgorithm.NAIVE,
     rounding_mode: RoundMode = RoundMode.RNE,
     saturation_mode: SaturationMode = SaturationMode.SAT_NONE,
+    domain: Domain | None = None,
     carrier: torch.dtype | None = None,
     carrier_rounding: RoundMode = RoundMode.RNE,
 ) -> torch.Tensor:
@@ -1267,6 +1357,9 @@ def superfp_matmul_fma_mixed(
             ``RoundMode.RNE``.
         saturation_mode: Overflow behavior of the formats. Default:
             ``SaturationMode.SAT_NONE``.
+        domain: Domain of the same format (:class:`~mptorch.Domain`). ``None`` is the
+            mode's default: finite for ``SAT_FINITE``, extended otherwise. Default:
+            ``None``.
         carrier: Carrier dtype, as for :func:`binaryK_matmul`. Default:
             ``None`` (uses the operands' carrier).
         carrier_rounding: Carrier rounding mode, as for :func:`binaryK_matmul`,
@@ -1324,6 +1417,7 @@ def superfp_matmul_fma_mixed(
             accumulate_algorithm=accumulate_algorithm,
             rounding_mode=rounding_mode,
             saturation_mode=saturation_mode,
+            domain=domain,
             carrier=carrier,
         ),
         a,
@@ -1348,6 +1442,7 @@ def _superfp_accumulated_spec(
     outer_is_signed: bool | None = None,
     outer_prng_bits: int = 0,
     outer_saturation_mode: SaturationMode | None = None,
+    outer_domain: Domain | None = None,
     **formats: Any,
 ) -> _GemmSpec:
     """:func:`_superfp_spec` for any accumulate algorithm; ``formats`` are its keywords."""
@@ -1361,7 +1456,12 @@ def _superfp_accumulated_spec(
         outer_normal_binades,
         outer_bias,
         acc_is_signed if outer_is_signed is None else outer_is_signed,
-        SaturationMode(acc_saturation) if outer_saturation_mode is None else outer_saturation_mode,
+        *_role_saturation(
+            outer_saturation_mode,
+            outer_domain,
+            _saturation_from_code(acc_saturation),
+            "superfp_matmul's outer format",
+        ),
         outer_prng_bits,
         has_product=True,
     )
@@ -1383,6 +1483,7 @@ def _superfp_fma_accumulated_spec(
     outer_is_signed: bool | None = None,
     outer_prng_bits: int = 0,
     outer_saturation_mode: SaturationMode | None = None,
+    outer_domain: Domain | None = None,
     **formats: Any,
 ) -> _GemmSpec:
     """:func:`_superfp_fma_spec` for any accumulate algorithm; ``formats`` are its keywords."""
@@ -1396,7 +1497,12 @@ def _superfp_fma_accumulated_spec(
         outer_normal_binades,
         outer_bias,
         fma_is_signed if outer_is_signed is None else outer_is_signed,
-        SaturationMode(fma_saturation) if outer_saturation_mode is None else outer_saturation_mode,
+        *_role_saturation(
+            outer_saturation_mode,
+            outer_domain,
+            _saturation_from_code(fma_saturation),
+            "superfp_matmul_fma's outer format",
+        ),
         outer_prng_bits,
         has_product=False,
     )

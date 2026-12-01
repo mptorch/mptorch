@@ -88,6 +88,7 @@ namespace
     int K, P, bias, spec;
     bool is_signed;
     SaturationMode saturation;
+    Domain domain;
     SubnormalsMode subnormals;
     RoundMode rm;
 
@@ -102,7 +103,7 @@ namespace
             subnormals == SubnormalsMode::SUBNORMALS && pw::pointwise_rne.run)
         {
           const auto r = mptorch::pointwise::make_binaryK_round<float, RoundMode::RNE>(
-              K, P, bias, true, spec, saturation, subnormals);
+              K, P, bias, true, spec, saturation, domain, subnormals);
           if (r.p.fast_rne)
             return run_rne_blocks(c, r);
         }
@@ -110,7 +111,7 @@ namespace
       auto make = [&](auto m)
       {
         return mptorch::pointwise::make_binaryK_round<T, decltype(m)::value>(
-            K, P, bias, is_signed, spec, saturation, subnormals);
+            K, P, bias, is_signed, spec, saturation, domain, subnormals);
       };
       if (is_signed)
         pw::run_mode<true>(c, rm, seed, make);
@@ -130,7 +131,8 @@ namespace
     const RoundMode rm = pw::canonical(round_mode, prng_bits, name);
     return Launch{static_cast<int>(K),         static_cast<int>(P),
                   static_cast<int>(bias),      static_cast<int>(prng_bits),
-                  is_signed,                   static_cast<SaturationMode>(saturation_mode),
+                  is_signed,                   saturation_of(static_cast<int>(saturation_mode)),
+                  domain_of(static_cast<int>(saturation_mode)),
                   static_cast<SubnormalsMode>(subnormals_mode), rm};
   }
 } // namespace

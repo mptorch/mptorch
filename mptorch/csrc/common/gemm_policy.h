@@ -59,10 +59,10 @@ struct BinaryKMultiplierT
 
     BinaryKMultiplierT() = default;
     CUDA_HOST_DEVICE_INLINE BinaryKMultiplierT(int man_bits, int exp_bits, int bias, bool is_signed,
-                                               SaturationMode saturation_mode,
+                                               SaturationMode saturation_mode, Domain domain,
                                                SubnormalsMode subnormals_mode, int prng_bits = 0)
         : is_signed(is_signed), subnormals_mode(subnormals_mode), prng_bits(prng_bits),
-          params(make_binaryK_params<T>(man_bits, exp_bits, bias, is_signed, saturation_mode,
+          params(make_binaryK_params<T>(man_bits, exp_bits, bias, is_signed, saturation_mode, domain,
                                         subnormals_mode == SubnormalsMode::EXTENDED_NORMALS))
     {
     }
@@ -105,10 +105,10 @@ struct BinaryKMultiplierT<T, RoundMode::SR>
 
     BinaryKMultiplierT() = default;
     CUDA_HOST_DEVICE_INLINE BinaryKMultiplierT(int man_bits, int exp_bits, int bias, bool is_signed,
-                                               SaturationMode saturation_mode,
+                                               SaturationMode saturation_mode, Domain domain,
                                                SubnormalsMode subnormals_mode, int prng_bits = 0)
         : is_signed(is_signed), subnormals_mode(subnormals_mode), prng_bits(prng_bits),
-          params(make_binaryK_params<T>(man_bits, exp_bits, bias, is_signed, saturation_mode,
+          params(make_binaryK_params<T>(man_bits, exp_bits, bias, is_signed, saturation_mode, domain,
                                         subnormals_mode == SubnormalsMode::EXTENDED_NORMALS)),
           sr(make_stochastic_binaryK<T>(params, subnormals_mode, is_signed, prng_bits))
     {
@@ -134,11 +134,11 @@ struct SuperfpMultiplierT
 
     SuperfpMultiplierT() = default;
     CUDA_HOST_DEVICE_INLINE SuperfpMultiplierT(int man_bits, int exp_bits, int normal_binades, int bias,
-                                               bool is_signed, SaturationMode saturation_mode,
+                                               bool is_signed, SaturationMode saturation_mode, Domain domain,
                                                int prng_bits = 0)
         : is_signed(is_signed), prng_bits(prng_bits),
           params(make_superfp_params<T>(man_bits, exp_bits, normal_binades, bias, is_signed,
-                                        saturation_mode))
+                                        saturation_mode, domain))
     {
     }
 
@@ -172,11 +172,11 @@ struct SuperfpMultiplierT<T, RoundMode::SR>
 
     SuperfpMultiplierT() = default;
     CUDA_HOST_DEVICE_INLINE SuperfpMultiplierT(int man_bits, int exp_bits, int normal_binades, int bias,
-                                               bool is_signed, SaturationMode saturation_mode,
+                                               bool is_signed, SaturationMode saturation_mode, Domain domain,
                                                int prng_bits = 0)
         : is_signed(is_signed), prng_bits(prng_bits),
           params(make_superfp_params<T>(man_bits, exp_bits, normal_binades, bias, is_signed,
-                                        saturation_mode)),
+                                        saturation_mode, domain)),
           sr(make_stochastic_superfp<T>(params, is_signed, prng_bits))
     {
     }
@@ -209,10 +209,10 @@ struct BinaryKAdderT
 
     BinaryKAdderT() = default;
     CUDA_HOST_DEVICE_INLINE BinaryKAdderT(int man_bits, int exp_bits, int bias, bool is_signed,
-                                          SaturationMode saturation_mode,
+                                          SaturationMode saturation_mode, Domain domain,
                                           SubnormalsMode subnormals_mode, int prng_bits = 0)
         : is_signed(is_signed), subnormals_mode(subnormals_mode), prng_bits(prng_bits),
-          params(make_binaryK_params<T>(man_bits, exp_bits, bias, is_signed, saturation_mode,
+          params(make_binaryK_params<T>(man_bits, exp_bits, bias, is_signed, saturation_mode, domain,
                                         subnormals_mode == SubnormalsMode::EXTENDED_NORMALS))
     {
     }
@@ -247,10 +247,10 @@ struct BinaryKAdderT<T, RoundMode::SR>
 
     BinaryKAdderT() = default;
     CUDA_HOST_DEVICE_INLINE BinaryKAdderT(int man_bits, int exp_bits, int bias, bool is_signed,
-                                          SaturationMode saturation_mode,
+                                          SaturationMode saturation_mode, Domain domain,
                                           SubnormalsMode subnormals_mode, int prng_bits = 0)
         : is_signed(is_signed), subnormals_mode(subnormals_mode), prng_bits(prng_bits),
-          params(make_binaryK_params<T>(man_bits, exp_bits, bias, is_signed, saturation_mode,
+          params(make_binaryK_params<T>(man_bits, exp_bits, bias, is_signed, saturation_mode, domain,
                                         subnormals_mode == SubnormalsMode::EXTENDED_NORMALS)),
           sr(make_stochastic_binaryK<T>(params, subnormals_mode, is_signed, prng_bits))
     {
@@ -275,11 +275,11 @@ struct SuperfpAdderT
 
     SuperfpAdderT() = default;
     CUDA_HOST_DEVICE_INLINE SuperfpAdderT(int man_bits, int exp_bits, int normal_binades, int bias,
-                                          bool is_signed, SaturationMode saturation_mode,
+                                          bool is_signed, SaturationMode saturation_mode, Domain domain,
                                           int prng_bits = 0)
         : is_signed(is_signed), prng_bits(prng_bits),
           params(make_superfp_params<T>(man_bits, exp_bits, normal_binades, bias, is_signed,
-                                        saturation_mode))
+                                        saturation_mode, domain))
     {
     }
 
@@ -312,11 +312,11 @@ struct SuperfpAdderT<T, RoundMode::SR>
 
     SuperfpAdderT() = default;
     CUDA_HOST_DEVICE_INLINE SuperfpAdderT(int man_bits, int exp_bits, int normal_binades, int bias,
-                                          bool is_signed, SaturationMode saturation_mode,
+                                          bool is_signed, SaturationMode saturation_mode, Domain domain,
                                           int prng_bits = 0)
         : is_signed(is_signed), prng_bits(prng_bits),
           params(make_superfp_params<T>(man_bits, exp_bits, normal_binades, bias, is_signed,
-                                        saturation_mode)),
+                                        saturation_mode, domain)),
           sr(make_stochastic_superfp<T>(params, is_signed, prng_bits))
     {
     }

@@ -75,6 +75,7 @@ namespace
     int man_bits, exp_bits, bias;
     SaturationMode sat;
     const char *name;
+    Domain domain = default_domain(sat);
   };
 
   float bits_float(uint32_t w)
@@ -293,7 +294,7 @@ int main(int argc, char **argv)
   const Format formats[] = {
       {3, 4, 7, SaturationMode::SAT_NONE, "e4m3-like, SAT_NONE"},
       {3, 4, 8, SaturationMode::SAT_FINITE, "binary8p4, SAT_FINITE"},
-      {10, 5, 16, SaturationMode::SAT_FINITE_EXTENDED, "binary16p11, SAT_FINITE_EXTENDED"},
+      {10, 5, 16, SaturationMode::SAT_FINITE, "binary16p11, SAT_FINITE, extended domain", Domain::EXTENDED},
       {2, 5, 16, SaturationMode::SAT_NONE, "binary8p3 (e5m2-like)"},
       {7, 8, 127, SaturationMode::SAT_NONE, "bf16-like, bias 127"},
       {22, 7, 63, SaturationMode::SAT_FINITE, "P = 23, 7 exponent bits"},
@@ -305,7 +306,7 @@ int main(int argc, char **argv)
   for (const Format &f : formats)
   {
     const BinaryKParams p =
-        make_binaryK_params<float>(f.man_bits, f.exp_bits, f.bias, true, f.sat, false);
+        make_binaryK_params<float>(f.man_bits, f.exp_bits, f.bias, true, f.sat, f.domain, false);
     std::printf("%s\n", f.name);
     for (int m = 0; m < 5; ++m)
     {

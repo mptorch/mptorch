@@ -108,8 +108,8 @@ GemmFormat = BinaryK | SuperFP
 # Palette too, of one format (a mac refuses more), so that every reader of a
 # slot reads it alike.
 _SHARED_FIELDS: dict[type, tuple[str, ...]] = {
-    BinaryK: ("is_signed", "prng_bits", "saturation", "subnormals"),
-    SuperFP: ("is_signed", "prng_bits", "saturation"),
+    BinaryK: ("is_signed", "prng_bits", "saturation", "domain", "subnormals"),
+    SuperFP: ("is_signed", "prng_bits", "saturation", "domain"),
     FixedPoint: ("is_signed", "symmetric", "prng_bits"),
 }
 
@@ -127,7 +127,8 @@ class Palette:
     one; the class exists to validate the entries. All entries must be of one
     family (all ``BinaryK`` or all ``SuperFP``), and they must agree on the
     fields the op takes once for the whole palette: the sign, the
-    stochastic-rounding bits, the saturation mode and the subnormals mode. An
+    stochastic-rounding bits, the saturation mode, the domain and the
+    subnormals mode. An
     entry that disagrees is rejected, with an error naming it, rather than
     silently given entry 0's value. A ``FixedPoint`` slot is a palette of one
     format: the fixed-point GEMM has no palette ops, so a mac refuses more.
@@ -289,7 +290,7 @@ class Quant:
         inplace = self.inplace
         spec: _QuantSpec | None = None
         if isinstance(fmt, BinaryK):
-            assert fmt.bias is not None  # resolved by BinaryK.__post_init__
+            assert fmt.bias is not None and fmt.domain is not None  # resolved by __post_init__
             spec = _binaryK_quant_spec(
                 fmt.K,
                 fmt.P,
@@ -301,9 +302,11 @@ class Quant:
                 fmt.subnormals,
                 carrier=carrier,
                 in_place=inplace,
+                domain=fmt.domain,
             )
             call = partial(_run_quant, spec)
         elif isinstance(fmt, SuperFP):
+            assert fmt.domain is not None  # resolved by SuperFP.__post_init__
             spec = _superfp_quant_spec(
                 fmt.man_bits,
                 fmt.exp_bits,
@@ -315,6 +318,7 @@ class Quant:
                 fmt.saturation,
                 carrier=carrier,
                 in_place=inplace,
+                domain=fmt.domain,
             )
             call = partial(_run_quant, spec)
         elif isinstance(fmt, FixedPoint):
@@ -1021,6 +1025,7 @@ def _outer_fields(outer: Number | None) -> dict[str, Any]:
         "outer_is_signed": outer.is_signed,
         "outer_prng_bits": outer.prng_bits,
         "outer_saturation_mode": outer.saturation,
+        "outer_domain": outer.domain,
     }
     if isinstance(outer, BinaryK):
         return fields | {
@@ -1090,6 +1095,7 @@ def spec_for_mac(mac: Mac) -> _GemmSpec:
         binaryK = isinstance(fma_0, BinaryK)
         fields |= _slot_fields(fma, "fma", len(fma))
         fields["saturation_mode"] = fma_0.saturation
+        fields["domain"] = fma_0.domain
         if isinstance(fma_0, BinaryK):
             fields["subnormals_mode"] = fma_0.subnormals
         odd = mac.carrier_rounding is RoundMode.RO
@@ -1123,6 +1129,7 @@ def spec_for_mac(mac: Mac) -> _GemmSpec:
     n = max(len(mul), len(acc) if acc is not None else 1)
     fields |= _slot_fields(mul, "mul", n)
     fields["saturation_mode"] = mul_0.saturation
+    fields["domain"] = mul_0.domain
     if isinstance(mul_0, BinaryK):
         fields["subnormals_mode"] = mul_0.subnormals
     fields["accumulate_quant"] = acc is not None
@@ -1130,6 +1137,7 @@ def spec_for_mac(mac: Mac) -> _GemmSpec:
         acc_0 = acc[0]
         fields |= _slot_fields(acc, "acc", n)
         fields["acc_saturation_mode"] = acc_0.saturation
+        fields["acc_domain"] = acc_0.domain
         if isinstance(acc_0, BinaryK):
             fields["acc_subnormals_mode"] = acc_0.subnormals
     binaryK = isinstance(mul_0, BinaryK)

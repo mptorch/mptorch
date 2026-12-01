@@ -110,7 +110,14 @@ from typing import Any
 import torch
 
 from mptorch import MXFP8_E4M3, NVFP4, AccumulateAlgorithm, BinaryK, FixedPoint, ScaleRounding
-from mptorch.number import FormatRangeWarning, RoundMode, SaturationMode, SubnormalsMode, SuperFP
+from mptorch.number import (
+    Domain,
+    FormatRangeWarning,
+    RoundMode,
+    SaturationMode,
+    SubnormalsMode,
+    SuperFP,
+)
 from mptorch.quant import (
     FusedMac,
     SplitMac,
@@ -142,9 +149,10 @@ from mptorch.quant.ops._spec import _run_gemm
 CSRC = Path(__file__).resolve().parents[2] / "mptorch" / "csrc"
 CHUNK = 1 << 26
 
-# (K, P, saturation, subnormals, is_signed): 8-bit formats, a 6-, a 12- and a
-# 16-bit one, an unsigned one, the edges of the binaryK fast path's gate
-# (P = 1 and SAT_PROPAGATE leave it off), and every saturation mode.
+# (K, P, saturation, subnormals, is_signed[, domain]): 8-bit formats, a 6-, a
+# 12- and a 16-bit one, an unsigned one, the edges of the binaryK fast path's
+# gate (P = 1 and SAT_PROPAGATE leave it off), and every saturation mode, the
+# last in the extended domain; a format with no domain has its mode's default.
 BINARYK = [
     (8, 4, SaturationMode.SAT_NONE, SubnormalsMode.SUBNORMALS, True),
     (8, 3, SaturationMode.SAT_NONE, SubnormalsMode.SUBNORMALS, True),
@@ -157,7 +165,7 @@ BINARYK = [
     (6, 3, SaturationMode.SAT_NONE, SubnormalsMode.SUBNORMALS, True),
     (12, 8, SaturationMode.SAT_FINITE, SubnormalsMode.SUBNORMALS, True),
     (16, 12, SaturationMode.SAT_NONE, SubnormalsMode.SUBNORMALS, True),
-    (8, 4, SaturationMode.SAT_FINITE_EXTENDED, SubnormalsMode.SUBNORMALS, True),
+    (8, 4, SaturationMode.SAT_FINITE, SubnormalsMode.SUBNORMALS, True, Domain.EXTENDED),
 ]
 
 # (man_bits, exp_bits, normal_binades, bias, saturation, is_signed); the last
@@ -190,14 +198,16 @@ FIXEDPOINT = [
 def quantizers():
     """(label, fn) for every format and rounding mode the sweep covers."""
     out = []
-    for K, P, sat, subn, signed in BINARYK:
+    for K, P, sat, subn, signed, *rest in BINARYK:
         sign = "" if signed else " unsigned"
+        domain = rest[0] if rest else None
+        dom = "" if domain is None else f" {domain.name.lower()}"
         for rm in RoundMode:
             kw: dict[str, Any] = dict(
                 prng_bits=10, rounding_mode=rm, saturation_mode=sat, subnormals_mode=subn,
-                is_signed=signed,
+                is_signed=signed, domain=domain,
             )  # fmt: skip
-            label = f"binaryK K={K} P={P} {sat.name} {subn.name}{sign} {rm.name}"
+            label = f"binaryK K={K} P={P} {sat.name}{dom} {subn.name}{sign} {rm.name}"
             out.append((label, lambda x, K=K, P=P, kw=kw: binaryK_quantize(x, K, P, **kw)))
     for man, exp, nb, bias, sat, signed in SUPERFP:
         sign = "" if signed else " unsigned"
@@ -282,7 +292,8 @@ def control_library(edit):
         "using mpt_storage_t = float;\n#define MPT_ROUND_MODE RoundMode::RNE\n"
         "#define MPT_IS_SIGNED true\n#define MPT_PRNG_BITS 0\n#define MPT_FORMATS 0\n"
         "#define MPT_SUBNORMALS SubnormalsMode::SUBNORMALS\ninline BinaryKParams mpt_params()\n"
-        "{ return make_binaryK_params<float>(3, 4, 8, true, SaturationMode::SAT_NONE, false); }\n"
+        "{ return make_binaryK_params<float>(3, 4, 8, true, SaturationMode::SAT_NONE,"
+        " Domain::EXTENDED, false); }\n"
     )
     kernel: list[str] = []
     flatten(CSRC / "mps" / "quantize.metal", set(), kernel)

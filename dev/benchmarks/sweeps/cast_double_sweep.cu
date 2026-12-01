@@ -361,10 +361,10 @@ static int failures = 0, checked = 0;
 static void run_case(Cfg c)
 {
     c.normal_cutoff = superfp_region_cutoffs(c.man_bits, c.exp_bits, c.normal_binades, c.bias).normal_cutoff;
-    const BinaryKParamsT<double> bp = make_binaryK_params<double>(c.man_bits, c.exp_bits, c.bias, c.is_signed, c.sat,
+    const BinaryKParamsT<double> bp = make_binaryK_params<double>(c.man_bits, c.exp_bits, c.bias, c.is_signed, c.sat, default_domain(c.sat),
                                                                   c.subm == SubnormalsMode::EXTENDED_NORMALS);
     const SuperfpParamsT<double> sp = make_superfp_params<double>(c.man_bits, c.exp_bits, c.normal_binades, c.bias,
-                                                                  c.is_signed, c.sat);
+                                                                  c.is_signed, c.sat, default_domain(c.sat));
     Counts h;
     run_sweep(c, bp, sp, &h);
     ++checked;

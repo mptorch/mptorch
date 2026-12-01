@@ -57,7 +57,7 @@ import pytest
 import torch
 from torch import nn
 
-from mptorch import E4M3, BinaryK, FormatRangeWarning, RoundMode, SaturationMode
+from mptorch import E4M3, BinaryK, Domain, FormatRangeWarning, RoundMode, SaturationMode
 from mptorch.quant import FusedMac, QLinear, Quant, SplitMac, binaryK_gemm_formats, qmatmul
 from tests.markers import float64_devices
 from tests.test_binaryk_p3109 import _project
@@ -304,7 +304,7 @@ def test_formats_on_binary64s_edges_are_exact(device, K, P, bias):
     ):
         fmt = BinaryK(K, P, bias=bias)
         got = _silent(lambda fmt=fmt, rm=rm: Quant(fmt, rm)(x.to(device))).cpu()
-        want = _project(x, K, P, True, rm, SaturationMode.SAT_NONE, bias)
+        want = _project(x, K, P, True, rm, SaturationMode.SAT_NONE, Domain.EXTENDED, bias)
         same = (got == want) & (torch.signbit(got) == torch.signbit(want))
         assert bool((same | (got.isnan() & want.isnan())).all()), rm.name
 

@@ -77,8 +77,8 @@ Key rules shared by these functions:
 - **Out-of-place by default:** Inputs are never modified (see `In place`_ for
   ``*_quantize_``).
 - **Special values:** NaN inputs pass through with their payload. Infinities
-  pass through except under ``SaturationMode.SAT_FINITE`` and
-  ``SAT_FINITE_EXTENDED``, which clamp them to ``max_finite``.
+  pass through except under ``SaturationMode.SAT_FINITE``, in either domain,
+  which clamps them to ``max_finite``.
 - **Stochastic bits:** ``prng_bits`` applies only to ``RoundMode.SR``,
   ``SR_B``, and ``SR_C``. Because random bits sit below the format's mantissa
   in the carrier, ``man_bits + prng_bits`` must be at most 23 in ``binary32``
@@ -261,10 +261,11 @@ quantizer usable in any ``*_quant`` slot. Its main options are:
   magnitude is zero, infinite, or NaN uses a scale of ``1``. Because scales are
   computed entirely on-device with no host synchronization, ``ScaledQuant``
   works cleanly under ``torch.compile``.
-- **Pair with a saturating format:** Use ``SaturationMode.SAT_FINITE`` (or
-  ``SAT_FINITE_EXTENDED``) so the peak value clamps cleanly to ``target`` under
-  every rounding mode; under ``SAT_NONE``, directed or stochastic rounding can
-  push the peak to :math:`\pm\infty`.
+- **Pair with a saturating format:** Use ``SaturationMode.SAT_FINITE`` (in
+  either domain) so the peak value clamps cleanly to ``target`` under
+  every rounding mode; under ``SAT_NONE``, a rounding away from zero (``RU`` on
+  a positive peak, ``RD`` on a negative one, or stochastic rounding) can push
+  the peak to :math:`\pm\infty`.
 - **Stateless:** Like ``Quant``, ``ScaledQuant`` holds no running state, so
   layers can safely recompute it in the backward pass instead of saving
   quantized copies (:doc:`layers`, "What a layer keeps for backward").

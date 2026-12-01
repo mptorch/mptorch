@@ -5,13 +5,13 @@ formats), :class:`FixedPoint`, and :class:`BlockFormat` (blocks of elements
 sharing a scale), together with presets for OCP MX v1.0, NVFP4, and
 :func:`bfp`. Every format object is frozen and hashable.
 
-:class:`RoundMode`, :class:`SaturationMode`, :class:`SubnormalsMode`, and
-:class:`AccumulateAlgorithm` mirror the C++ enums in ``csrc/common/modes.h``
-by name and integer value. Kernels receive ``.value`` through ``torch.ops``,
-so Python and C++ definitions must stay in sync. :class:`Domain` and
-:class:`Overflow` exist only in Python: format objects fold ``Domain`` into
-their :class:`SaturationMode`, and fixed-point MACs pass ``Overflow`` as a
-boolean flag.
+:class:`RoundMode`, :class:`SaturationMode`, :class:`Domain`,
+:class:`SubnormalsMode`, and :class:`AccumulateAlgorithm` mirror the C++
+enums in ``csrc/common/modes.h`` by name and integer value. Kernels receive
+``.value`` through ``torch.ops``, except a format's saturation mode and
+domain, which travel as one integer (``modes._saturation_code``), so Python
+and C++ definitions must stay in sync. :class:`Overflow` exists only in
+Python: fixed-point MACs pass it as a boolean flag.
 
 The ``check_*`` functions validate a format against two float types: the
 *carrier* (binary32 or binary64) used for rounding, and the *storage* dtype of

@@ -69,19 +69,21 @@ namespace binaryk_word
   inline uint32_t nonfinite(uint32_t w, const BinaryKParams &p)
   {
     const bool is_inf = (w & MAN) == 0;
-    const bool clamps = p.saturation_mode == SaturationMode::SAT_FINITE ||
-                        p.saturation_mode == SaturationMode::SAT_FINITE_EXTENDED;
+    const bool clamps = p.saturation_mode == SaturationMode::SAT_FINITE;
     return (is_inf && clamps) ? ((w & SIGN) | p.max_num) : w;
   }
 
   // clip_normal_range_magnitude<U> (bit_helper.h), U one of the three the
-  // casts below use
+  // casts below use; with U == ZERO, which only absolute_down uses, it is
+  // clip_normal_range_magnitude_toward_zero, whose overflow is max_num in
+  // every saturation mode
   template <UnderflowMode U>
   inline uint32_t clip_magnitude(uint32_t old, uint32_t q, const BinaryKParams &p)
   {
     const uint32_t ax = old & ABS;
     q &= ABS;
-    const uint32_t ovf = (p.saturation_mode == SaturationMode::SAT_NONE) ? INF : p.max_num;
+    const uint32_t ovf =
+        (U != UnderflowMode::ZERO && p.saturation_mode == SaturationMode::SAT_NONE) ? INF : p.max_num;
     uint32_t under;
     if constexpr (U == UnderflowMode::NEAREST_AWAY)
       under = (ax >= p.half_num) ? p.min_num : 0u;
@@ -148,12 +150,18 @@ namespace binaryk_word
     const uint32_t qs =
         away ? clip_sub_up(m, qs_r, mes) : clip_sub(m, (exp_diff > -1) ? qs_r : 0u, mes);
     const uint32_t qn_r = p.round_bypass ? m : ((m + (p.round_mask & add_to)) & ~p.round_mask);
-    // clip_magnitude<AWAY> or <ZERO>, which differ only in what an underflow
-    // becomes
+    // clip_magnitude<AWAY> or <ZERO>, which differ in what an underflow
+    // becomes and in what an overflow becomes under SAT_NONE: infinity away
+    // from zero, max_num toward it. Both are picked by the lane's mask rather
+    // than by a select on `away`: with the overflow's choice made per lane,
+    // the select form was 1.45x the tiles before it at 256^3 on one thread
+    // (dev/benchmarks/timing/cpu_gemm_ab.cpp, RU), and the mask form 0.86x.
     const uint32_t ax = m & ABS;
     const uint32_t q = qn_r & ABS;
-    const uint32_t ovf = (p.saturation_mode == SaturationMode::SAT_NONE) ? INF : p.max_num;
-    const uint32_t under = away ? p.min_num : 0u;
+    const uint32_t away_mask = -uint32_t(away);
+    const uint32_t ovf_away = (p.saturation_mode == SaturationMode::SAT_NONE) ? INF : p.max_num;
+    const uint32_t ovf = p.max_num ^ ((ovf_away ^ p.max_num) & away_mask);
+    const uint32_t under = p.min_num & away_mask;
     const uint32_t clipped = (q > p.max_num) ? ovf : ((q < p.min_num) ? under : q);
     const uint32_t qn = (ax == 0u) ? 0u : clipped;
     return (te < p.min_exp) ? qs : ((te == 128) ? nonfinite(m, p) : qn);

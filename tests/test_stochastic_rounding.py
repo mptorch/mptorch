@@ -815,16 +815,16 @@ def test_raw_quantizers_refuse_exponents_past_the_kernels_int(device):
 
 @pytest.mark.parametrize("device", available_devices)
 def test_raw_quantizers_refuse_mode_integers_that_name_no_mode(device):
-    """A saturation, subnormals or round mode that is no value of its enum is
+    """A saturation code, subnormals or round mode that names nothing in modes.h is
     refused on every backend and on the meta device, rather than run as some
     other mode (an unknown round mode ran as round to odd). The Python layer
     passes the enums' values, so only a direct torch.ops call can reach this."""
     ops = torch.ops.mptorch
     x = torch.randn(64, device=device)
     cases = [
-        (lambda x: ops.binaryK_quant(x, 8, 4, 8, 0, True, 0, 4, 0), "saturation mode is 4"),
+        (lambda x: ops.binaryK_quant(x, 8, 4, 8, 0, True, 0, 3, 0), "saturation code is 3"),
         (lambda x: ops.binaryK_quant(x, 8, 4, 8, 0, True, 0, 0, 3), "subnormals mode is 3"),
-        (lambda x: ops.superfp_quant(x, 3, 4, 2, 7, 0, True, 0, -1), "saturation mode is -1"),
+        (lambda x: ops.superfp_quant(x, 3, 4, 2, 7, 0, True, 0, -1), "saturation code is -1"),
         (lambda x: ops.binaryK_quant(x, 8, 4, 8, 0, True, 9, 0, 0), "9 is not a RoundMode"),
         (lambda x: ops.superfp_quant(x, 3, 4, 2, 7, 0, True, -1, 0), "-1 is not a RoundMode"),
         (lambda x: ops.fixedpoint_quant(x, 8, 4, 0, True, False, 99), "99 is not a RoundMode"),

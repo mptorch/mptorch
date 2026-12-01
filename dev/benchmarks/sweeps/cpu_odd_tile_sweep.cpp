@@ -94,6 +94,7 @@ namespace
     int man_bits, exp_bits, bias;
     SaturationMode sat;
     const char *name;
+    Domain domain = default_domain(sat);
   };
 
   float bits_float(uint32_t w)
@@ -488,7 +489,7 @@ int main()
       {3, 4, 7, SaturationMode::SAT_NONE, "e4m3-like, SAT_NONE"},
       {3, 4, 8, SaturationMode::SAT_FINITE, "binary8p4, SAT_FINITE"},
       {10, 5, 15, SaturationMode::SAT_NONE, "binary16"},
-      {10, 5, 16, SaturationMode::SAT_FINITE_EXTENDED, "binary16p11, SAT_FINITE_EXTENDED"},
+      {10, 5, 16, SaturationMode::SAT_FINITE, "binary16p11, SAT_FINITE, extended domain", Domain::EXTENDED},
       {7, 7, 63, SaturationMode::SAT_NONE, "P = 8, 7 exponent bits"},
       {1, 5, 15, SaturationMode::SAT_NONE, "P = 2"},
       {2, 3, 4, SaturationMode::SAT_NONE, "binary6p3"},
@@ -504,7 +505,7 @@ int main()
   for (const Format &f : formats)
   {
     const BinaryKParams p =
-        make_binaryK_params<float>(f.man_bits, f.exp_bits, f.bias, true, f.sat, false);
+        make_binaryK_params<float>(f.man_bits, f.exp_bits, f.bias, true, f.sat, f.domain, false);
     if (!p.fast_rne)
     {
       std::printf("  %-36s the fast gate is off: not the tile's case, skipped\n", f.name);

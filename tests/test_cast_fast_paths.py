@@ -44,9 +44,10 @@ import math
 import pytest
 import torch
 
-from mptorch.number import RoundMode, SaturationMode, SubnormalsMode
+from mptorch.number import RoundMode, SubnormalsMode
 from mptorch.quant import binaryK_quantize, fixedpoint_quantize, superfp_quantize
 from tests.markers import requires_cuda
+from tests.saturation_pairs import SATURATION_PAIRS
 
 # Every rounding mode but SR, which draws its own randomness and is compared
 # against a reference per backend in tests/test_sr_rng.py.
@@ -135,17 +136,18 @@ def x64() -> torch.Tensor:
 
 @requires_cuda
 @pytest.mark.parametrize("rounding_mode", DETERMINISTIC)
-@pytest.mark.parametrize("saturation_mode", list(SaturationMode))
+@pytest.mark.parametrize("saturation_mode,domain", SATURATION_PAIRS)
 @pytest.mark.parametrize("subnormals_mode", list(SubnormalsMode))
 @pytest.mark.parametrize("K,P", BINARYK_FORMATS64)
 def test_binaryK_quantize_host_matches_device_in_binary64(
-    x64, K, P, rounding_mode, saturation_mode, subnormals_mode
+    x64, K, P, rounding_mode, saturation_mode, domain, subnormals_mode
 ):
     kw = dict(
         K=K,
         P=P,
         rounding_mode=rounding_mode,
         saturation_mode=saturation_mode,
+        domain=domain,
         subnormals_mode=subnormals_mode,
     )
     assert _same_bits(binaryK_quantize(x64, **kw), binaryK_quantize(x64.cuda(), **kw).cpu())
@@ -153,10 +155,10 @@ def test_binaryK_quantize_host_matches_device_in_binary64(
 
 @requires_cuda
 @pytest.mark.parametrize("rounding_mode", DETERMINISTIC)
-@pytest.mark.parametrize("saturation_mode", list(SaturationMode))
+@pytest.mark.parametrize("saturation_mode,domain", SATURATION_PAIRS)
 @pytest.mark.parametrize("man_bits,exp_bits,normal_binades,bias", SUPERFP_FORMATS64)
 def test_superfp_quantize_host_matches_device_in_binary64(
-    x64, man_bits, exp_bits, normal_binades, bias, rounding_mode, saturation_mode
+    x64, man_bits, exp_bits, normal_binades, bias, rounding_mode, saturation_mode, domain
 ):
     kw = dict(
         man_bits=man_bits,
@@ -165,6 +167,7 @@ def test_superfp_quantize_host_matches_device_in_binary64(
         bias=bias,
         rounding_mode=rounding_mode,
         saturation_mode=saturation_mode,
+        domain=domain,
     )
     assert _same_bits(superfp_quantize(x64, **kw), superfp_quantize(x64.cuda(), **kw).cpu())
 
@@ -181,17 +184,18 @@ def test_fixedpoint_quantize_host_matches_device_in_binary64(
 
 @requires_cuda
 @pytest.mark.parametrize("rounding_mode", DETERMINISTIC)
-@pytest.mark.parametrize("saturation_mode", list(SaturationMode))
+@pytest.mark.parametrize("saturation_mode,domain", SATURATION_PAIRS)
 @pytest.mark.parametrize("subnormals_mode", list(SubnormalsMode))
 @pytest.mark.parametrize("K,P", BINARYK_FORMATS)
 def test_binaryK_quantize_host_matches_device(
-    x, K, P, rounding_mode, saturation_mode, subnormals_mode
+    x, K, P, rounding_mode, saturation_mode, domain, subnormals_mode
 ):
     kw = dict(
         K=K,
         P=P,
         rounding_mode=rounding_mode,
         saturation_mode=saturation_mode,
+        domain=domain,
         subnormals_mode=subnormals_mode,
     )
     assert _same_bits(binaryK_quantize(x, **kw), binaryK_quantize(x.cuda(), **kw).cpu())
@@ -199,10 +203,10 @@ def test_binaryK_quantize_host_matches_device(
 
 @requires_cuda
 @pytest.mark.parametrize("rounding_mode", DETERMINISTIC)
-@pytest.mark.parametrize("saturation_mode", list(SaturationMode))
+@pytest.mark.parametrize("saturation_mode,domain", SATURATION_PAIRS)
 @pytest.mark.parametrize("man_bits,exp_bits,normal_binades,bias", SUPERFP_FORMATS)
 def test_superfp_quantize_host_matches_device(
-    x, man_bits, exp_bits, normal_binades, bias, rounding_mode, saturation_mode
+    x, man_bits, exp_bits, normal_binades, bias, rounding_mode, saturation_mode, domain
 ):
     kw = dict(
         man_bits=man_bits,
@@ -211,6 +215,7 @@ def test_superfp_quantize_host_matches_device(
         bias=bias,
         rounding_mode=rounding_mode,
         saturation_mode=saturation_mode,
+        domain=domain,
     )
     assert _same_bits(superfp_quantize(x, **kw), superfp_quantize(x.cuda(), **kw).cpu())
 

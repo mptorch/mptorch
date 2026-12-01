@@ -60,12 +60,13 @@ namespace
     template <typename scalar_t>
     void superfp_scaled_impl(const scalar_t *a, scalar_t *o, int64_t size, const carrier_t<scalar_t> *s,
                              const mptorch::ScaleLayout &l, int man_bits, int exp_bits, int normal_binades,
-                             int bias, int prng_bits, bool is_signed, RoundMode rm, SaturationMode sat)
+                             int bias, int prng_bits, bool is_signed, RoundMode rm, SaturationMode sat,
+                             Domain dom)
     {
         using T = carrier_t<scalar_t>;
         const char *op = "superfp_quant_scaled";
         const SuperfpParamsT<T> p =
-            make_superfp_params<T>(man_bits, exp_bits, normal_binades, bias, is_signed, sat);
+            make_superfp_params<T>(man_bits, exp_bits, normal_binades, bias, is_signed, sat, dom);
         switch (rm)
         {
         case RoundMode::RNE:
@@ -125,6 +126,7 @@ Tensor superfp_quantize_scaled_cuda(Tensor a, Tensor scale, int64_t block_size, 
                                        static_cast<int>(exp_bits), static_cast<int>(normal_binades),
                                        static_cast<int>(bias), static_cast<int>(prng_bits), is_signed,
                                        static_cast<RoundMode>(round_mode),
-                                       static_cast<SaturationMode>(saturation_mode)); });
+                                       saturation_of(static_cast<int>(saturation_mode)),
+                                       domain_of(static_cast<int>(saturation_mode))); });
     return o;
 }

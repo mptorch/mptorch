@@ -21,21 +21,24 @@ shares no code with the cast it checks:
 * omega-RoundToPrecision (Fig. 1) with RoundAway (Fig. 2);
 * omega-Saturate (section IV-B): SatFinite clamps everything into [M_lo, M_hi],
   SatPropagate clamps finite values and keeps infinities, SatNone sends
-  anything outside [M_lo, M_hi] to an infinity of the same sign. Rounding comes
-  first, so SatNone overflows to infinity under every rounding mode. gfloat
-  overflows the IEEE 754 way instead (a directed mode that rounds toward zero
-  returns the largest finite value), which is why it is not the reference here;
+  anything outside [M_lo, M_hi] to an infinity of the same sign, except a
+  finite value rounded toward zero (TowardZero on either side, TowardNegative
+  above M_hi, TowardPositive below M_lo), which gets the extremal finite value,
+  as IEEE 754 does. The overview paper sent SatNone to infinity in every mode;
+  the working group's interim report v4.1 (section 4.7.5) passes the rounding
+  mode to omega-Saturate for this rule. Rounding still comes first;
 * the zero, code point 0: the only one, and unsigned, so a result that rounds
   to zero is +0.0 whatever the sign of the input, -0.0 included. The
   comparison reads the sign bit of a zero, because ``-0.0 == 0.0`` is true.
 
-``SaturationMode`` carries the domain as well as the saturation, one member per
-valid pair: ``SAT_FINITE`` is SatFinite in the finite domain, and ``SAT_NONE``,
-``SAT_PROPAGATE`` and ``SAT_FINITE_EXTENDED`` are SatNone, SatPropagate and
-SatFinite in the extended one. ``_P3109`` below is that table, and the reference
-works in the paper's terms on the pair. An unsigned format turns every negative
-input into 0, -infinity included. The paper says so for SatNone, and MPTorch
-reads the other modes the same way.
+``SaturationMode`` is P3109's saturation mode and ``Domain`` its domain, given
+separately, as the paper gives them. ``_P3109`` below names each mode as the
+paper does, and the reference works in the paper's terms on the pair; the
+tests run the four pairs the kernels implement (``tests/saturation_pairs.py``).
+An unsigned format turns every negative
+input into 0, -infinity included. The overview paper says so for SatNone, and
+MPTorch reads the other modes the same way (the interim report v4.1 gives NaN
+under SatNone instead, which MPTorch does not follow).
 
 Each test runs on float32 inputs, rounded in binary32, and again on float64
 inputs float32 cannot hold, rounded in binary64, over formats up to K = 64
@@ -50,15 +53,15 @@ import torch
 from mptorch.number import BinaryK, Domain, RoundMode, SaturationMode
 from mptorch.quant import Quant, binaryK_quantize
 from tests.markers import available_devices, has_float64
+from tests.saturation_pairs import SATURATION_PAIRS
 
 DETERMINISTIC = [rm for rm in RoundMode if not rm.is_stochastic]
 
-# Each SaturationMode as P3109's (domain, saturation mode) pair.
+# Each SaturationMode by P3109's name for it.
 _P3109 = {
-    SaturationMode.SAT_FINITE: ("finite", "SatFinite"),
-    SaturationMode.SAT_PROPAGATE: ("extended", "SatPropagate"),
-    SaturationMode.SAT_NONE: ("extended", "SatNone"),
-    SaturationMode.SAT_FINITE_EXTENDED: ("extended", "SatFinite"),
+    SaturationMode.SAT_FINITE: "SatFinite",
+    SaturationMode.SAT_PROPAGATE: "SatPropagate",
+    SaturationMode.SAT_NONE: "SatNone",
 }
 
 
@@ -140,10 +143,15 @@ def _round_to_precision(x: torch.Tensor, P: int, B: int, mode: RoundMode) -> tor
     return torch.where(regular, rounded, x)
 
 
-def _saturate(z: torch.Tensor, mode: str, hi: float, signed: bool) -> torch.Tensor:
-    """omega-Saturate (section IV-B) into [M_lo, M_hi], by the paper's mode name.
+def _saturate(
+    z: torch.Tensor, mode: str, rounding: RoundMode, hi: float, signed: bool
+) -> torch.Tensor:
+    """omega-Saturate (section IV-B) into [M_lo, M_hi], by the paper's mode name,
+    for a value ``rounding`` rounded.
 
-    An unsigned format sends every negative value to 0 first.
+    An unsigned format sends every negative value to 0 first. Under SatNone a
+    finite value rounded toward zero (RZ; RD above M_hi, RU below M_lo) gets the
+    extremal finite value (the interim report v4.1, section 4.7.5).
     """
     lo = -hi if signed else 0.0
     if not signed:
@@ -154,13 +162,32 @@ def _saturate(z: torch.Tensor, mode: str, hi: float, signed: bool) -> torch.Tens
     if mode == "SatPropagate":
         return torch.where(torch.isinf(z), z, clamped)
     assert mode == "SatNone", mode
-    return torch.where((z > hi) | (z < lo), torch.copysign(torch.full_like(z, math.inf), z), z)
+    out = torch.where((z > hi) | (z < lo), torch.copysign(torch.full_like(z, math.inf), z), z)
+    finite = torch.isfinite(z)
+    if rounding in (RoundMode.RZ, RoundMode.RD):
+        out = torch.where((z > hi) & finite, torch.full_like(z, hi), out)
+    if rounding in (RoundMode.RZ, RoundMode.RU):
+        out = torch.where((z < lo) & finite, torch.full_like(z, lo), out)
+    return out
 
 
 def _project(
-    x: torch.Tensor, K: int, P: int, signed: bool, rounding, saturation, bias: int | None = None
+    x: torch.Tensor,
+    K: int,
+    P: int,
+    signed: bool,
+    rounding,
+    saturation,
+    domain: Domain,
+    bias: int | None = None,
+    saturate_as: RoundMode | None = None,
 ) -> torch.Tensor:
-    """omega-Saturate(omega-RoundToPrecision(x)), at P3109's bias or ``bias``.
+    """omega-Saturate(omega-RoundToPrecision(x)), at P3109's bias or ``bias``,
+    in ``domain``.
+
+    ``saturate_as`` is the rounding mode the saturation is told about, by
+    default ``rounding``: stochastic rounding's two candidates are the
+    roundings toward zero and away from it, saturated as SR, not as RZ.
 
     Another bias moves the largest finite value by the difference, a power of
     two. Rounding is exact in the paper but done in float64 here, which has no
@@ -170,14 +197,14 @@ def _project(
     other. float64's largest value stands in for that result, since it is
     beyond every format these tests round to.
     """
-    domain, mode = _P3109[saturation]
-    finite = domain == "finite"
+    mode = _P3109[saturation]
+    finite = domain is Domain.FINITE
     B = _bias(K, P, signed) if bias is None else bias
     hi = math.ldexp(_max_finite(K, P, signed, finite), _bias(K, P, signed) - B)
     rounded = _round_to_precision(x, P, B, rounding)
     beyond = torch.copysign(torch.full_like(rounded, torch.finfo(torch.float64).max), rounded)
     rounded = torch.where(torch.isinf(rounded) & torch.isfinite(x), beyond, rounded)
-    projected = _saturate(rounded, mode, hi, signed)
+    projected = _saturate(rounded, mode, saturate_as or rounding, hi, signed)
     # Code point 0 decodes to a zero with no sign.
     return torch.where(projected == 0, torch.zeros_like(projected), projected)
 
@@ -280,42 +307,54 @@ def test_reference_largest_finite_matches_table_i(P, extended, finite):
 
 @pytest.mark.parametrize("device", available_devices)
 @pytest.mark.parametrize(
-    "K,P,signed,saturation_mode,largest",
+    "K,P,signed,saturation_mode,domain,largest",
     [
-        (8, 4, True, SaturationMode.SAT_NONE, 224.0),  # Binary8p4se
-        (8, 4, True, SaturationMode.SAT_FINITE, 240.0),  # Binary8p4sf
-        (8, 4, True, SaturationMode.SAT_FINITE_EXTENDED, 224.0),  # Binary8p4se, SatFinite
-        (8, 4, False, SaturationMode.SAT_FINITE_EXTENDED, 53248.0),  # Binary8p4ue, SatFinite
-        (8, 3, True, SaturationMode.SAT_PROPAGATE, 49152.0),  # Binary8p3se
-        (8, 4, False, SaturationMode.SAT_NONE, 53248.0),  # Binary8p4ue: NaN and +inf on top
-        (8, 4, False, SaturationMode.SAT_FINITE, 57344.0),  # Binary8p4uf: NaN on top
-        (4, 2, True, SaturationMode.SAT_NONE, 2.0),  # Binary4p2se, Table I
-        (4, 1, True, SaturationMode.SAT_FINITE, 8.0),  # Binary4p1sf, Table I
+        (8, 4, True, SaturationMode.SAT_NONE, None, 224.0),  # Binary8p4se
+        (8, 4, True, SaturationMode.SAT_FINITE, None, 240.0),  # Binary8p4sf
+        (8, 4, True, SaturationMode.SAT_FINITE, Domain.EXTENDED, 224.0),  # Binary8p4se
+        (8, 4, False, SaturationMode.SAT_FINITE, Domain.EXTENDED, 53248.0),  # Binary8p4ue
+        (8, 4, True, SaturationMode.SAT_PROPAGATE, Domain.FINITE, 240.0),  # Binary8p4sf
+        (8, 3, True, SaturationMode.SAT_PROPAGATE, None, 49152.0),  # Binary8p3se
+        (8, 4, False, SaturationMode.SAT_NONE, None, 53248.0),  # Binary8p4ue: NaN and +inf on top
+        (8, 4, False, SaturationMode.SAT_FINITE, None, 57344.0),  # Binary8p4uf: NaN on top
+        (4, 2, True, SaturationMode.SAT_NONE, None, 2.0),  # Binary4p2se, Table I
+        (4, 1, True, SaturationMode.SAT_FINITE, None, 8.0),  # Binary4p1sf, Table I
     ],
 )
-def test_largest_finite_value(device, K, P, signed, saturation_mode, largest):
+def test_largest_finite_value(device, K, P, signed, saturation_mode, domain, largest):
     """The largest finite value of named P3109 formats is a fixed point, and an
     input far above it saturates or overflows as the mode says.
 
     The literals are hand-decoded from the top code points, so they catch a range
     counted the IEEE 754 way, which reserves a whole exponent code for infinity
-    and NaN where P3109 reserves one or two code points.
+    and NaN where P3109 reserves one or two code points. Under SatNone the far
+    input overflows to infinity, except where it was rounded toward zero (RZ
+    and RD), which gives the largest finite value.
     """
     x = torch.tensor([largest, 3.0e38], device=device)
     for mode in DETERMINISTIC:
         q = binaryK_quantize(
-            x, K, P, is_signed=signed, rounding_mode=mode, saturation_mode=saturation_mode
+            x,
+            K,
+            P,
+            is_signed=signed,
+            rounding_mode=mode,
+            saturation_mode=saturation_mode,
+            domain=domain,
         )
         assert q[0].item() == largest, mode
-        expected = math.inf if saturation_mode is SaturationMode.SAT_NONE else largest
-        assert q[1].item() == expected, mode
+        overflows = saturation_mode is SaturationMode.SAT_NONE and mode not in (
+            RoundMode.RZ,
+            RoundMode.RD,
+        )
+        assert q[1].item() == (math.inf if overflows else largest), mode
 
 
 @pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("saturation_mode", list(SaturationMode))
+@pytest.mark.parametrize("saturation_mode,domain", SATURATION_PAIRS)
 @pytest.mark.parametrize("signed", [True, False], ids=["signed", "unsigned"])
 @pytest.mark.parametrize("carrier", ["binary32", "binary64"])
-def test_top_of_range_matches_p3109(device, carrier, signed, saturation_mode):
+def test_top_of_range_matches_p3109(device, carrier, signed, saturation_mode, domain):
     """Every deterministic mode agrees with the transcription around the top binade.
 
     It catches a clip that compares before rounding, a mode that saturates where
@@ -326,7 +365,7 @@ def test_top_of_range_matches_p3109(device, carrier, signed, saturation_mode):
     for K, P in _formats64(signed) if wide else _formats(signed):
         x = _inputs64(K, P, signed) if wide else _inputs(K, P, signed)
         for mode in DETERMINISTIC:
-            want = _project(x.double(), K, P, signed, mode, saturation_mode)
+            want = _project(x.double(), K, P, signed, mode, saturation_mode, domain)
             got = binaryK_quantize(
                 x.to(device),
                 K,
@@ -334,6 +373,7 @@ def test_top_of_range_matches_p3109(device, carrier, signed, saturation_mode):
                 is_signed=signed,
                 rounding_mode=mode,
                 saturation_mode=saturation_mode,
+                domain=domain,
             )
             got = got.cpu().double()
             bad = _mismatches(got, want)
@@ -375,7 +415,9 @@ def test_zero_and_far_below_the_smallest_subnormal(device, carrier, signed):
     # bits and a bias of 1024, fails it and is skipped.
     for K, P in [(K, P) for K, P in formats if _bias(K, P, signed) + P <= 1023]:
         for mode in DETERMINISTIC:
-            want = _project(x.double(), K, P, signed, mode, SaturationMode.SAT_NONE)
+            want = _project(
+                x.double(), K, P, signed, mode, SaturationMode.SAT_NONE, Domain.EXTENDED
+            )
             got = binaryK_quantize(x.to(device), K, P, is_signed=signed, rounding_mode=mode)
             got = got.cpu().double()
             bad = _mismatches(got, want)
@@ -389,14 +431,16 @@ def test_zero_and_far_below_the_smallest_subnormal(device, carrier, signed):
 
 
 @pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("saturation_mode", list(SaturationMode))
+@pytest.mark.parametrize("saturation_mode,domain", SATURATION_PAIRS)
 @pytest.mark.parametrize("signed", [True, False], ids=["signed", "unsigned"])
-def test_stochastic_rounding_saturates_like_its_neighbours(device, signed, saturation_mode):
+def test_stochastic_rounding_saturates_like_its_neighbours(device, signed, saturation_mode, domain):
     """An SR result is the projection of rounding toward zero or away from it.
 
     Stochastic rounding picks one of the two directions per input, and the result
-    goes through the same omega-Saturate either way. This catches an SR path with
-    its own, different, clip at the top of the range.
+    goes through the same omega-Saturate either way, told the rounding was SR:
+    under SatNone that is infinity past the largest finite value, even for the
+    candidate toward zero, which RZ itself would saturate. This catches an SR
+    path with its own, different, clip at the top of the range.
     """
     failures = []
     for K, P, carrier in [
@@ -415,9 +459,11 @@ def test_stochastic_rounding_saturates_like_its_neighbours(device, signed, satur
             continue
         x = _inputs64(K, P, signed) if wide else _inputs(K, P, signed)
         xd = x.double()
-        toward = _project(xd, K, P, signed, RoundMode.RZ, saturation_mode)
-        up = _project(xd, K, P, signed, RoundMode.RU, saturation_mode)
-        down = _project(xd, K, P, signed, RoundMode.RD, saturation_mode)
+        sr = RoundMode.SR
+        sat = (saturation_mode, domain)
+        toward = _project(xd, K, P, signed, RoundMode.RZ, *sat, saturate_as=sr)
+        up = _project(xd, K, P, signed, RoundMode.RU, *sat, saturate_as=sr)
+        down = _project(xd, K, P, signed, RoundMode.RD, *sat, saturate_as=sr)
         away = torch.where(xd > 0, up, down)
         got = binaryK_quantize(
             x.to(device),
@@ -429,6 +475,7 @@ def test_stochastic_rounding_saturates_like_its_neighbours(device, signed, satur
             is_signed=signed,
             rounding_mode=RoundMode.SR,
             saturation_mode=saturation_mode,
+            domain=domain,
         )
         got = got.cpu().double()
         bad = _mismatches(got, toward) & _mismatches(got, away)
@@ -442,9 +489,9 @@ def test_stochastic_rounding_saturates_like_its_neighbours(device, signed, satur
 
 
 @pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("saturation_mode", list(SaturationMode))
+@pytest.mark.parametrize("saturation_mode,domain", SATURATION_PAIRS)
 @pytest.mark.parametrize("signed", [True, False], ids=["signed", "unsigned"])
-def test_nan_passes_through_whole(device, signed, saturation_mode):
+def test_nan_passes_through_whole(device, signed, saturation_mode, domain):
     """A NaN input comes back bit for bit (payload, signalling bit and sign) under
     every rounding mode and on both backends.
 
@@ -498,6 +545,7 @@ def test_nan_passes_through_whole(device, signed, saturation_mode):
                 is_signed=signed,
                 rounding_mode=mode,
                 saturation_mode=saturation_mode,
+                domain=domain,
             )
             bits = got.cpu().view(nans.dtype)
             # An unsigned format turns every negative input into +0.0. A NaN with
@@ -516,53 +564,87 @@ def test_nan_passes_through_whole(device, signed, saturation_mode):
 
 @pytest.mark.parametrize("device", available_devices)
 @pytest.mark.parametrize("signed", [True, False], ids=["signed", "unsigned"])
-def test_domain_names_the_same_format(device, signed):
-    """``domain=`` on a format object is P3109's own spelling of the pair.
+def test_the_domain_is_its_own_argument(device, signed):
+    """``domain=`` names P3109's domain apart from the saturation mode.
 
-    It folds into the stored ``SaturationMode``, so the two spellings of one
-    format compare (and memoize) equal and round alike, and a format object in
-    the extended domain under SatFinite rounds as the transcription says.
+    A ``None`` domain is the mode's default, so naming the default spells the
+    same format (equal, and one memo entry); SatFinite in the extended domain
+    rounds as the transcription says, through a format object and through the
+    flat quantizer's ``domain`` argument alike.
     """
-    sat, ext = SaturationMode, Domain.EXTENDED
-    by_domain = BinaryK(8, 4, is_signed=signed, saturation=sat.SAT_FINITE, domain=ext)
-    by_mode = BinaryK(8, 4, is_signed=signed, saturation=sat.SAT_FINITE_EXTENDED)
-    assert by_domain == by_mode and hash(by_domain) == hash(by_mode)
-    assert by_domain.saturation is sat.SAT_FINITE_EXTENDED and by_domain.domain is ext
-    for mode, domain in [
-        (sat.SAT_FINITE, Domain.FINITE),
-        (sat.SAT_NONE, ext),
-        (sat.SAT_PROPAGATE, ext),
-        (sat.SAT_FINITE_EXTENDED, ext),
-    ]:
-        assert BinaryK(8, 4, is_signed=signed, saturation=mode).domain is domain
+    sat, ext, fin = SaturationMode, Domain.EXTENDED, Domain.FINITE
+    for mode, default in [(sat.SAT_FINITE, fin), (sat.SAT_NONE, ext), (sat.SAT_PROPAGATE, ext)]:
+        fmt = BinaryK(8, 4, is_signed=signed, saturation=mode)
+        assert fmt.domain is default
+        named = BinaryK(8, 4, is_signed=signed, saturation=mode, domain=default)
+        assert named == fmt and hash(named) == hash(fmt)
+    fmt = BinaryK(8, 4, is_signed=signed, saturation=sat.SAT_FINITE, domain=ext)
+    assert fmt.saturation is sat.SAT_FINITE and fmt.domain is ext
+    assert fmt != BinaryK(8, 4, is_signed=signed, saturation=sat.SAT_FINITE)
     x = _inputs(8, 4, signed)
     for rounding in DETERMINISTIC:
-        want = _project(x.double(), 8, 4, signed, rounding, sat.SAT_FINITE_EXTENDED)
-        got = Quant(by_domain, rounding)(x.to(device)).cpu().double()
+        want = _project(x.double(), 8, 4, signed, rounding, sat.SAT_FINITE, ext)
+        got = Quant(fmt, rounding)(x.to(device)).cpu().double()
         assert not _mismatches(got, want).any(), rounding
+        flat = binaryK_quantize(
+            x.to(device),
+            8,
+            4,
+            is_signed=signed,
+            rounding_mode=rounding,
+            saturation_mode=sat.SAT_FINITE,
+            domain=ext,
+        )
+        assert not _mismatches(flat.cpu().double(), want).any(), rounding
 
 
-def test_finite_domain_admits_only_sat_finite():
-    for mode in (
-        SaturationMode.SAT_NONE,
-        SaturationMode.SAT_PROPAGATE,
-        SaturationMode.SAT_FINITE_EXTENDED,
-    ):
-        with pytest.raises(ValueError, match="finite domain allows only SaturationMode.SAT_FINITE"):
-            BinaryK(8, 4, saturation=mode, domain=Domain.FINITE)
-    assert BinaryK(8, 4, saturation=SaturationMode.SAT_FINITE, domain=Domain.FINITE) == BinaryK(
-        8, 4, saturation=SaturationMode.SAT_FINITE
-    )
+@pytest.mark.parametrize("device", available_devices)
+def test_the_finite_domain(device):
+    """In the finite domain P3109's SatPropagate is SatFinite, which a format
+    stores, so the two spellings are one format; SatNone there (NaN on
+    overflow) is not implemented, and the format, the flat quantizer and the
+    raw op refuse it."""
+    sat, fin = SaturationMode, Domain.FINITE
+    propagate = BinaryK(8, 4, saturation=sat.SAT_PROPAGATE, domain=fin)
+    assert propagate == BinaryK(8, 4, saturation=sat.SAT_FINITE)
+    assert propagate.saturation is sat.SAT_FINITE and propagate.domain is fin
+    x = torch.tensor([1.0, 239.0, 3.0e38, -math.inf, math.inf], device=device)
+    for rounding in DETERMINISTIC:
+        flat = binaryK_quantize(
+            x, 8, 4, rounding_mode=rounding, saturation_mode=sat.SAT_PROPAGATE, domain=fin
+        )
+        same = binaryK_quantize(x, 8, 4, rounding_mode=rounding, saturation_mode=sat.SAT_FINITE)
+        assert torch.equal(flat.view(torch.int32), same.view(torch.int32)), rounding
+    with pytest.raises(ValueError, match="SAT_NONE in the finite domain"):
+        BinaryK(8, 4, saturation=sat.SAT_NONE, domain=fin)
+    with pytest.raises(ValueError, match="SAT_NONE in the finite domain"):
+        binaryK_quantize(x, 8, 4, saturation_mode=sat.SAT_NONE, domain=fin)
+    # the raw op, past the Python checks: saturation code 6 is SatNone, finite
+    with pytest.raises(RuntimeError, match="SAT_NONE in the finite domain"):
+        torch.ops.mptorch.binaryK_quant.default(x, 8, 4, 8, 0, True, 0, 6, 0)
     with pytest.raises(TypeError, match="domain must be a Domain"):
         BinaryK(8, 4, domain="finite")  # type: ignore
 
 
-@pytest.mark.parametrize("saturation_mode", list(SaturationMode))
+def test_the_old_member_names_its_replacement():
+    """``SAT_FINITE_EXTENDED`` was a member that folded the extended domain into
+    SatFinite; reading it says how to spell that pair now."""
+    removed, unknown = "SAT_FINITE_EXTENDED", "SAT_OTHER"  # names, so no linter reads them
+    with pytest.raises(
+        AttributeError, match="saturation=SaturationMode.SAT_FINITE, domain=Domain.EXTENDED"
+    ):
+        getattr(SaturationMode, removed)
+    assert len(list(SaturationMode)) == 3
+    with pytest.raises(AttributeError, match="has no attribute 'SAT_OTHER'"):
+        getattr(SaturationMode, unknown)
+
+
+@pytest.mark.parametrize("saturation_mode,domain", SATURATION_PAIRS)
 @pytest.mark.parametrize("signed", [True, False], ids=["signed", "unsigned"])
-def test_max_finite_is_m_hi(signed, saturation_mode):
+def test_max_finite_is_m_hi(signed, saturation_mode, domain):
     """``BinaryK.max_finite`` is the transcribed M_hi of every format either
-    carrier holds, in the domain its saturation mode names."""
-    finite = _P3109[saturation_mode][0] == "finite"
+    carrier holds, in its domain."""
+    finite = domain is Domain.FINITE
     for K, P in dict.fromkeys(_formats(signed) + _formats64(signed)):
-        fmt = BinaryK(K, P, is_signed=signed, saturation=saturation_mode)
+        fmt = BinaryK(K, P, is_signed=signed, saturation=saturation_mode, domain=domain)
         assert fmt.max_finite == _max_finite(K, P, signed, finite), (K, P)

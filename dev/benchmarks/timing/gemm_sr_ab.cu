@@ -18,6 +18,8 @@
 //
 // Each op is timed at 1024^3 (min over --reps launches), with the output's
 // hash printed, so two variants meant to round alike can be compared too.
+// -DMPTORCH_AB_ROUND=<mode> (a RoundMode member: RNE, RZ, RU, RD, ...) times
+// that rounding mode instead of SR, for a change to a deterministic cast.
 // The formats are sr_variants.py's: binaryK split Binary8p4 x Binary16p11,
 // binaryK fused Binary16p11, superfp split SuperFP(3,4,2,7) x
 // SuperFP(10,5,8,15), each with 8 random bits, saturation SAT_NONE and
@@ -76,6 +78,10 @@
 #include <cstring>
 #include <cmath>
 #include <vector>
+
+#if !defined(MPTORCH_AB_ROUND)
+#define MPTORCH_AB_ROUND SR
+#endif
 
 #define CHECK(x)                                                                          \
   do                                                                                      \
@@ -158,8 +164,8 @@ int main(int argc, char **argv)
   s.c = c;
   s.dt = mptorch::GemmDtype::Float;
   s.M = s.K = s.N = n;
-  s.rm = RoundMode::SR;
-  s.use_rng = true;
+  s.rm = RoundMode::MPTORCH_AB_ROUND;
+  s.use_rng = s.rm == RoundMode::SR;
 
   BinaryKSplitArgs bk;
   bk.mul = {3, 4, 8};

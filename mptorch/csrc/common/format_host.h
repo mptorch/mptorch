@@ -61,9 +61,9 @@ namespace mptorch
   // magnitude bits (its word length less the sign bit, if it has one). The
   // carrier stores the leading one of a fixed-point value's magnitude bits
   // implicitly, so it holds one more of them than mantissa bits. The two
-  // modes are the schema's integers for SaturationMode and SubnormalsMode
-  // (modes.h): both are binaryK's, only the first is superfp's, and fixed
-  // point has neither.
+  // modes are the schema's integers: the saturation code (a SaturationMode
+  // and a Domain, modes.h) and a SubnormalsMode. Both are binaryK's, only
+  // the first is superfp's, and fixed point has neither.
   //
   // The quantizers pass the schema's int64 values. A GEMM's packers have
   // already narrowed its values to int, saturating a value past int's range
@@ -242,10 +242,10 @@ namespace mptorch
           // into the superfp instantiation, where it does not exist.
           if constexpr (requires { common.sub; })
             f = Format{FormatFamily::BinaryK, w.man_bits, w.exp_bits, w.bias, 0, 0,
-                       static_cast<int64_t>(common.sat), static_cast<int64_t>(common.sub)};
+                       saturation_code(common.sat, common.domain), static_cast<int64_t>(common.sub)};
           else
             f = superfp_format(w.man_bits, w.exp_bits, w.normal_binades, w.bias,
-                               static_cast<int64_t>(common.sat));
+                               saturation_code(common.sat, common.domain));
           f.narrowed = true;
           check_format(f, c, op);
         });

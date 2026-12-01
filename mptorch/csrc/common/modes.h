@@ -40,46 +40,113 @@ enum class SubnormalsMode
 
 /*
 SaturationMode: what becomes of a value beyond the format's largest finite
-value. Each mode is one of IEEE P3109's saturation modes together with the
-format's domain, which P3109 specifies separately: the finite domain uses for
-finite values the code points the extended domain uses for the infinities,
-and allows only SatFinite. SAT_FINITE is SatFinite in the finite domain; the
-other three are in the extended domain. make_normal_range_params in
-bit_helper.h decides which codes are reserved, and so what the largest finite
-value is. In an unsigned format every mode returns 0 for a negative number.
-On the Python side SAT_FINITE_EXTENDED can also be written as SAT_FINITE with
-domain=Domain.EXTENDED on a format object, which the format converts to this
-mode when it is built (mptorch.number's _resolve_domain).
+value, IEEE P3109's three saturation modes. Which value is the largest finite
+one is decided by the format's domain (Domain, below), which P3109 specifies
+separately; make_normal_range_params in bit_helper.h reserves the codes. In an
+unsigned format every mode returns 0 for a negative number.
 
 SAT_FINITE:
-P3109 SatFinite, finite domain. Every result is clamped to the representable
-finite range, an infinite input included. A NaN input passes through
-unchanged.
+P3109 SatFinite. Every result is clamped to the representable finite range,
+an infinite input included. A NaN input passes through unchanged.
 
 SAT_PROPAGATE:
 P3109 SatPropagate. A finite value that overflows is clamped to the largest
-finite value, while an infinite input stays infinite.
+finite value, while an infinite input stays infinite. A format in the finite
+domain has no infinity, and there P3109 clamps an infinite input too, which
+is SatFinite exactly (the interim report v4.1's omega-Saturate table), so the
+entry points decode it as SAT_FINITE.
 
 SAT_NONE:
-P3109 SatNone. A value that overflows becomes an infinity of its sign.
-Rounding comes before saturation, so this holds under every rounding mode,
-unlike in IEEE 754, where rounding toward zero, for one, overflows to the
-largest finite value.
-
-SAT_FINITE_EXTENDED:
-P3109 SatFinite, extended domain. The format keeps its infinity codes, so its
-largest finite value is the one it has under SAT_PROPAGATE and SAT_NONE, but
-every result is clamped to that value, an infinite input included, as under
-SAT_FINITE.
+P3109 SatNone, as its interim report v4.1 states it (section 4.7.5). Rounding
+comes before saturation, so a value overflows when its rounding is past the
+largest finite value. It then becomes an infinity of its sign, unless it was
+rounded toward zero: RZ, RD on a positive value and RU on a negative one
+give the largest finite value of its sign instead, as in IEEE 754. An
+infinite input stays infinite in every rounding mode. In the finite domain
+P3109 gives a NaN where the extended domain gives an infinity, which the
+kernels do not implement: format_checks.cpp refuses SatNone there.
  */
 
 enum class SaturationMode
 {
     SAT_FINITE,
     SAT_PROPAGATE,
-    SAT_NONE,
-    SAT_FINITE_EXTENDED
+    SAT_NONE
 };
+
+/*
+Domain: IEEE P3109's domain of a format. In the extended domain the top code
+of each sign is an infinity; in the finite domain those codes hold finite
+values, one more step of range. A format's default domain is finite under
+SatFinite and extended otherwise (default_domain), the rule Python's formats
+follow when they are given no domain.
+
+The schemas take a format's saturation mode and domain as one integer, its
+saturation code: the mode, plus SATURATION_DOMAIN_FLIP when the domain is not
+the mode's default (saturation_code). So 0, 1 and 2 are the three modes in
+their default domains; 4 is SatFinite in the extended domain; 5 is
+SatPropagate in the finite domain, which decodes as SAT_FINITE (see
+SAT_PROPAGATE above); 6 is SatNone in the finite domain, which
+format_checks.cpp refuses. mptorch.number.modes' _saturation_code is the
+Python twin.
+*/
+
+enum class Domain
+{
+    EXTENDED,
+    FINITE
+};
+
+#if defined(__CUDACC__)
+#define MPTORCH_MODES_FN __host__ __device__ constexpr inline
+#else
+#define MPTORCH_MODES_FN constexpr inline
+#endif
+
+constexpr int SATURATION_DOMAIN_FLIP = 4;
+
+MPTORCH_MODES_FN Domain default_domain(SaturationMode m)
+{
+    return m == SaturationMode::SAT_FINITE ? Domain::FINITE : Domain::EXTENDED;
+}
+
+// Whether a saturation code names a (mode, domain) pair: 0 to 2 and 4 to 6.
+MPTORCH_MODES_FN bool is_saturation_code(int code)
+{
+    return code >= 0 && code <= 6 && code != 3;
+}
+
+MPTORCH_MODES_FN Domain domain_of(int code)
+{
+    if (!is_saturation_code(code))
+        return Domain::EXTENDED;
+    const Domain d = default_domain(static_cast<SaturationMode>(code & 3));
+    if ((code & SATURATION_DOMAIN_FLIP) == 0)
+        return d;
+    return d == Domain::FINITE ? Domain::EXTENDED : Domain::FINITE;
+}
+
+// The mode a saturation code names. A code that names no pair comes back as
+// itself, a value no SaturationMode has, which saturation_code returns
+// unchanged: the check that refuses it (format_checks.cpp's check_format)
+// then prints the value the caller passed.
+MPTORCH_MODES_FN SaturationMode saturation_of(int code)
+{
+    if (!is_saturation_code(code))
+        return static_cast<SaturationMode>(code);
+    const SaturationMode m = static_cast<SaturationMode>(code & 3);
+    if (m == SaturationMode::SAT_PROPAGATE && domain_of(code) == Domain::FINITE)
+        return SaturationMode::SAT_FINITE;
+    return m;
+}
+
+MPTORCH_MODES_FN int saturation_code(SaturationMode m, Domain d)
+{
+    const int v = static_cast<int>(m);
+    if (v < 0 || v > 2)
+        return v;
+    return v | (d == default_domain(m) ? 0 : SATURATION_DOMAIN_FLIP);
+}
 
 /*
 RoundMode: each is one of IEEE P3109's rounding modes, whose P3109 name is in

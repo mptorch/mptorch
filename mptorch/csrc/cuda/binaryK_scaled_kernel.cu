@@ -61,12 +61,13 @@ namespace
     template <typename scalar_t>
     void binaryK_scaled_impl(const scalar_t *a, scalar_t *o, int64_t size, const carrier_t<scalar_t> *s,
                              const mptorch::ScaleLayout &l, int K, int P, int bias, int prng_bits,
-                             bool is_signed, RoundMode rm, SaturationMode sat, SubnormalsMode sub)
+                             bool is_signed, RoundMode rm, SaturationMode sat, Domain dom,
+                             SubnormalsMode sub)
     {
         using T = carrier_t<scalar_t>;
         const char *op = "binaryK_quant_scaled";
         const BinaryKParamsT<T> p = make_binaryK_params<T>(
-            P - 1, is_signed ? K - P : K - P + 1, bias, is_signed, sat,
+            P - 1, is_signed ? K - P : K - P + 1, bias, is_signed, sat, dom,
             sub == SubnormalsMode::EXTENDED_NORMALS);
         switch (rm)
         {
@@ -129,7 +130,8 @@ Tensor binaryK_quantize_scaled_cuda(Tensor a, Tensor scale, int64_t block_size, 
                                        static_cast<int>(P), static_cast<int>(bias),
                                        static_cast<int>(prng_bits), is_signed,
                                        static_cast<RoundMode>(round_mode),
-                                       static_cast<SaturationMode>(saturation_mode),
+                                       saturation_of(static_cast<int>(saturation_mode)),
+                                       domain_of(static_cast<int>(saturation_mode)),
                                        static_cast<SubnormalsMode>(subnormals_mode)); });
     return o;
 }

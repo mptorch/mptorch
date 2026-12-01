@@ -33,6 +33,7 @@ from mptorch.number import (
     AccumulateAlgorithm,
     BinaryK,
     BlockFormat,
+    Domain,
     Overflow,
     RoundMode,
     SaturationMode,
@@ -108,8 +109,10 @@ def binaryK_gemm_formats(
     accumulate_algorithm: AccumulateAlgorithm = AccumulateAlgorithm.NAIVE,
     rounding_mode: RoundMode = RoundMode.RNE,
     saturation_mode: SaturationMode = SaturationMode.SAT_NONE,
+    domain: Domain | None = None,
     subnormals_mode: SubnormalsMode = SubnormalsMode.SUBNORMALS,
     acc_saturation_mode: SaturationMode | None = None,
+    acc_domain: Domain | None = None,
     acc_subnormals_mode: SubnormalsMode | None = None,
     block_size: int | None = None,
     outer_K: int | None = None,
@@ -118,6 +121,7 @@ def binaryK_gemm_formats(
     outer_is_signed: bool | None = None,
     outer_prng_bits: int = 0,
     outer_saturation_mode: SaturationMode | None = None,
+    outer_domain: Domain | None = None,
     outer_subnormals_mode: SubnormalsMode | None = None,
     carrier: torch.dtype | None = None,
     carrier_rounding: RoundMode = RoundMode.RNE,
@@ -172,10 +176,16 @@ def binaryK_gemm_formats(
             template parameter. Default: ``RoundMode.RNE``
         saturation_mode: Overflow behavior of the multiply format.
             Default: ``SaturationMode.SAT_NONE``
+        domain: Domain of the same format (:class:`~mptorch.Domain`). ``None`` is the
+            mode's default: finite for ``SAT_FINITE``, extended otherwise. Default:
+            ``None``.
         subnormals_mode: Behavior of the multiply format below its smallest
             normal number. Default: ``SubnormalsMode.SUBNORMALS``
         acc_saturation_mode: Overflow behavior of the accumulate format.
             ``None`` uses ``saturation_mode``. Default: ``None``
+        acc_domain: Domain of the accumulate format. ``None`` uses ``domain`` when
+            ``acc_saturation_mode`` is ``None`` too, and that mode's default
+            otherwise. Default: ``None``.
         acc_subnormals_mode: Subnormal behavior of the accumulate format.
             ``None`` uses ``subnormals_mode``. Default: ``None``
         block_size: Block size for ``BLOCK`` and ``TREE`` summation, as for
@@ -194,6 +204,9 @@ def binaryK_gemm_formats(
         outer_saturation_mode: Overflow behavior of the outer format. ``None``
             falls back to the accumulate format's saturation mode.
             Default: ``None``
+        outer_domain: Domain of the outer format. ``None`` uses the domain of the format
+            whose saturation mode ``outer_saturation_mode`` falls back to when it
+            is ``None`` too, and that mode's default otherwise. Default: ``None``.
         outer_subnormals_mode: Subnormal behavior of the outer format. ``None``
             falls back to the accumulate format's subnormals mode.
             Default: ``None``
@@ -254,8 +267,10 @@ def binaryK_gemm_formats(
                 accumulate_algorithm=accumulate_algorithm,
                 rounding_mode=rounding_mode,
                 saturation_mode=saturation_mode,
+                domain=domain,
                 subnormals_mode=subnormals_mode,
                 acc_saturation_mode=acc_saturation_mode,
+                acc_domain=acc_domain,
                 acc_subnormals_mode=acc_subnormals_mode,
                 block_size=block_size,
                 outer_K=outer_K,
@@ -264,6 +279,7 @@ def binaryK_gemm_formats(
                 outer_is_signed=outer_is_signed,
                 outer_prng_bits=outer_prng_bits,
                 outer_saturation_mode=outer_saturation_mode,
+                outer_domain=outer_domain,
                 outer_subnormals_mode=outer_subnormals_mode,
                 carrier=carrier,
             )
@@ -283,8 +299,10 @@ def binaryK_gemm_formats(
                 accumulate_algorithm=accumulate_algorithm,
                 rounding_mode=rounding_mode,
                 saturation_mode=saturation_mode,
+                domain=domain,
                 subnormals_mode=subnormals_mode,
                 acc_saturation_mode=acc_saturation_mode,
+                acc_domain=acc_domain,
                 acc_subnormals_mode=acc_subnormals_mode,
                 carrier=carrier,
             )
@@ -304,8 +322,10 @@ def binaryK_gemm_formats(
         accumulate_algorithm=accumulate_algorithm,
         rounding_mode=rounding_mode,
         saturation_mode=saturation_mode,
+        domain=domain,
         subnormals_mode=subnormals_mode,
         acc_saturation_mode=acc_saturation_mode,
+        acc_domain=acc_domain,
         acc_subnormals_mode=acc_subnormals_mode,
         block_size=block_size,
         outer_K=outer_K,
@@ -314,6 +334,7 @@ def binaryK_gemm_formats(
         outer_is_signed=outer_is_signed,
         outer_prng_bits=outer_prng_bits,
         outer_saturation_mode=outer_saturation_mode,
+        outer_domain=outer_domain,
         outer_subnormals_mode=outer_subnormals_mode,
         carrier=carrier,
     )
@@ -331,6 +352,7 @@ def binaryK_gemm_formats_fma(
     accumulate_algorithm: AccumulateAlgorithm = AccumulateAlgorithm.NAIVE,
     rounding_mode: RoundMode = RoundMode.RNE,
     saturation_mode: SaturationMode = SaturationMode.SAT_NONE,
+    domain: Domain | None = None,
     subnormals_mode: SubnormalsMode = SubnormalsMode.SUBNORMALS,
     block_size: int | None = None,
     outer_K: int | None = None,
@@ -339,6 +361,7 @@ def binaryK_gemm_formats_fma(
     outer_is_signed: bool | None = None,
     outer_prng_bits: int = 0,
     outer_saturation_mode: SaturationMode | None = None,
+    outer_domain: Domain | None = None,
     outer_subnormals_mode: SubnormalsMode | None = None,
     carrier: torch.dtype | None = None,
     carrier_rounding: RoundMode = RoundMode.RNE,
@@ -373,6 +396,9 @@ def binaryK_gemm_formats_fma(
             Default: ``RoundMode.RNE``
         saturation_mode: Overflow behavior of the fused format.
             Default: ``SaturationMode.SAT_NONE``
+        domain: Domain of the same format (:class:`~mptorch.Domain`). ``None`` is the
+            mode's default: finite for ``SAT_FINITE``, extended otherwise. Default:
+            ``None``.
         subnormals_mode: Behavior of the fused format below its smallest normal
             number. Default: ``SubnormalsMode.SUBNORMALS``
         block_size: Block size for ``BLOCK`` summation, as for
@@ -389,6 +415,9 @@ def binaryK_gemm_formats_fma(
             stochastically. Default: ``0``
         outer_saturation_mode: Overflow behavior of the outer format. ``None``
             falls back to ``saturation_mode``. Default: ``None``
+        outer_domain: Domain of the outer format. ``None`` uses the domain of the format
+            whose saturation mode ``outer_saturation_mode`` falls back to when it
+            is ``None`` too, and that mode's default otherwise. Default: ``None``.
         outer_subnormals_mode: Subnormal behavior of the outer format. ``None``
             falls back to ``subnormals_mode``. Default: ``None``
         carrier: Float carrier, as for :func:`binaryK_gemm_formats`.
@@ -432,6 +461,7 @@ def binaryK_gemm_formats_fma(
                 accumulate_algorithm=accumulate_algorithm,
                 rounding_mode=rounding_mode,
                 saturation_mode=saturation_mode,
+                domain=domain,
                 subnormals_mode=subnormals_mode,
                 block_size=block_size,
                 outer_K=outer_K,
@@ -440,6 +470,7 @@ def binaryK_gemm_formats_fma(
                 outer_is_signed=outer_is_signed,
                 outer_prng_bits=outer_prng_bits,
                 outer_saturation_mode=outer_saturation_mode,
+                outer_domain=outer_domain,
                 outer_subnormals_mode=outer_subnormals_mode,
                 carrier=carrier,
             )
@@ -454,6 +485,7 @@ def binaryK_gemm_formats_fma(
                 accumulate_algorithm=accumulate_algorithm,
                 rounding_mode=rounding_mode,
                 saturation_mode=saturation_mode,
+                domain=domain,
                 subnormals_mode=subnormals_mode,
                 carrier=carrier,
             )
@@ -468,6 +500,7 @@ def binaryK_gemm_formats_fma(
         accumulate_algorithm=accumulate_algorithm,
         rounding_mode=rounding_mode,
         saturation_mode=saturation_mode,
+        domain=domain,
         subnormals_mode=subnormals_mode,
         block_size=block_size,
         outer_K=outer_K,
@@ -476,6 +509,7 @@ def binaryK_gemm_formats_fma(
         outer_is_signed=outer_is_signed,
         outer_prng_bits=outer_prng_bits,
         outer_saturation_mode=outer_saturation_mode,
+        outer_domain=outer_domain,
         outer_subnormals_mode=outer_subnormals_mode,
         carrier=carrier,
     )
@@ -500,7 +534,9 @@ def superfp_gemm_formats(
     accumulate_algorithm: AccumulateAlgorithm = AccumulateAlgorithm.NAIVE,
     rounding_mode: RoundMode = RoundMode.RNE,
     saturation_mode: SaturationMode = SaturationMode.SAT_NONE,
+    domain: Domain | None = None,
     acc_saturation_mode: SaturationMode | None = None,
+    acc_domain: Domain | None = None,
     block_size: int | None = None,
     outer_man_bits: int | None = None,
     outer_exp_bits: int | None = None,
@@ -509,6 +545,7 @@ def superfp_gemm_formats(
     outer_is_signed: bool | None = None,
     outer_prng_bits: int = 0,
     outer_saturation_mode: SaturationMode | None = None,
+    outer_domain: Domain | None = None,
     carrier: torch.dtype | None = None,
     carrier_rounding: RoundMode = RoundMode.RNE,
 ) -> QAffineFormats:
@@ -558,8 +595,14 @@ def superfp_gemm_formats(
             Default: ``RoundMode.RNE``
         saturation_mode: Overflow behavior of the multiply format.
             Default: ``SaturationMode.SAT_NONE``
+        domain: Domain of the same format (:class:`~mptorch.Domain`). ``None`` is the
+            mode's default: finite for ``SAT_FINITE``, extended otherwise. Default:
+            ``None``.
         acc_saturation_mode: Overflow behavior of the accumulate format.
             ``None`` uses ``saturation_mode``. Default: ``None``
+        acc_domain: Domain of the accumulate format. ``None`` uses ``domain`` when
+            ``acc_saturation_mode`` is ``None`` too, and that mode's default
+            otherwise. Default: ``None``.
         block_size: Block size for ``BLOCK`` and ``TREE`` summation, as for
             :func:`mptorch.quant.binaryK_matmul`. Default: ``None``
         outer_man_bits: Mantissa bits of the outer format that ``BLOCK`` and
@@ -577,6 +620,9 @@ def superfp_gemm_formats(
         outer_saturation_mode: Overflow behavior of the outer format. ``None``
             falls back to the accumulate format's saturation mode.
             Default: ``None``
+        outer_domain: Domain of the outer format. ``None`` uses the domain of the format
+            whose saturation mode ``outer_saturation_mode`` falls back to when it
+            is ``None`` too, and that mode's default otherwise. Default: ``None``.
         carrier: Float carrier, as for :func:`binaryK_gemm_formats`.
             Default: ``None``
         carrier_rounding: ``RoundMode.RO`` rounds each carrier operation to odd
@@ -628,7 +674,9 @@ def superfp_gemm_formats(
                 accumulate_algorithm=accumulate_algorithm,
                 rounding_mode=rounding_mode,
                 saturation_mode=saturation_mode,
+                domain=domain,
                 acc_saturation_mode=acc_saturation_mode,
+                acc_domain=acc_domain,
                 block_size=block_size,
                 outer_man_bits=outer_man_bits,
                 outer_exp_bits=outer_exp_bits,
@@ -637,6 +685,7 @@ def superfp_gemm_formats(
                 outer_is_signed=outer_is_signed,
                 outer_prng_bits=outer_prng_bits,
                 outer_saturation_mode=outer_saturation_mode,
+                outer_domain=outer_domain,
                 carrier=carrier,
             )
         else:
@@ -657,7 +706,9 @@ def superfp_gemm_formats(
                 accumulate_algorithm=accumulate_algorithm,
                 rounding_mode=rounding_mode,
                 saturation_mode=saturation_mode,
+                domain=domain,
                 acc_saturation_mode=acc_saturation_mode,
+                acc_domain=acc_domain,
                 carrier=carrier,
             )
         return _gemm_formats(partial(_run_gemm, odd_spec))
@@ -678,7 +729,9 @@ def superfp_gemm_formats(
         accumulate_algorithm=accumulate_algorithm,
         rounding_mode=rounding_mode,
         saturation_mode=saturation_mode,
+        domain=domain,
         acc_saturation_mode=acc_saturation_mode,
+        acc_domain=acc_domain,
         block_size=block_size,
         outer_man_bits=outer_man_bits,
         outer_exp_bits=outer_exp_bits,
@@ -687,6 +740,7 @@ def superfp_gemm_formats(
         outer_is_signed=outer_is_signed,
         outer_prng_bits=outer_prng_bits,
         outer_saturation_mode=outer_saturation_mode,
+        outer_domain=outer_domain,
         carrier=carrier,
     )
     return _gemm_formats(partial(_run_gemm, spec))
@@ -704,6 +758,7 @@ def superfp_gemm_formats_fma(
     accumulate_algorithm: AccumulateAlgorithm = AccumulateAlgorithm.NAIVE,
     rounding_mode: RoundMode = RoundMode.RNE,
     saturation_mode: SaturationMode = SaturationMode.SAT_NONE,
+    domain: Domain | None = None,
     block_size: int | None = None,
     outer_man_bits: int | None = None,
     outer_exp_bits: int | None = None,
@@ -712,6 +767,7 @@ def superfp_gemm_formats_fma(
     outer_is_signed: bool | None = None,
     outer_prng_bits: int = 0,
     outer_saturation_mode: SaturationMode | None = None,
+    outer_domain: Domain | None = None,
     carrier: torch.dtype | None = None,
     carrier_rounding: RoundMode = RoundMode.RNE,
 ) -> QAffineFormats:
@@ -743,6 +799,9 @@ def superfp_gemm_formats_fma(
             Default: ``RoundMode.RNE``
         saturation_mode: Overflow behavior of the fused format.
             Default: ``SaturationMode.SAT_NONE``
+        domain: Domain of the same format (:class:`~mptorch.Domain`). ``None`` is the
+            mode's default: finite for ``SAT_FINITE``, extended otherwise. Default:
+            ``None``.
         block_size: Block size for ``BLOCK`` summation, as for
             :func:`mptorch.quant.binaryK_matmul`. Default: ``None``
         outer_man_bits: Mantissa bits of the outer format that ``BLOCK`` rounds
@@ -759,6 +818,9 @@ def superfp_gemm_formats_fma(
             stochastically. Default: ``0``
         outer_saturation_mode: Overflow behavior of the outer format. ``None``
             falls back to ``saturation_mode``. Default: ``None``
+        outer_domain: Domain of the outer format. ``None`` uses the domain of the format
+            whose saturation mode ``outer_saturation_mode`` falls back to when it
+            is ``None`` too, and that mode's default otherwise. Default: ``None``.
         carrier: Float carrier, as for :func:`binaryK_gemm_formats`.
             Default: ``None``
         carrier_rounding: ``RoundMode.RO`` rounds each carrier operation to odd
@@ -803,6 +865,7 @@ def superfp_gemm_formats_fma(
                 accumulate_algorithm=accumulate_algorithm,
                 rounding_mode=rounding_mode,
                 saturation_mode=saturation_mode,
+                domain=domain,
                 block_size=block_size,
                 outer_man_bits=outer_man_bits,
                 outer_exp_bits=outer_exp_bits,
@@ -811,6 +874,7 @@ def superfp_gemm_formats_fma(
                 outer_is_signed=outer_is_signed,
                 outer_prng_bits=outer_prng_bits,
                 outer_saturation_mode=outer_saturation_mode,
+                outer_domain=outer_domain,
                 carrier=carrier,
             )
         else:
@@ -825,6 +889,7 @@ def superfp_gemm_formats_fma(
                 accumulate_algorithm=accumulate_algorithm,
                 rounding_mode=rounding_mode,
                 saturation_mode=saturation_mode,
+                domain=domain,
                 carrier=carrier,
             )
         return _gemm_formats(partial(_run_gemm, odd_spec))
@@ -839,6 +904,7 @@ def superfp_gemm_formats_fma(
         accumulate_algorithm=accumulate_algorithm,
         rounding_mode=rounding_mode,
         saturation_mode=saturation_mode,
+        domain=domain,
         block_size=block_size,
         outer_man_bits=outer_man_bits,
         outer_exp_bits=outer_exp_bits,
@@ -847,6 +913,7 @@ def superfp_gemm_formats_fma(
         outer_is_signed=outer_is_signed,
         outer_prng_bits=outer_prng_bits,
         outer_saturation_mode=outer_saturation_mode,
+        outer_domain=outer_domain,
         carrier=carrier,
     )
     return _gemm_formats(partial(_run_gemm, spec))
@@ -868,8 +935,10 @@ def binaryK_superfp_gemm_formats(
     accumulate_algorithm: AccumulateAlgorithm = AccumulateAlgorithm.NAIVE,
     rounding_mode: RoundMode = RoundMode.RNE,
     saturation_mode: SaturationMode = SaturationMode.SAT_NONE,
+    domain: Domain | None = None,
     subnormals_mode: SubnormalsMode = SubnormalsMode.SUBNORMALS,
     acc_saturation_mode: SaturationMode | None = None,
+    acc_domain: Domain | None = None,
     block_size: int | None = None,
     outer_man_bits: int | None = None,
     outer_exp_bits: int | None = None,
@@ -878,6 +947,7 @@ def binaryK_superfp_gemm_formats(
     outer_is_signed: bool | None = None,
     outer_prng_bits: int = 0,
     outer_saturation_mode: SaturationMode | None = None,
+    outer_domain: Domain | None = None,
     carrier: torch.dtype | None = None,
     carrier_rounding: RoundMode = RoundMode.RNE,
 ) -> QAffineFormats:
@@ -934,8 +1004,10 @@ def binaryK_superfp_gemm_formats(
                 accumulate_algorithm=accumulate_algorithm,
                 rounding_mode=rounding_mode,
                 saturation_mode=saturation_mode,
+                domain=domain,
                 subnormals_mode=subnormals_mode,
                 acc_saturation_mode=acc_saturation_mode,
+                acc_domain=acc_domain,
                 block_size=block_size,
                 outer_man_bits=outer_man_bits,
                 outer_exp_bits=outer_exp_bits,
@@ -944,6 +1016,7 @@ def binaryK_superfp_gemm_formats(
                 outer_is_signed=outer_is_signed,
                 outer_prng_bits=outer_prng_bits,
                 outer_saturation_mode=outer_saturation_mode,
+                outer_domain=outer_domain,
                 carrier=carrier,
             )
         else:
@@ -962,8 +1035,10 @@ def binaryK_superfp_gemm_formats(
                 accumulate_algorithm=accumulate_algorithm,
                 rounding_mode=rounding_mode,
                 saturation_mode=saturation_mode,
+                domain=domain,
                 subnormals_mode=subnormals_mode,
                 acc_saturation_mode=acc_saturation_mode,
+                acc_domain=acc_domain,
                 carrier=carrier,
             )
         return _gemm_formats(partial(_run_gemm, odd_spec))
@@ -982,8 +1057,10 @@ def binaryK_superfp_gemm_formats(
         accumulate_algorithm=accumulate_algorithm,
         rounding_mode=rounding_mode,
         saturation_mode=saturation_mode,
+        domain=domain,
         subnormals_mode=subnormals_mode,
         acc_saturation_mode=acc_saturation_mode,
+        acc_domain=acc_domain,
         block_size=block_size,
         outer_man_bits=outer_man_bits,
         outer_exp_bits=outer_exp_bits,
@@ -992,6 +1069,7 @@ def binaryK_superfp_gemm_formats(
         outer_is_signed=outer_is_signed,
         outer_prng_bits=outer_prng_bits,
         outer_saturation_mode=outer_saturation_mode,
+        outer_domain=outer_domain,
         carrier=carrier,
     )
     return _gemm_formats(partial(_run_gemm, spec))
@@ -1013,7 +1091,9 @@ def superfp_binaryK_gemm_formats(
     accumulate_algorithm: AccumulateAlgorithm = AccumulateAlgorithm.NAIVE,
     rounding_mode: RoundMode = RoundMode.RNE,
     saturation_mode: SaturationMode = SaturationMode.SAT_NONE,
+    domain: Domain | None = None,
     acc_saturation_mode: SaturationMode | None = None,
+    acc_domain: Domain | None = None,
     acc_subnormals_mode: SubnormalsMode = SubnormalsMode.SUBNORMALS,
     block_size: int | None = None,
     outer_K: int | None = None,
@@ -1022,6 +1102,7 @@ def superfp_binaryK_gemm_formats(
     outer_is_signed: bool | None = None,
     outer_prng_bits: int = 0,
     outer_saturation_mode: SaturationMode | None = None,
+    outer_domain: Domain | None = None,
     outer_subnormals_mode: SubnormalsMode | None = None,
     carrier: torch.dtype | None = None,
     carrier_rounding: RoundMode = RoundMode.RNE,
@@ -1078,7 +1159,9 @@ def superfp_binaryK_gemm_formats(
                 accumulate_algorithm=accumulate_algorithm,
                 rounding_mode=rounding_mode,
                 saturation_mode=saturation_mode,
+                domain=domain,
                 acc_saturation_mode=acc_saturation_mode,
+                acc_domain=acc_domain,
                 acc_subnormals_mode=acc_subnormals_mode,
                 block_size=block_size,
                 outer_K=outer_K,
@@ -1087,6 +1170,7 @@ def superfp_binaryK_gemm_formats(
                 outer_is_signed=outer_is_signed,
                 outer_prng_bits=outer_prng_bits,
                 outer_saturation_mode=outer_saturation_mode,
+                outer_domain=outer_domain,
                 outer_subnormals_mode=outer_subnormals_mode,
                 carrier=carrier,
             )
@@ -1106,7 +1190,9 @@ def superfp_binaryK_gemm_formats(
                 accumulate_algorithm=accumulate_algorithm,
                 rounding_mode=rounding_mode,
                 saturation_mode=saturation_mode,
+                domain=domain,
                 acc_saturation_mode=acc_saturation_mode,
+                acc_domain=acc_domain,
                 acc_subnormals_mode=acc_subnormals_mode,
                 carrier=carrier,
             )
@@ -1126,7 +1212,9 @@ def superfp_binaryK_gemm_formats(
         accumulate_algorithm=accumulate_algorithm,
         rounding_mode=rounding_mode,
         saturation_mode=saturation_mode,
+        domain=domain,
         acc_saturation_mode=acc_saturation_mode,
+        acc_domain=acc_domain,
         acc_subnormals_mode=acc_subnormals_mode,
         block_size=block_size,
         outer_K=outer_K,
@@ -1135,6 +1223,7 @@ def superfp_binaryK_gemm_formats(
         outer_is_signed=outer_is_signed,
         outer_prng_bits=outer_prng_bits,
         outer_saturation_mode=outer_saturation_mode,
+        outer_domain=outer_domain,
         outer_subnormals_mode=outer_subnormals_mode,
         carrier=carrier,
     )

@@ -428,13 +428,28 @@ CUDA_HOST_DEVICE_INLINE typename Ref<T>::word_t ref_clip_subnormal_up(typename R
     return quantized_num;
 }
 
-// P3109's SatFinite, in either domain: every result is finite, an infinite
-// input included. SAT_FINITE is it in the finite domain, SAT_FINITE_EXTENDED in
-// the extended one, which keeps the +infinity code (and so the lower largest
-// finite value) that SAT_NONE and SAT_PROPAGATE have.
-CUDA_HOST_DEVICE_INLINE bool ref_sat_finite(SaturationMode saturation_mode)
+// A format's saturation mode and P3109 domain, as these casts take them. A
+// bare SaturationMode means the mode in its default domain, the finite one for
+// SatFinite and the extended one for the other two (P3109's pairing, written
+// here rather than taken from modes.h's default_domain).
+struct RefSaturation
 {
-    return saturation_mode == SaturationMode::SAT_FINITE || saturation_mode == SaturationMode::SAT_FINITE_EXTENDED;
+    SaturationMode mode;
+    Domain domain;
+    RefSaturation() = default;
+    CUDA_HOST_DEVICE_INLINE RefSaturation(SaturationMode m)
+        : mode(m), domain(m == SaturationMode::SAT_FINITE ? Domain::FINITE : Domain::EXTENDED)
+    {
+    }
+    CUDA_HOST_DEVICE_INLINE RefSaturation(SaturationMode m, Domain d) : mode(m), domain(d) {}
+};
+
+// P3109's SatFinite, in either domain: every result is finite, an infinite
+// input included. In the extended domain it keeps the +infinity code (and so
+// the lower largest finite value) that SatNone and SatPropagate have there.
+CUDA_HOST_DEVICE_INLINE bool ref_sat_finite(RefSaturation saturation_mode)
+{
+    return saturation_mode.mode == SaturationMode::SAT_FINITE;
 }
 
 // clips the exponent of a floating point format without subnormal values (binaryK version)
@@ -453,7 +468,7 @@ template <UnderflowMode U, class T>
 CUDA_HOST_DEVICE_INLINE typename Ref<T>::word_t ref_clip_normal(typename Ref<T>::word_t old_num,
                                                                 typename Ref<T>::word_t quantized_num,
                                                                 int exp_bits, int man_bits, int bias,
-                                                                SaturationMode saturation_mode, bool nan_code,
+                                                                RefSaturation saturation_mode, bool nan_code,
                                                                 bool extended_normals = false,
                                                                 typename Ref<T>::word_t rand_prob = 0)
 {
@@ -470,7 +485,7 @@ CUDA_HOST_DEVICE_INLINE typename Ref<T>::word_t ref_clip_normal(typename Ref<T>:
     if (nonfinite_input && !ref_sat_finite(saturation_mode))
         return sign | quantized_num; // an infinite input stays infinite outside SatFinite
 
-    uint64_t reserved = (saturation_mode != SaturationMode::SAT_FINITE ? 1 : 0) + (nan_code ? 1 : 0);
+    uint64_t reserved = (saturation_mode.domain == Domain::EXTENDED ? 1 : 0) + (nan_code ? 1 : 0);
     uint64_t code = ((uint64_t)1 << (exp_bits + man_bits)) - 1 - reserved;
     int64_t e_field = (int64_t)(code >> man_bits);
     uint64_t trailing = code - ((uint64_t)e_field << man_bits);
@@ -515,9 +530,15 @@ CUDA_HOST_DEVICE_INLINE typename Ref<T>::word_t ref_clip_normal(typename Ref<T>:
         half_num = R::bits((T)(lo * 0.5));
     }
 
-    // handle overflow
+    // handle overflow. U names the direction the magnitude was rounded in,
+    // and ZERO is toward zero (RZ, RD above zero, RU below it): such a value
+    // takes the largest finite value in every mode, SatNone included, as the
+    // interim report v4.1's omega-Saturate says (section 4.7.5). Every other
+    // rounding overflows to infinity under SatNone.
     if (quantized_num > max_num)
-        quantized_num = (saturation_mode == SaturationMode::SAT_NONE) ? word_t(R::INF) : max_num;
+        quantized_num = (saturation_mode.mode == SaturationMode::SAT_NONE && U != UnderflowMode::ZERO)
+                            ? word_t(R::INF)
+                            : max_num;
     // handle underflow: the two candidates are zero and the format's smallest
     // value, and the mode picks between them as it does one region lower,
     // between zero and the smallest subnormal. UnderflowMode::NONE has no
@@ -549,7 +570,7 @@ CUDA_HOST_DEVICE_INLINE typename Ref<T>::word_t ref_clip_normal(typename Ref<T>:
 
 template <class T>
 CUDA_HOST_DEVICE_INLINE T cast_binaryK_nearest_even(T origin_float, int man_bits, int exp_bits, int bias, bool is_signed,
-                                                    SaturationMode saturation_mode, SubnormalsMode subnormals)
+                                                    RefSaturation saturation_mode, SubnormalsMode subnormals)
 {
     using R = Ref<T>;
     using word_t = typename R::word_t;
@@ -609,7 +630,7 @@ CUDA_HOST_DEVICE_INLINE T cast_binaryK_nearest_even(T origin_float, int man_bits
 
 template <class T>
 CUDA_HOST_DEVICE_INLINE T cast_binaryK_nearest_away(T origin_float, int man_bits, int exp_bits, int bias, bool is_signed,
-                                                    SaturationMode saturation_mode, SubnormalsMode subnormals)
+                                                    RefSaturation saturation_mode, SubnormalsMode subnormals)
 {
     using R = Ref<T>;
     using word_t = typename R::word_t;
@@ -663,7 +684,7 @@ CUDA_HOST_DEVICE_INLINE T cast_binaryK_nearest_away(T origin_float, int man_bits
 // rounds to odd
 template <class T>
 CUDA_HOST_DEVICE_INLINE T cast_binaryK_odd(T origin_float, int man_bits, int exp_bits, int bias, bool is_signed,
-                                           SaturationMode saturation_mode, SubnormalsMode subnormals)
+                                           RefSaturation saturation_mode, SubnormalsMode subnormals)
 {
     using R = Ref<T>;
     using word_t = typename R::word_t;
@@ -743,7 +764,7 @@ CUDA_HOST_DEVICE_INLINE T cast_binaryK_odd(T origin_float, int man_bits, int exp
 
 template <class T>
 CUDA_HOST_DEVICE_INLINE T cast_absolute_up(T origin_float, int man_bits, int exp_bits, int bias, bool is_signed,
-                                           SaturationMode saturation_mode, SubnormalsMode subnormals)
+                                           RefSaturation saturation_mode, SubnormalsMode subnormals)
 {
     using R = Ref<T>;
     using word_t = typename R::word_t;
@@ -793,7 +814,7 @@ CUDA_HOST_DEVICE_INLINE T cast_absolute_up(T origin_float, int man_bits, int exp
 
 template <class T>
 CUDA_HOST_DEVICE_INLINE T cast_absolute_down(T origin_float, int man_bits, int exp_bits, int bias, bool is_signed,
-                                             SaturationMode saturation_mode, SubnormalsMode subnormals)
+                                             RefSaturation saturation_mode, SubnormalsMode subnormals)
 {
     using R = Ref<T>;
     using word_t = typename R::word_t;
@@ -843,7 +864,7 @@ CUDA_HOST_DEVICE_INLINE T cast_absolute_down(T origin_float, int man_bits, int e
 
 template <class T>
 CUDA_HOST_DEVICE_INLINE T cast_binaryK_up(T origin_float, int man_bits, int exp_bits, int bias, bool is_signed,
-                                          SaturationMode saturation_mode, SubnormalsMode subnormals)
+                                          RefSaturation saturation_mode, SubnormalsMode subnormals)
 {
     using R = Ref<T>;
     if (origin_float < T(0) && !is_signed)
@@ -870,7 +891,7 @@ CUDA_HOST_DEVICE_INLINE T cast_binaryK_up(T origin_float, int man_bits, int exp_
 
 template <class T>
 CUDA_HOST_DEVICE_INLINE T cast_binaryK_down(T origin_float, int man_bits, int exp_bits, int bias, bool is_signed,
-                                            SaturationMode saturation_mode, SubnormalsMode subnormals)
+                                            RefSaturation saturation_mode, SubnormalsMode subnormals)
 {
     using R = Ref<T>;
     if (origin_float < T(0) && !is_signed)
@@ -890,7 +911,7 @@ CUDA_HOST_DEVICE_INLINE T cast_binaryK_down(T origin_float, int man_bits, int ex
 
 template <class T>
 CUDA_HOST_DEVICE_INLINE T cast_binaryK_zero(T origin_float, int man_bits, int exp_bits, int bias, bool is_signed,
-                                            SaturationMode saturation_mode, SubnormalsMode subnormals)
+                                            RefSaturation saturation_mode, SubnormalsMode subnormals)
 {
     if (origin_float >= T(0))
         return cast_binaryK_down(origin_float, man_bits, exp_bits, bias, is_signed, saturation_mode, subnormals);
@@ -920,7 +941,7 @@ CUDA_HOST_DEVICE_INLINE bool ref_sr_coarse_floor(int field, int f, int n)
 template <class T>
 CUDA_HOST_DEVICE_INLINE T cast_binaryK_stochastic(T origin_float, typename Ref<T>::word_t rand_prob, int spec,
                                                   int man_bits, int exp_bits, int bias, bool is_signed,
-                                                  SaturationMode saturation_mode, SubnormalsMode subnormals)
+                                                  RefSaturation saturation_mode, SubnormalsMode subnormals)
 {
     using R = Ref<T>;
     using word_t = typename R::word_t;
@@ -1008,7 +1029,7 @@ CUDA_HOST_DEVICE_INLINE T cast_binaryK_stochastic(T origin_float, typename Ref<T
 
 template <class T>
 CUDA_HOST_DEVICE_INLINE T cast_superfp_nearest_even(T origin_float, int man_bits, int exp_bits, int normal_binades,
-                                                    int bias, bool is_signed, SaturationMode saturation_mode)
+                                                    int bias, bool is_signed, RefSaturation saturation_mode)
 {
     using R = Ref<T>;
     using word_t = typename R::word_t;
@@ -1073,7 +1094,7 @@ CUDA_HOST_DEVICE_INLINE T cast_superfp_nearest_even(T origin_float, int man_bits
 
 template <class T>
 CUDA_HOST_DEVICE_INLINE T cast_superfp_nearest_away(T origin_float, int man_bits, int exp_bits, int normal_binades,
-                                                    int bias, bool is_signed, SaturationMode saturation_mode)
+                                                    int bias, bool is_signed, RefSaturation saturation_mode)
 {
     using R = Ref<T>;
     using word_t = typename R::word_t;
@@ -1135,7 +1156,7 @@ CUDA_HOST_DEVICE_INLINE T cast_superfp_nearest_away(T origin_float, int man_bits
 // rounds to odd
 template <class T>
 CUDA_HOST_DEVICE_INLINE T cast_superfp_odd(T origin_float, int man_bits, int exp_bits, int normal_binades, int bias,
-                                           bool is_signed, SaturationMode saturation_mode)
+                                           bool is_signed, RefSaturation saturation_mode)
 {
     using R = Ref<T>;
     using word_t = typename R::word_t;
@@ -1239,7 +1260,7 @@ CUDA_HOST_DEVICE_INLINE T cast_superfp_odd(T origin_float, int man_bits, int exp
 // is its NaN (ref_clip_normal).
 template <class T>
 CUDA_HOST_DEVICE_INLINE T cast_superfp_absolute_up(T origin_float, int man_bits, int exp_bits, int normal_binades,
-                                                   int bias, SaturationMode saturation_mode, bool nan_code)
+                                                   int bias, RefSaturation saturation_mode, bool nan_code)
 {
     using R = Ref<T>;
     using word_t = typename R::word_t;
@@ -1300,7 +1321,7 @@ CUDA_HOST_DEVICE_INLINE T cast_superfp_absolute_up(T origin_float, int man_bits,
 
 template <class T>
 CUDA_HOST_DEVICE_INLINE T cast_superfp_absolute_down(T origin_float, int man_bits, int exp_bits, int normal_binades,
-                                                     int bias, SaturationMode saturation_mode, bool nan_code)
+                                                     int bias, RefSaturation saturation_mode, bool nan_code)
 {
     using R = Ref<T>;
     using word_t = typename R::word_t;
@@ -1354,7 +1375,7 @@ CUDA_HOST_DEVICE_INLINE T cast_superfp_absolute_down(T origin_float, int man_bit
 
 template <class T>
 CUDA_HOST_DEVICE_INLINE T cast_superfp_up(T origin_float, int man_bits, int exp_bits, int normal_binades, int bias,
-                                          bool is_signed, SaturationMode saturation_mode)
+                                          bool is_signed, RefSaturation saturation_mode)
 {
     using R = Ref<T>;
     if (origin_float < T(0) && !is_signed)
@@ -1386,7 +1407,7 @@ CUDA_HOST_DEVICE_INLINE T cast_superfp_up(T origin_float, int man_bits, int exp_
 
 template <class T>
 CUDA_HOST_DEVICE_INLINE T cast_superfp_down(T origin_float, int man_bits, int exp_bits, int normal_binades, int bias,
-                                            bool is_signed, SaturationMode saturation_mode)
+                                            bool is_signed, RefSaturation saturation_mode)
 {
     using R = Ref<T>;
     if (origin_float < T(0) && !is_signed)
@@ -1415,7 +1436,7 @@ CUDA_HOST_DEVICE_INLINE T cast_superfp_down(T origin_float, int man_bits, int ex
 
 template <class T>
 CUDA_HOST_DEVICE_INLINE T cast_superfp_zero(T origin_float, int man_bits, int exp_bits, int normal_binades, int bias,
-                                            bool is_signed, SaturationMode saturation_mode)
+                                            bool is_signed, RefSaturation saturation_mode)
 {
     if (origin_float >= T(0))
         return cast_superfp_down(origin_float, man_bits, exp_bits, normal_binades, bias, is_signed, saturation_mode);
@@ -1434,7 +1455,7 @@ CUDA_HOST_DEVICE_INLINE T cast_superfp_zero(T origin_float, int man_bits, int ex
 template <class T>
 CUDA_HOST_DEVICE_INLINE T cast_superfp_stochastic(T origin_float, typename Ref<T>::word_t rand_prob, int spec,
                                                   int man_bits, int exp_bits, int normal_binades, int bias,
-                                                  bool is_signed, SaturationMode saturation_mode)
+                                                  bool is_signed, RefSaturation saturation_mode)
 {
     using R = Ref<T>;
     using word_t = typename R::word_t;

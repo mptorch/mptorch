@@ -25,6 +25,7 @@ import mptorch
 from mptorch.quant import binaryK_quantize
 from tests.markers import available_devices, float64_devices
 from tests.quant import bits_to_float, float_to_bits
+from tests.saturation_pairs import SATURATION_PAIRS
 
 
 @pytest.mark.parametrize("device", available_devices)
@@ -252,14 +253,14 @@ def test_binaryK_stochastic(device, K, dtype, signedness):
 @pytest.mark.parametrize("device", available_devices)
 @pytest.mark.parametrize("K, P", [(8, 4), (8, 3), (6, 3), (24, 8)])
 @pytest.mark.parametrize("rounding_mode", list(mptorch.number.RoundMode))
-@pytest.mark.parametrize("saturation_mode", list(mptorch.number.SaturationMode))
+@pytest.mark.parametrize("saturation_mode,domain", SATURATION_PAIRS)
 @pytest.mark.parametrize("is_signed", [True, False])
-def test_binaryK_nonfinite_inputs(device, K, P, rounding_mode, saturation_mode, is_signed):
+def test_binaryK_nonfinite_inputs(device, K, P, rounding_mode, saturation_mode, domain, is_signed):
     """NaN always passes through; an infinity does too, except under SatFinite.
 
-    SatFinite's contract, in either domain (SAT_FINITE, SAT_FINITE_EXTENDED), is
-    that every value it returns is finite, so there an infinity saturates to
-    exactly what an overflowing finite input does.
+    SatFinite's contract, in either domain, is that every value it returns is
+    finite, so there an infinity saturates to exactly what an overflowing
+    finite input does.
     The formats sit on both sides of the gate that admits the float-arithmetic
     fast path of mptorch/csrc/common/cast_binaryK.h, so both the float and the
     integer bodies are under test.
@@ -274,12 +275,13 @@ def test_binaryK_nonfinite_inputs(device, K, P, rounding_mode, saturation_mode, 
         rounding_mode=rounding_mode,
         is_signed=is_signed,
         saturation_mode=saturation_mode,
+        domain=domain,
     )
     assert torch.isnan(q[2])
     if not is_signed:
         assert q[1] == 0.0 and q[4] == 0.0
     sat = mptorch.number.SaturationMode
-    if saturation_mode in (sat.SAT_FINITE, sat.SAT_FINITE_EXTENDED):
+    if saturation_mode is sat.SAT_FINITE:
         assert torch.isfinite(q[[0, 1, 3, 4]]).all()
         assert q[0] == q[3] and q[1] == q[4]
         assert q[0] > 0

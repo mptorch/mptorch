@@ -26,9 +26,10 @@ from typing import Any
 import pytest
 import torch
 
-from mptorch.number import RoundMode, SaturationMode, SuperFP
+from mptorch.number import Domain, RoundMode, SaturationMode, SuperFP
 from mptorch.quant import superfp_quantize
 from tests.markers import available_devices, float64_devices
+from tests.saturation_pairs import SATURATION_PAIRS
 
 # The reference format: 1 sign bit, 3 exponent bits, 2 mantissa bits, 4 normal
 # binades, bias 7. Exponent fields 4 .. 7 are the normal binades, exponents -3
@@ -57,6 +58,7 @@ def _quantize(
     is_signed=True,
     saturation_mode=SaturationMode.SAT_FINITE,
     cfg=CFG,
+    domain=None,
 ):
     """One value through ``superfp_quantize`` in the format ``cfg``, as a
     Python float. SAT_FINITE is the default so the whole top binade is in
@@ -67,6 +69,7 @@ def _quantize(
         is_signed=is_signed,
         rounding_mode=mode,
         saturation_mode=saturation_mode,
+        domain=domain,
         **cfg,
     ).item()
 
@@ -101,20 +104,17 @@ def test_nan_passthrough(device, mode):
 
 @pytest.mark.parametrize("device", available_devices)
 @pytest.mark.parametrize("mode", ALL_MODES)
-@pytest.mark.parametrize(
-    "saturation_mode",
-    list(SaturationMode),
-)
-def test_inf_handling(device, mode, saturation_mode):
-    """An infinity is kept under SAT_NONE and SAT_PROPAGATE; under SatFinite
-    (SAT_FINITE, SAT_FINITE_EXTENDED), which promises a finite result for
-    every input, it saturates to the same value an overflowing finite input
-    does."""
+@pytest.mark.parametrize("saturation_mode,domain", SATURATION_PAIRS)
+def test_inf_handling(device, mode, saturation_mode, domain):
+    """An infinity is kept under SAT_NONE and SAT_PROPAGATE; under SatFinite,
+    in either domain, which promises a finite result for every input, it
+    saturates to the same value an overflowing finite input does."""
     for sign in (1.0, -1.0):
         inf = sign * float("inf")
-        out = _quantize(inf, mode, device, saturation_mode=saturation_mode)
-        if saturation_mode in (SaturationMode.SAT_FINITE, SaturationMode.SAT_FINITE_EXTENDED):
-            huge = _quantize(sign * 3.0e38, mode, device, saturation_mode=saturation_mode)
+        kw = dict(saturation_mode=saturation_mode, domain=domain)
+        out = _quantize(inf, mode, device, **kw)
+        if saturation_mode is SaturationMode.SAT_FINITE:
+            huge = _quantize(sign * 3.0e38, mode, device, **kw)
             assert math.isfinite(out)
             assert out == huge
         else:
@@ -330,60 +330,77 @@ def test_ro_supernormal_index_past_int(device, man_bits, exp_bits, bias, dtype):
 # SAT_NONE the top code of the reference format, 31 (011111), is +Inf, so the
 # largest finite value is 1.5 (code 30); SAT_FINITE keeps the whole top binade
 # and its largest finite value is 1.75 (code 31).
+def _sat_none_overflow(mode, negative: bool) -> bool:
+    """Whether SAT_NONE sends an overflow to infinity under ``mode``: always,
+    except where the value was rounded toward zero (RZ; RD above zero, RU below
+    it), which gives the largest finite value (P3109's interim report v4.1,
+    section 4.7.5)."""
+    toward_zero = (RoundMode.RZ, RoundMode.RU if negative else RoundMode.RD)
+    return mode not in toward_zero
+
+
 @pytest.mark.parametrize("device", available_devices)
 @pytest.mark.parametrize("mode", ALL_MODES)
 def test_saturation_mode_differentiation(device, mode):
     """The largest finite value and the fate of an overflow differ between
-    SAT_FINITE and SAT_NONE, whichever the rounding mode."""
+    SAT_FINITE and SAT_NONE, in every rounding mode: SAT_NONE's overflow is an
+    infinity unless the rounding went toward zero."""
+    none = SaturationMode.SAT_NONE
+    above = math.inf if _sat_none_overflow(mode, negative=False) else 1.5
+    below = -math.inf if _sat_none_overflow(mode, negative=True) else -1.5
     assert _quantize(1.5, mode, device, saturation_mode=SaturationMode.SAT_FINITE) == 1.5
-    assert _quantize(1.5, mode, device, saturation_mode=SaturationMode.SAT_NONE) == 1.5
+    assert _quantize(1.5, mode, device, saturation_mode=none) == 1.5
 
     assert _quantize(1.75, mode, device, saturation_mode=SaturationMode.SAT_FINITE) == 1.75
-    assert _quantize(1.75, mode, device, saturation_mode=SaturationMode.SAT_NONE) == float("inf")
+    assert _quantize(1.75, mode, device, saturation_mode=none) == above
 
     assert _quantize(2.0, mode, device, saturation_mode=SaturationMode.SAT_FINITE) == 1.75
-    assert _quantize(2.0, mode, device, saturation_mode=SaturationMode.SAT_NONE) == float("inf")
+    assert _quantize(2.0, mode, device, saturation_mode=none) == above
 
     assert _quantize(-5.0, mode, device, saturation_mode=SaturationMode.SAT_FINITE) == -1.75
-    assert _quantize(-5.0, mode, device, saturation_mode=SaturationMode.SAT_NONE) == float("-inf")
+    assert _quantize(-5.0, mode, device, saturation_mode=none) == below
 
 
 # The same boundary where the reserved code is a large part of the top binade.
-# Outside SAT_FINITE (the finite domain) the top binade's last code is +Inf,
-# SAT_FINITE_EXTENDED included, so with man_bits = 0
-# (one code per binade) the largest finite value is a binade down and with
-# man_bits = 1 it is the binade's first code; SAT_FINITE keeps the whole
-# binade. `above` is the first code past `largest`, which has to saturate like
-# any other overflow, as does 3e38, which the rounding carries into float32's
-# infinity exponent. exp_bits 4 and bias 7 put the top binade at 2**8;
-# normal_binades 8 keeps every value here in the normal region.
+# In the extended domain the top binade's last code is +Inf, SAT_FINITE there
+# included, so with man_bits = 0 (one code per binade) the largest finite
+# value is a binade down and with man_bits = 1 it is the binade's first code;
+# the finite domain keeps the whole binade. `above` is the first code past
+# `largest`, which has to saturate like any other overflow, as does 3e38,
+# which the rounding carries into float32's infinity exponent. exp_bits 4 and
+# bias 7 put the top binade at 2**8; normal_binades 8 keeps every value here in
+# the normal region.
 TOP_CASES = [
-    # (man_bits, saturation_mode, largest, above)
-    (0, SaturationMode.SAT_NONE, 2.0**7, 2.0**8),
-    (0, SaturationMode.SAT_PROPAGATE, 2.0**7, 2.0**8),
-    (0, SaturationMode.SAT_FINITE, 2.0**8, 2.0**9),
-    (1, SaturationMode.SAT_NONE, 2.0**8, 1.5 * 2.0**8),
-    (1, SaturationMode.SAT_PROPAGATE, 2.0**8, 1.5 * 2.0**8),
-    (1, SaturationMode.SAT_FINITE, 1.5 * 2.0**8, 2.0**9),
-    (0, SaturationMode.SAT_FINITE_EXTENDED, 2.0**7, 2.0**8),
-    (1, SaturationMode.SAT_FINITE_EXTENDED, 2.0**8, 1.5 * 2.0**8),
-    (3, SaturationMode.SAT_PROPAGATE, 1.75 * 2.0**8, 1.875 * 2.0**8),
+    # (man_bits, saturation_mode, domain, largest, above)
+    (0, SaturationMode.SAT_NONE, None, 2.0**7, 2.0**8),
+    (0, SaturationMode.SAT_PROPAGATE, None, 2.0**7, 2.0**8),
+    (0, SaturationMode.SAT_FINITE, None, 2.0**8, 2.0**9),
+    (1, SaturationMode.SAT_NONE, None, 2.0**8, 1.5 * 2.0**8),
+    (1, SaturationMode.SAT_PROPAGATE, None, 2.0**8, 1.5 * 2.0**8),
+    (1, SaturationMode.SAT_FINITE, None, 1.5 * 2.0**8, 2.0**9),
+    (0, SaturationMode.SAT_FINITE, Domain.EXTENDED, 2.0**7, 2.0**8),
+    (1, SaturationMode.SAT_FINITE, Domain.EXTENDED, 2.0**8, 1.5 * 2.0**8),
+    (1, SaturationMode.SAT_PROPAGATE, Domain.FINITE, 1.5 * 2.0**8, 2.0**9),
+    (3, SaturationMode.SAT_PROPAGATE, None, 1.75 * 2.0**8, 1.875 * 2.0**8),
 ]
 
 
 @pytest.mark.parametrize("device", available_devices)
 @pytest.mark.parametrize("mode", ALL_MODES)
-@pytest.mark.parametrize("man_bits,saturation_mode,largest,above", TOP_CASES)
-def test_top_of_range(device, mode, man_bits, saturation_mode, largest, above):
+@pytest.mark.parametrize("man_bits,saturation_mode,domain,largest,above", TOP_CASES)
+def test_top_of_range(device, mode, man_bits, saturation_mode, domain, largest, above):
     """`largest` is kept and everything above it saturates, to the mode's
-    value, with the sign, in every rounding mode."""
+    value, with the sign, in every rounding mode: under SAT_NONE an infinity
+    unless the rounding went toward zero."""
     cfg = {"man_bits": man_bits, "exp_bits": 4, "normal_binades": 8, "bias": 7}
-    kw = dict(saturation_mode=saturation_mode, cfg=cfg)
-    saturated = math.inf if saturation_mode is SaturationMode.SAT_NONE else largest
+    kw = dict(saturation_mode=saturation_mode, cfg=cfg, domain=domain)
+    none = saturation_mode is SaturationMode.SAT_NONE
+    above_top = math.inf if none and _sat_none_overflow(mode, negative=False) else largest
+    below_bottom = math.inf if none and _sat_none_overflow(mode, negative=True) else largest
     assert _quantize(largest, mode, device, **kw) == largest
     for x in (above, 3.0e38):
-        assert _quantize(x, mode, device, **kw) == saturated, x
-        assert _quantize(-x, mode, device, **kw) == -saturated, -x
+        assert _quantize(x, mode, device, **kw) == above_top, x
+        assert _quantize(-x, mode, device, **kw) == -below_bottom, -x
 
 
 # ---------------------------------------------------------------------------
@@ -552,7 +569,8 @@ def test_the_code_points_are_p3109s(device, is_signed, saturation):
     format's NaN takes the code that would hold -0.0 and an unsigned format's
     takes the top code. Every value decoded from the codes is a fixed point of
     every deterministic mode, the casts return no other value, and the value
-    of the first reserved code overflows."""
+    of the first reserved code overflows (onto the largest value where
+    SAT_NONE rounds toward zero)."""
     values, first_reserved = _cfg_code_points(is_signed, saturation)
     fmt = SuperFP(**CFG, is_signed=is_signed, saturation=saturation)
     assert fmt.max_finite == max(values)
@@ -568,9 +586,10 @@ def test_the_code_points_are_p3109s(device, is_signed, saturation):
     dense = torch.cat(
         [torch.zeros(1), torch.exp2(torch.linspace(-21.0, 1.0, 100_001)), torch.tensor([1e30])]
     ).to(device)
-    overflow = math.inf if saturation is SaturationMode.SAT_NONE else max(values)
-    allowed = set(values) | {overflow}
+    none = saturation is SaturationMode.SAT_NONE
+    allowed = set(values) | ({math.inf} if none else set())
     for mode in ALL_MODES:
+        overflow = math.inf if none and _sat_none_overflow(mode, negative=False) else max(values)
         assert torch.equal(quantize(exact, mode), exact), mode
         assert set(quantize(dense, mode).tolist()) <= allowed, mode
         assert quantize(torch.tensor([first_reserved], device=device), mode).item() == overflow

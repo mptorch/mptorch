@@ -38,9 +38,8 @@ class BinaryK(FloatFormat):
     whether it is signed, and its domain. It names the format
     ``Binary<K>p<P><s|u><e|f>`` after them, and they are this class's ``K``,
     ``P``, ``is_signed`` and ``domain``. ``BinaryK(8, 4)`` is
-    ``Binary8p4se``, and
-    ``BinaryK(8, 4, domain=Domain.FINITE, saturation=SaturationMode.SAT_FINITE)``
-    is ``Binary8p4sf``. Since the finite domain allows only ``SAT_FINITE``,
+    ``Binary8p4se``, and ``BinaryK(8, 4, domain=Domain.FINITE)`` is
+    ``Binary8p4sf``. ``SAT_FINITE``'s default domain is the finite one, so
     ``saturation=SaturationMode.SAT_FINITE`` alone also selects it.
 
     Three of P3109's conventions are worth knowing:
@@ -79,11 +78,11 @@ class BinaryK(FloatFormat):
         prng_bits: Random bits drawn by stochastic rounding modes
             (:attr:`RoundMode.SR`, ``SR_B``, ``SR_C``); ignored by
             deterministic modes. Defaults to ``0``.
-        saturation: Overflow behavior and domain. Defaults to
+        saturation: Overflow behavior. Defaults to
             ``SaturationMode.SAT_NONE``.
-        domain: Whether the format has infinities. ``Domain.FINITE`` allows
-            only ``SAT_FINITE``, and ``Domain.EXTENDED`` with ``SAT_FINITE``
-            is stored as ``SaturationMode.SAT_FINITE_EXTENDED``. Defaults to
+        domain: Whether the format has infinities. In the finite domain
+            ``SAT_PROPAGATE`` is stored as ``SAT_FINITE``, which P3109 makes
+            it there, and ``SAT_NONE`` raises (not implemented). Defaults to
             ``None`` (inferred from ``saturation``: finite for ``SAT_FINITE``,
             extended otherwise).
         subnormals: Subnormal handling below the smallest normal number. Modes
@@ -92,7 +91,7 @@ class BinaryK(FloatFormat):
 
     Raises:
         ValueError: If ``P`` is outside ``1 .. K``, if ``Domain.FINITE`` is
-            paired with a saturation mode other than ``SAT_FINITE``, or if
+            paired with ``SAT_NONE``, or if
             neither carrier can simulate the format. Unsimulable cases include
             ``P > 53``, ``P - 1 + prng_bits > 52``, an exponent field wider
             than 30 bits, exponent bounds outside ``[-2**30, 2**30]``,
@@ -147,6 +146,7 @@ class BinaryK(FloatFormat):
             self.prng_bits,
             carrier=torch.float64,
             warn=False,
+            domain=self.domain,
         )
 
     @property
@@ -175,7 +175,7 @@ class BinaryK(FloatFormat):
         """
         assert self.bias is not None  # set by __post_init__
         # the codes P3109 reserves for infinity and NaN, counted as in `_binaryK_extent`
-        reserved = (self.saturation is not SaturationMode.SAT_FINITE) + (not self.is_signed)
+        reserved = (self.domain is Domain.EXTENDED) + (not self.is_signed)
         exp_bits = self.K - self.P + (not self.is_signed)
         return _largest_finite(exp_bits, self.man_bits, self.bias, reserved)
 
@@ -192,6 +192,7 @@ def check_binaryK(
     carrier: torch.dtype = torch.float32,
     warn: bool = True,
     stacklevel: int = 3,
+    domain: Domain | None = None,
 ) -> None:
     """Check whether a carrier can hold a binaryK format.
 
@@ -208,7 +209,7 @@ def check_binaryK(
         P: Bits of precision, including the implicit leading bit.
         bias: Resolved exponent bias (never ``None``).
         is_signed: Whether the format has a sign bit. Defaults to ``True``.
-        saturation: Overflow behavior and domain. Defaults to
+        saturation: Overflow behavior. Defaults to
             ``SaturationMode.SAT_NONE``.
         subnormals: Subnormal handling below the smallest normal. Defaults to
             ``SubnormalsMode.SUBNORMALS``.
@@ -220,6 +221,8 @@ def check_binaryK(
             to ``True``.
         stacklevel: Stack level passed to ``warnings.warn`` so warnings point
             to caller code. Defaults to ``3``.
+        domain: Whether the format has infinities, as :class:`~mptorch.BinaryK`
+            takes it. Defaults to ``None`` (the saturation mode's default).
 
     Raises:
         ValueError: If the format cannot work in ``carrier``: invalid ``P``,
@@ -228,8 +231,9 @@ def check_binaryK(
             bounds outside ``[-2**30, 2**30]``, negative ``prng_bits``, or no
             finite normal representable in ``carrier``.
     """
+    saturation, resolved = _resolve_domain(saturation, domain, "check_binaryK")
     error, warning = _binaryK_findings(
-        K, P, bias, is_signed, saturation, subnormals, prng_bits, carrier
+        K, P, bias, is_signed, saturation, resolved, subnormals, prng_bits, carrier
     )
     if error is not None:
         raise ValueError(error)
@@ -247,6 +251,7 @@ def check_binaryK_carrier(
     prng_bits: int = 0,
     *,
     carrier: torch.dtype,
+    domain: Domain | None = None,
 ) -> None:
     """:func:`check_binaryK` variant called inside quantizers and GEMMs.
 
@@ -259,8 +264,11 @@ def check_binaryK_carrier(
     Raises:
         ValueError: Under the same conditions as :func:`check_binaryK`.
     """
+    saturation, resolved = _resolve_domain(saturation, domain, "check_binaryK_carrier")
     _report_per_call(
-        *_binaryK_findings(K, P, bias, is_signed, saturation, subnormals, prng_bits, carrier)
+        *_binaryK_findings(
+            K, P, bias, is_signed, saturation, resolved, subnormals, prng_bits, carrier
+        )
     )
 
 
@@ -274,6 +282,7 @@ def check_binaryK_storage(
     *,
     storage: torch.dtype,
     elementwise: bool = False,
+    domain: Domain | None = None,
 ) -> None:
     """Check whether a narrower storage dtype can hold a binaryK format's results.
 
@@ -298,22 +307,52 @@ def check_binaryK_storage(
         P: Bits of precision, including the implicit leading bit.
         bias: Resolved exponent bias.
         is_signed: Whether the format has a sign bit. Defaults to ``True``.
-        saturation: Overflow behavior and domain. Defaults to
+        saturation: Overflow behavior. Defaults to
             ``SaturationMode.SAT_NONE``.
         subnormals: Subnormal handling below the smallest normal. Defaults to
             ``SubnormalsMode.SUBNORMALS``.
         storage: Output tensor dtype to check against.
         elementwise: ``True`` for elementwise quantizers, ``False`` for GEMMs.
             Defaults to ``False``.
+        domain: Whether the format has infinities, as :class:`~mptorch.BinaryK`
+            takes it. Defaults to ``None`` (the saturation mode's default).
 
     Raises:
         ValueError: If ``storage`` cannot hold any nonzero value of the
             format, or (for ``elementwise=False``) if the format has more
             precision than ``storage``.
     """
+    saturation, resolved = _resolve_domain(saturation, domain, "check_binaryK_storage")
+    _check_binaryK_storage(
+        K,
+        P,
+        bias,
+        is_signed,
+        saturation,
+        resolved,
+        subnormals,
+        storage=storage,
+        elementwise=elementwise,
+    )
+
+
+def _check_binaryK_storage(
+    K: int,
+    P: int,
+    bias: int,
+    is_signed: bool,
+    saturation: SaturationMode,
+    domain: Domain,
+    subnormals: SubnormalsMode,
+    *,
+    storage: torch.dtype,
+    elementwise: bool = False,
+) -> None:
+    """:func:`check_binaryK_storage` on a resolved domain, with the format's
+    fields in the order the ops' format tuples hold them."""
     _report_per_call(
         *_binaryK_storage_findings(
-            K, P, bias, is_signed, saturation, subnormals, storage, elementwise
+            K, P, bias, is_signed, saturation, domain, subnormals, storage, elementwise
         )
     )
 
@@ -366,7 +405,7 @@ def _binaryK_extent(
     exp_bits: int,
     bias: int,
     is_signed: bool,
-    saturation: SaturationMode,
+    domain: Domain,
     subnormals: SubnormalsMode,
     carrier: _Carrier,
 ) -> _Extent:
@@ -377,9 +416,9 @@ def _binaryK_extent(
     smallest gap between values, and the lowest smallest value that the
     carrier's cast handles correctly all depend on the subnormals mode.
     """
-    # the codes P3109 reserves: +infinity outside the finite domain, and, in
-    # an unsigned format, the NaN above it (`make_binaryK_params`)
-    reserved = (saturation is not SaturationMode.SAT_FINITE) + (0 if is_signed else 1)
+    # the codes P3109 reserves: +infinity in the extended domain, and, in an
+    # unsigned format, the NaN above it (`make_binaryK_params`)
+    reserved = (domain is Domain.EXTENDED) + (0 if is_signed else 1)
     top_field, top_exp, top_code = _top_of_range(exp_bits, man_bits, bias, reserved, carrier)
     min_exp = 1 - bias  # the smallest normal's exponent
     if subnormals is SubnormalsMode.SUBNORMALS:
@@ -489,6 +528,7 @@ def _binaryK_findings(
     bias: int,
     is_signed: bool,
     saturation: SaturationMode,
+    domain: Domain,
     subnormals: SubnormalsMode,
     prng_bits: int,
     carrier: torch.dtype,
@@ -497,7 +537,9 @@ def _binaryK_findings(
 
     It takes the format's parameters as plain values, not a :class:`BinaryK`,
     and caches its result on all of them. The widths are checked first,
-    because computing the range shifts by the exponent width.
+    because computing the range shifts by the exponent width. ``saturation``
+    does not change a finding (the domain sets the range); it is taken so
+    that one format tuple serves this and the storage check.
     """
     man_bits = P - 1
     exp_bits = K - P if is_signed else K - P + 1
@@ -511,7 +553,7 @@ def _binaryK_findings(
         )
         if error is not None:
             return error, None
-        ext = _binaryK_extent(label, man_bits, exp_bits, bias, is_signed, saturation, subnormals, c)
+        ext = _binaryK_extent(label, man_bits, exp_bits, bias, is_signed, domain, subnormals, c)
         return _range_findings(ext, c)
 
     return _pointing_wider(find, carrier)
@@ -524,6 +566,7 @@ def _binaryK_storage_findings(
     bias: int,
     is_signed: bool,
     saturation: SaturationMode,
+    domain: Domain,
     subnormals: SubnormalsMode,
     storage: torch.dtype,
     elementwise: bool,
@@ -547,9 +590,7 @@ def _binaryK_storage_findings(
         # the carrier check reports this, and it runs before any call gets
         # here; the range of such a format cannot be computed
         return None, None
-    ext = _binaryK_extent(
-        label, man_bits, exp_bits, bias, is_signed, saturation, subnormals, _BINARY64
-    )
+    ext = _binaryK_extent(label, man_bits, exp_bits, bias, is_signed, domain, subnormals, _BINARY64)
     if ext.top_field < 1 or ext.top_exp < _BINARY64.min_normal_exp:
         return None, None  # likewise: no finite normal value, which the carrier check reports
     return _storage_findings(ext, storage, elementwise, saturation)

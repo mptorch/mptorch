@@ -13,6 +13,6 @@ namespace mptorch::pointwise_cuda
       constexpr RoundMode RM = decltype(mode)::value;
       run<scalar_t, RM>(l, mptorch::pointwise::make_superfp_round<carrier_t<scalar_t>, RM>(
                                f.man_bits, f.exp_bits, f.normal_binades, f.bias, f.is_signed,
-                               f.spec, f.saturation)); });
+                               f.spec, f.saturation, f.domain)); });
   }
 } // namespace mptorch::pointwise_cuda

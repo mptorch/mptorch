@@ -638,14 +638,10 @@ namespace mptorch::gemm
   {
     BinaryKSplitArgs args;
     args.mul = binaryK_widths(mul_K, mul_P, mul_bias, mul_is_signed);
-    args.mul_c = BinaryKCommon{mul_is_signed, static_cast<SaturationMode>(narrow_to_int(mul_saturation_mode)),
-                               static_cast<SubnormalsMode>(narrow_to_int(mul_subnormals_mode)),
-                               narrow_to_int(mul_prng_bits)};
+    args.mul_c = binaryK_common(mul_is_signed, mul_saturation_mode, mul_subnormals_mode, mul_prng_bits);
     args.accumulate_quant = accumulate_quant;
     args.acc = binaryK_widths(acc_K, acc_P, acc_bias, acc_is_signed);
-    args.acc_c = BinaryKCommon{acc_is_signed, static_cast<SaturationMode>(narrow_to_int(acc_saturation_mode)),
-                               static_cast<SubnormalsMode>(narrow_to_int(acc_subnormals_mode)),
-                               narrow_to_int(acc_prng_bits)};
+    args.acc_c = binaryK_common(acc_is_signed, acc_saturation_mode, acc_subnormals_mode, acc_prng_bits);
     return args;
   }
 
@@ -664,13 +660,9 @@ namespace mptorch::gemm
                            static_cast<int64_t>(acc_bias.size())});
     BinaryKSplitMixedArgs args;
     args.n_fmt = static_cast<int>(n);
-    args.mul_c = BinaryKCommon{mul_is_signed, static_cast<SaturationMode>(narrow_to_int(mul_saturation_mode)),
-                               static_cast<SubnormalsMode>(narrow_to_int(mul_subnormals_mode)),
-                               narrow_to_int(mul_prng_bits)};
+    args.mul_c = binaryK_common(mul_is_signed, mul_saturation_mode, mul_subnormals_mode, mul_prng_bits);
     args.accumulate_quant = accumulate_quant;
-    args.acc_c = BinaryKCommon{acc_is_signed, static_cast<SaturationMode>(narrow_to_int(acc_saturation_mode)),
-                               static_cast<SubnormalsMode>(narrow_to_int(acc_subnormals_mode)),
-                               narrow_to_int(acc_prng_bits)};
+    args.acc_c = binaryK_common(acc_is_signed, acc_saturation_mode, acc_subnormals_mode, acc_prng_bits);
     for (int64_t i = 0; i < n; ++i)
     {
       args.mul[i] = binaryK_widths(mul_K[i], mul_P[i], mul_bias[i], mul_is_signed);
@@ -686,9 +678,7 @@ namespace mptorch::gemm
     BinaryKFusedArgs args;
     args.fma_quant = fma_quant;
     args.fma = binaryK_widths(fma_K, fma_P, fma_bias, fma_is_signed);
-    args.fma_c = BinaryKCommon{fma_is_signed, static_cast<SaturationMode>(narrow_to_int(fma_saturation_mode)),
-                               static_cast<SubnormalsMode>(narrow_to_int(fma_subnormals_mode)),
-                               narrow_to_int(fma_prng_bits)};
+    args.fma_c = binaryK_common(fma_is_signed, fma_saturation_mode, fma_subnormals_mode, fma_prng_bits);
     return args;
   }
 
@@ -703,9 +693,7 @@ namespace mptorch::gemm
                            static_cast<int64_t>(fma_bias.size())});
     BinaryKFusedMixedArgs args;
     args.n_fmt = static_cast<int>(n);
-    args.fma_c = BinaryKCommon{fma_is_signed, static_cast<SaturationMode>(narrow_to_int(fma_saturation_mode)),
-                               static_cast<SubnormalsMode>(narrow_to_int(fma_subnormals_mode)),
-                               narrow_to_int(fma_prng_bits)};
+    args.fma_c = binaryK_common(fma_is_signed, fma_saturation_mode, fma_subnormals_mode, fma_prng_bits);
     for (int64_t i = 0; i < n; ++i)
       args.fma[i] = binaryK_widths(fma_K[i], fma_P[i], fma_bias[i], fma_is_signed);
     return args;
@@ -720,12 +708,10 @@ namespace mptorch::gemm
   {
     SuperfpSplitArgs args;
     args.mul = superfp_widths(mul_man_bits, mul_exp_bits, mul_normal_binades, mul_bias);
-    args.mul_c = SuperfpCommon{mul_is_signed, static_cast<SaturationMode>(narrow_to_int(mul_saturation_mode)),
-                               narrow_to_int(mul_prng_bits)};
+    args.mul_c = superfp_common(mul_is_signed, mul_saturation_mode, mul_prng_bits);
     args.accumulate_quant = accumulate_quant;
     args.acc = superfp_widths(acc_man_bits, acc_exp_bits, acc_normal_binades, acc_bias);
-    args.acc_c = SuperfpCommon{acc_is_signed, static_cast<SaturationMode>(narrow_to_int(acc_saturation_mode)),
-                               narrow_to_int(acc_prng_bits)};
+    args.acc_c = superfp_common(acc_is_signed, acc_saturation_mode, acc_prng_bits);
     return args;
   }
 
@@ -748,11 +734,9 @@ namespace mptorch::gemm
                            static_cast<int64_t>(acc_bias.size())});
     SuperfpSplitMixedArgs args;
     args.n_fmt = static_cast<int>(n);
-    args.mul_c = SuperfpCommon{mul_is_signed, static_cast<SaturationMode>(narrow_to_int(mul_saturation_mode)),
-                               narrow_to_int(mul_prng_bits)};
+    args.mul_c = superfp_common(mul_is_signed, mul_saturation_mode, mul_prng_bits);
     args.accumulate_quant = accumulate_quant;
-    args.acc_c = SuperfpCommon{acc_is_signed, static_cast<SaturationMode>(narrow_to_int(acc_saturation_mode)),
-                               narrow_to_int(acc_prng_bits)};
+    args.acc_c = superfp_common(acc_is_signed, acc_saturation_mode, acc_prng_bits);
     for (int64_t i = 0; i < n; ++i)
     {
       args.mul[i] = superfp_widths(mul_man_bits[i], mul_exp_bits[i], mul_normal_binades[i],
@@ -770,8 +754,7 @@ namespace mptorch::gemm
     SuperfpFusedArgs args;
     args.fma_quant = fma_quant;
     args.fma = superfp_widths(fma_man_bits, fma_exp_bits, fma_normal_binades, fma_bias);
-    args.fma_c = SuperfpCommon{fma_is_signed, static_cast<SaturationMode>(narrow_to_int(fma_saturation_mode)),
-                               narrow_to_int(fma_prng_bits)};
+    args.fma_c = superfp_common(fma_is_signed, fma_saturation_mode, fma_prng_bits);
     return args;
   }
 
@@ -787,8 +770,7 @@ namespace mptorch::gemm
                            static_cast<int64_t>(fma_bias.size())});
     SuperfpFusedMixedArgs args;
     args.n_fmt = static_cast<int>(n);
-    args.fma_c = SuperfpCommon{fma_is_signed, static_cast<SaturationMode>(narrow_to_int(fma_saturation_mode)),
-                               narrow_to_int(fma_prng_bits)};
+    args.fma_c = superfp_common(fma_is_signed, fma_saturation_mode, fma_prng_bits);
     for (int64_t i = 0; i < n; ++i)
       args.fma[i] = superfp_widths(fma_man_bits[i], fma_exp_bits[i], fma_normal_binades[i],
                                    fma_bias[i]);
@@ -806,9 +788,7 @@ namespace mptorch::gemm
     tail.block_size = block_size;
     tail.outer_quant = outer_quant;
     tail.outer = binaryK_widths(outer_K, outer_P, outer_bias, outer_is_signed);
-    tail.outer_c = BinaryKCommon{outer_is_signed, static_cast<SaturationMode>(narrow_to_int(outer_saturation_mode)),
-                                 static_cast<SubnormalsMode>(narrow_to_int(outer_subnormals_mode)),
-                                 narrow_to_int(outer_prng_bits)};
+    tail.outer_c = binaryK_common(outer_is_signed, outer_saturation_mode, outer_subnormals_mode, outer_prng_bits);
     return tail;
   }
 
@@ -823,8 +803,7 @@ namespace mptorch::gemm
     tail.block_size = block_size;
     tail.outer_quant = outer_quant;
     tail.outer = superfp_widths(outer_man_bits, outer_exp_bits, outer_normal_binades, outer_bias);
-    tail.outer_c = SuperfpCommon{outer_is_signed, static_cast<SaturationMode>(narrow_to_int(outer_saturation_mode)),
-                                 narrow_to_int(outer_prng_bits)};
+    tail.outer_c = superfp_common(outer_is_signed, outer_saturation_mode, outer_prng_bits);
     return tail;
   }
 

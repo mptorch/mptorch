@@ -149,7 +149,8 @@ namespace
     const RoundMode rm = canonical(round_mode, prng_bits, name);
     return BinaryK{{static_cast<int>(K), static_cast<int>(P), static_cast<int>(bias),
                     static_cast<int>(prng_bits), is_signed,
-                    static_cast<SaturationMode>(saturation_mode),
+                    saturation_of(static_cast<int>(saturation_mode)),
+                    domain_of(static_cast<int>(saturation_mode)),
                     static_cast<SubnormalsMode>(subnormals_mode)},
                    rm};
   }
@@ -171,7 +172,8 @@ namespace
     return Superfp{{static_cast<int>(man_bits), static_cast<int>(exp_bits),
                     static_cast<int>(normal_binades), static_cast<int>(bias),
                     static_cast<int>(prng_bits), is_signed,
-                    static_cast<SaturationMode>(saturation_mode)},
+                    saturation_of(static_cast<int>(saturation_mode)),
+                    domain_of(static_cast<int>(saturation_mode))},
                    rm};
   }
 

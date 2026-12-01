@@ -16,9 +16,10 @@ both routes.
 import pytest
 import torch
 
-from mptorch.number import RoundMode, SaturationMode
+from mptorch.number import RoundMode
 from mptorch.quant import superfp_matmul, superfp_matmul_mixed
 from tests.markers import available_devices
+from tests.saturation_pairs import SATURATION_PAIRS, SATURATIONS
 
 # (man_bits, exp_bits, normal_binades, bias), with what each one is here for.
 SUPERFP_FORMATS = [
@@ -33,12 +34,7 @@ SUPERFP_FORMATS = [
     (0, 4, 2, 7),  # man_bits == 0: fast path off, integer path only
 ]
 
-SATURATION_MODES = [
-    SaturationMode.SAT_NONE,
-    SaturationMode.SAT_FINITE,
-    SaturationMode.SAT_PROPAGATE,  # gates the fast path off
-    SaturationMode.SAT_FINITE_EXTENDED,
-]
+# SAT_PROPAGATE gates the fast path off: tests/saturation_pairs.py's four pairs
 
 ROUND_MODES = [
     RoundMode.RNE,  # the mode the fast path exists for
@@ -67,8 +63,8 @@ def _operands(device, M=24, K=40, N=18, scale=1.0):
 
 @pytest.mark.parametrize("device", available_devices)
 @pytest.mark.parametrize("fmt", SUPERFP_FORMATS)
-@pytest.mark.parametrize("saturation_mode", SATURATION_MODES)
-def test_mixed_matches_single_format_across_formats(device, fmt, saturation_mode):
+@pytest.mark.parametrize("saturation_mode,domain", SATURATION_PAIRS)
+def test_mixed_matches_single_format_across_formats(device, fmt, saturation_mode, domain):
     """A one-entry palette gives the single-format op's words for every format
     and saturation mode, on both sides of the fast-RNE gate."""
     man_bits, exp_bits, normal_binades, bias = fmt
@@ -84,6 +80,7 @@ def test_mixed_matches_single_format_across_formats(device, fmt, saturation_mode
         mul_normal_binades=normal_binades,
         mul_bias=bias,
         saturation_mode=saturation_mode,
+        domain=domain,
     )
     out_single = superfp_matmul(
         a,
@@ -93,6 +90,7 @@ def test_mixed_matches_single_format_across_formats(device, fmt, saturation_mode
         mul_normal_binades=normal_binades,
         mul_bias=bias,
         saturation_mode=saturation_mode,
+        domain=domain,
     )
     assert_bit_identical(out_mixed, out_single)
 
@@ -125,7 +123,7 @@ def test_mixed_matches_single_format_at_the_range_edges(device, scale):
     pushed out of the format's range in both directions."""
     a, b = _operands(device, scale=scale)
     prec_idx = torch.zeros(a.shape[0], b.shape[1], dtype=torch.int32, device=device)
-    for saturation_mode in SATURATION_MODES:
+    for saturation_mode, domain in SATURATIONS:
         out_mixed = superfp_matmul_mixed(
             a,
             b,
@@ -135,6 +133,7 @@ def test_mixed_matches_single_format_at_the_range_edges(device, scale):
             mul_normal_binades=1,
             mul_bias=7,
             saturation_mode=saturation_mode,
+            domain=domain,
         )
         out_single = superfp_matmul(
             a,
@@ -144,6 +143,7 @@ def test_mixed_matches_single_format_at_the_range_edges(device, scale):
             mul_normal_binades=1,
             mul_bias=7,
             saturation_mode=saturation_mode,
+            domain=domain,
         )
         # a scale that pushed every element to NaN would compare equal while
         # testing nothing

@@ -736,10 +736,12 @@ def _gemm_cases():
         "unused acc prng past int": _with(
             "custom_matmul_binaryK", accumulate_quant=False, acc_prng_bits=2**32 + 3
         ),
-        # Integers that name no SaturationMode (0 to 3) or SubnormalsMode (0 to
-        # 2), which the casts would run as one of them or as none; the one past
-        # int used to wrap to 1, SAT_PROPAGATE.
-        "mul saturation mode": _with("custom_matmul_binaryK", mul_saturation_mode=4),
+        # Integers that name no saturation code (0 to 2, 4 to 6: modes.h) or
+        # SubnormalsMode (0 to 2), which the casts would run as one of them or
+        # as none, and code 6, SatNone in the finite domain, not implemented;
+        # the one past int used to wrap to 1, SAT_PROPAGATE.
+        "mul saturation mode": _with("custom_matmul_binaryK", mul_saturation_mode=3),
+        "mul finite SatNone saturation mode": _with("custom_matmul_binaryK", mul_saturation_mode=6),
         "acc subnormals mode": _with("custom_matmul_binaryK", acc_subnormals_mode=-1),
         "acc saturation mode": _with("custom_matmul_superfp", acc_saturation_mode=7),
         "mul saturation mode past int": _with(
@@ -820,7 +822,7 @@ def _conv_cases():
         "mul exp width": _with("custom_conv_binaryK", mul_K=35),
         "mul bias": _with("custom_conv_binaryK", mul_bias=-(2**31 - 1)),
         "mul bias past int": _with("custom_conv_binaryK", mul_bias=2**40),
-        "mul saturation mode": _with("custom_conv_binaryK", mul_saturation_mode=4),
+        "mul saturation mode": _with("custom_conv_binaryK", mul_saturation_mode=3),
         # the fixed-point conv ops (call 0 of each is stochastic)
         "fixedpoint conv pass": _with("custom_conv_fixedpoint", conv_pass=3),
         "fixedpoint conv acc magnitude": _with("custom_conv_fixedpoint", acc_wl=60),
@@ -901,7 +903,7 @@ def _block_cases():
             acc_K=16,
             acc_P=11,
             acc_bias=15,
-            acc_saturation_mode=4,
+            acc_saturation_mode=3,
         ),
     }
 
@@ -931,7 +933,8 @@ def _other_cases():
         "superfp normal binades": _with("superfp_quant", normal_binades=0),
         "fixedpoint fl": _with("fixedpoint_quant", fl=2**31 - 1),
         "stochastic_cast bias": _with("_stochastic_cast", format=[8, 4, -(2**31 - 1), 3, 1, 2, 0]),
-        "binaryK saturation mode": _with("binaryK_quant", saturation_mode=4),
+        "binaryK saturation mode": _with("binaryK_quant", saturation_mode=3),
+        "binaryK finite SatNone saturation mode": _with("binaryK_quant", saturation_mode=6),
         "binaryK subnormals mode": _with("binaryK_quant", subnormals_mode=3),
         "superfp saturation mode": _with("superfp_quant", saturation_mode=-1),
         "stochastic_cast saturation mode": _with("_stochastic_cast", format=[8, 4, 7, 3, 1, 7, 0]),
@@ -987,6 +990,7 @@ _GEMM_IDS = [
     "palette bias past int", "mul mantissa past int", "mul exp past int",
     "acc normal binades past int", "outer bias past int", "cross bias past int",
     "mul prng past int", "unused acc prng past int", "mul saturation mode",
+    "mul finite SatNone saturation mode",
     "acc subnormals mode", "acc saturation mode", "mul saturation mode past int",
     "fused palette saturation mode", "outer subnormals mode", "cross subnormals mode",
     "fixedpoint mul width", "fixedpoint mul fl", "fixedpoint mul prng",
@@ -1020,9 +1024,9 @@ _OTHER_IDS = [
     "fixedpoint prng", "stochastic_cast prng", "binaryK exp width", "superfp exp width",
     "fixedpoint magnitude width", "stochastic_cast exp width", "binaryK bias", "superfp bias",
     "superfp normal binades", "fixedpoint fl", "stochastic_cast bias", "binaryK saturation mode",
-    "binaryK subnormals mode", "superfp saturation mode", "stochastic_cast saturation mode",
-    "stochastic_cast subnormals mode", "binaryK K past int64", "binaryK round mode int",
-    "superfp round mode int", "fixedpoint round mode int", "pointwise op",
+    "binaryK finite SatNone saturation mode", "binaryK subnormals mode", "superfp saturation mode",
+    "stochastic_cast saturation mode", "stochastic_cast subnormals mode", "binaryK K past int64",
+    "binaryK round mode int", "superfp round mode int", "fixedpoint round mode int", "pointwise op",
     "pointwise carrier rounding", "pointwise operands", "pointwise dtype", "pointwise broadcast",
     "pointwise number", "pointwise prng", "pointwise magnitude width", "pwl tails", "pwl range",
     "pwl entries dtype", "pwl entries rank", "pwl entries count", "pwl prng",
@@ -1140,12 +1144,15 @@ def test_a_gemm_value_past_an_int_is_refused_not_wrapped(case):
 
 @pytest.mark.parametrize("case", _MODE_CASES)
 def test_a_format_refuses_a_mode_integer_that_names_no_mode(case):
-    """A saturation or subnormals mode that is not a value of its enum in
-    modes.h is refused, in a deterministic mode as under SR, rather than run
-    as whichever mode the casts' comparisons happen to select."""
+    """A saturation code or subnormals mode that names nothing in modes.h is
+    refused, in a deterministic mode as under SR, rather than run as whichever
+    mode the casts' comparisons happen to select; so is code 6, SatNone in the
+    finite domain, which the kernels do not implement."""
     func, args = _case(case)
-    mode = r"the format's (saturation|subnormals) mode is -?\d+( or more| or less)?, but a "
-    _raises_in_every_mode(func, args, mode + r"(SaturationMode|SubnormalsMode) is 0 to \d")
+    named = r"the format's (saturation code|subnormals mode) is -?\d+( or more| or less)?, but a "
+    named += r"(saturation code is 0, 1 or 2|SubnormalsMode is 0 to \d)"
+    finite_none = r"saturation code is 6, SAT_NONE in the finite domain"
+    _raises_in_every_mode(func, args, f"{named}|{finite_none}")
 
 
 @pytest.mark.parametrize("case", _ROUND_MODE_CASES)

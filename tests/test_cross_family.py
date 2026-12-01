@@ -20,7 +20,7 @@ from typing import Any
 import pytest
 import torch
 
-from mptorch import AccumulateAlgorithm, BinaryK, RoundMode, SaturationMode, SuperFP
+from mptorch import AccumulateAlgorithm, BinaryK, Domain, RoundMode, SaturationMode, SuperFP
 from mptorch.quant import (
     QLinear,
     SplitMac,
@@ -349,6 +349,7 @@ def test_the_mac_resolves_to_the_flat_wrappers_spec():
         15,
         True,
         SaturationMode.SAT_NONE,
+        Domain.EXTENDED,
     )
     assert spec_for_mac(tree).stored[0][1][:2] == (16, 11)
 

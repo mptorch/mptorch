@@ -57,7 +57,8 @@ namespace mptorch::stochastic_cast
       // as the binaryK quantizer derives them: P - 1 mantissa bits, and
       // every bit left after the sign is the exponent's
       j.bk = make_binaryK_params<T>(P - 1, j.is_signed ? K - P : K - P + 1, static_cast<int>(format[2]),
-                                    j.is_signed, static_cast<SaturationMode>(format[5]),
+                                    j.is_signed, saturation_of(static_cast<int>(format[5])),
+                                    domain_of(static_cast<int>(format[5])),
                                     j.subnormals == SubnormalsMode::EXTENDED_NORMALS);
     }
     else if (family == 1)
@@ -69,7 +70,8 @@ namespace mptorch::stochastic_cast
       j.spec = sr_encode(format[4], f.bits, false, carrier, variant, op);
       j.sf = make_superfp_params<T>(static_cast<int>(format[0]), static_cast<int>(format[1]),
                                     static_cast<int>(format[2]), static_cast<int>(format[3]),
-                                    j.is_signed, static_cast<SaturationMode>(format[6]));
+                                    j.is_signed, saturation_of(static_cast<int>(format[6])),
+                                    domain_of(static_cast<int>(format[6])));
     }
     else
     {

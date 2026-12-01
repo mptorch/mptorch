@@ -41,7 +41,8 @@ namespace mptorch_mps
            ")\ninline BinaryKParams mpt_params()\n{\n    return make_binaryK_params<float>(" +
            std::to_string(man_bits) + ", " + std::to_string(exp_bits) + ", " +
            std::to_string(static_cast<int>(bias)) + ", " + (is_signed ? "true" : "false") +
-           ", SaturationMode(" + std::to_string(saturation_mode) + "), " +
+           ", SaturationMode(" + std::to_string(static_cast<int>(saturation_of(static_cast<int>(saturation_mode)))) +
+           "), Domain(" + std::to_string(static_cast<int>(domain_of(static_cast<int>(saturation_mode)))) + "), " +
            (extended ? "true" : "false") + ");\n}\n";
   }
 
@@ -55,7 +56,8 @@ namespace mptorch_mps
            std::to_string(static_cast<int>(exp_bits)) + ", " +
            std::to_string(static_cast<int>(normal_binades)) + ", " +
            std::to_string(static_cast<int>(bias)) + ", " + (is_signed ? "true" : "false") +
-           ", SaturationMode(" + std::to_string(saturation_mode) + "));\n}\n";
+           ", SaturationMode(" + std::to_string(static_cast<int>(saturation_of(static_cast<int>(saturation_mode)))) +
+           "), Domain(" + std::to_string(static_cast<int>(domain_of(static_cast<int>(saturation_mode)))) + "));\n}\n";
   }
 
   inline std::string fixedpoint_format_lines(int64_t wl, int64_t fl, bool is_signed, bool symmetric)

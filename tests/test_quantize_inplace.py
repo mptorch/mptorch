@@ -33,7 +33,7 @@ import pytest
 import torch
 
 from mptorch import BinaryK, FixedPoint, SuperFP
-from mptorch.number import FormatRangeWarning, RoundMode, SaturationMode, SubnormalsMode
+from mptorch.number import FormatRangeWarning, RoundMode, SubnormalsMode
 from mptorch.quant import (
     Quant,
     binaryK_quantize,
@@ -44,6 +44,7 @@ from mptorch.quant import (
     superfp_quantize_,
 )
 from tests.markers import available_devices, float64_devices, requires_cuda, requires_mps
+from tests.saturation_pairs import SATURATION_PAIRS
 
 # 100_003 is prime, so no vector width (4 floats, 2 doubles, 8 halves) divides
 # it and the kernels' scalar tail runs on every backend and dtype.
@@ -58,14 +59,14 @@ _WORDS = {
 }
 
 
-def _fixedpoint(x, saturation_mode=None, **kw):
-    """``fixedpoint_quantize``, taking the ``saturation_mode`` the tests below pass
-    every op: a fixed-point format always saturates, so each mode means the same
-    to it."""
+def _fixedpoint(x, saturation_mode=None, domain=None, **kw):
+    """``fixedpoint_quantize``, taking the ``saturation_mode`` and ``domain`` the
+    tests below pass every op: a fixed-point format always saturates, so each
+    pair means the same to it."""
     return fixedpoint_quantize(x, **kw)
 
 
-def _fixedpoint_(x, saturation_mode=None, **kw):
+def _fixedpoint_(x, saturation_mode=None, domain=None, **kw):
     """``fixedpoint_quantize_``, as ``_fixedpoint``."""
     return fixedpoint_quantize_(x, **kw)
 
@@ -107,9 +108,9 @@ def _input(device: str, dtype: torch.dtype, size: int = SIZE) -> torch.Tensor:
 @pytest.mark.parametrize("device", _devices)
 @pytest.mark.parametrize("dtype", DTYPES, ids=str)
 @pytest.mark.parametrize("op", OP_NAMES)
-@pytest.mark.parametrize("saturation_mode", list(SaturationMode), ids=lambda m: m.name)
+@pytest.mark.parametrize("saturation_mode,domain", SATURATION_PAIRS)
 @pytest.mark.parametrize("rounding_mode", list(RoundMode), ids=lambda m: m.name)
-def test_matches_out_of_place(device, dtype, op, saturation_mode, rounding_mode):
+def test_matches_out_of_place(device, dtype, op, saturation_mode, domain, rounding_mode):
     """Every dtype, round mode and saturation mode, SR under one seed: the
     tensor ends up holding what the out-of-place op returns, vector body and
     scalar tail alike, and is the tensor returned."""
@@ -119,6 +120,7 @@ def test_matches_out_of_place(device, dtype, op, saturation_mode, rounding_mode)
         prng_bits=4 if rounding_mode.is_stochastic else 0,
         rounding_mode=rounding_mode,
         saturation_mode=saturation_mode,
+        domain=domain,
     )
     x = _input(device, dtype)
     torch.manual_seed(7)

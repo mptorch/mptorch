@@ -18,7 +18,7 @@ import warnings
 from dataclasses import dataclass
 from functools import lru_cache
 
-from .modes import Domain, SaturationMode
+from .modes import Domain, SaturationMode, _default_domain
 
 
 @dataclass(frozen=True)
@@ -63,28 +63,26 @@ def _resolve_domain(
     """Return the saturation mode and the domain that a format object stores.
 
     Each combination is stored one way only, so that two spellings of the
-    same format compare equal (and share a cache entry): ``SAT_FINITE`` with
-    the extended domain is stored as ``SAT_FINITE_EXTENDED``, and a ``None``
-    domain is derived from the mode. Raises ``ValueError`` for the finite
-    domain with any mode but ``SAT_FINITE``, and ``TypeError`` for an argument
-    of the wrong type.
+    same format compare equal (and share a cache entry): a ``None`` domain is
+    the mode's default (finite for ``SAT_FINITE``, extended otherwise), and
+    ``SAT_PROPAGATE`` in the finite domain, which has no infinity to
+    propagate, is stored as ``SAT_FINITE``, which P3109 makes it there.
+    Raises ``ValueError`` for ``SAT_NONE`` in the finite domain, which MPTorch
+    does not implement, and ``TypeError`` for an argument of the wrong type.
     """
     if not isinstance(saturation, SaturationMode):
         raise TypeError(f"{label}: saturation must be a SaturationMode, got {saturation!r}")
-    finite = saturation is SaturationMode.SAT_FINITE
     if domain is None:
-        return saturation, Domain.FINITE if finite else Domain.EXTENDED
+        return saturation, _default_domain(saturation)
     if not isinstance(domain, Domain):
         raise TypeError(f"{label}: domain must be a Domain or None, got {domain!r}")
     if domain is Domain.FINITE:
-        if not finite:
+        if saturation is SaturationMode.SAT_NONE:
             raise ValueError(
-                f"{label}: the finite domain allows only SaturationMode.SAT_FINITE "
-                f"(P3109's SatFinite), got {saturation}"
+                f"{label}: SaturationMode.SAT_NONE in the finite domain, where IEEE P3109 "
+                "rounds an overflow to NaN, is not implemented yet"
             )
-        return saturation, domain
-    if finite:
-        return SaturationMode.SAT_FINITE_EXTENDED, domain
+        return SaturationMode.SAT_FINITE, domain
     return saturation, domain
 
 

@@ -35,9 +35,10 @@ from typing import Any, NamedTuple
 
 import torch
 
-from mptorch import AccumulateAlgorithm, SaturationMode, SubnormalsMode
-from mptorch.number.binaryk import _binaryK_findings, check_binaryK_storage
-from mptorch.number.superfp import _superfp_findings, check_superfp_storage
+from mptorch import AccumulateAlgorithm, Domain, SaturationMode, SubnormalsMode
+from mptorch.number.binaryk import _binaryK_findings, _check_binaryK_storage
+from mptorch.number.modes import _saturation_code
+from mptorch.number.superfp import _check_superfp_storage, _superfp_findings
 
 from ._checks import _errors_first, _Format, _format_findings, _Stored
 from ._spec import _binaryK_bias, _GemmSpec
@@ -112,6 +113,7 @@ def _binaryK_accumulation(
     outer_bias: int | None,
     outer_is_signed: bool,
     outer_saturation_mode: SaturationMode,
+    outer_domain: Domain,
     outer_subnormals_mode: SubnormalsMode,
     outer_prng_bits: int,
     has_product: bool,
@@ -119,9 +121,9 @@ def _binaryK_accumulation(
     """Return what a binaryK op's accumulate algorithm adds to its spec, or
     ``None`` for NAIVE.
 
-    The outer format's sign, saturation and subnormals arrive already
-    defaulted, by the caller, to those of the mac's last format, which only
-    the caller knows.
+    The outer format's sign, saturation mode, domain and subnormals arrive
+    already defaulted, by the caller, to those of the mac's last format,
+    which only the caller knows, and resolved as a format stores them.
     """
     has_outer = outer_K is not None or outer_P is not None
     block = _checked_block_size(algorithm, block_size, has_outer, has_product)
@@ -140,6 +142,7 @@ def _binaryK_accumulation(
         outer_bias,
         outer_is_signed,
         outer_saturation_mode,
+        outer_domain,
         outer_subnormals_mode,
     )
     return _Accumulation(
@@ -150,12 +153,12 @@ def _binaryK_accumulation(
             outer_P,
             outer_bias,
             outer_is_signed,
-            outer_saturation_mode.value,
+            _saturation_code(outer_saturation_mode, outer_domain),
             outer_subnormals_mode.value,
             outer_prng_bits,
         ),
         ((_binaryK_findings, (*outer, outer_prng_bits)),),
-        ((check_binaryK_storage, outer),),
+        ((_check_binaryK_storage, outer),),
     )
 
 
@@ -168,6 +171,7 @@ def _superfp_accumulation(
     outer_bias: int | None,
     outer_is_signed: bool,
     outer_saturation_mode: SaturationMode,
+    outer_domain: Domain,
     outer_prng_bits: int,
     has_product: bool,
 ) -> _Accumulation | None:
@@ -202,6 +206,7 @@ def _superfp_accumulation(
         outer_bias,
         outer_is_signed,
         outer_saturation_mode,
+        outer_domain,
     )
     return _Accumulation(
         (
@@ -212,11 +217,11 @@ def _superfp_accumulation(
             outer_normal_binades,
             outer_bias,
             outer_is_signed,
-            outer_saturation_mode.value,
+            _saturation_code(outer_saturation_mode, outer_domain),
             outer_prng_bits,
         ),
         ((_superfp_findings, (*outer, outer_prng_bits)),),
-        ((check_superfp_storage, outer),),
+        ((_check_superfp_storage, outer),),
     )
 
 

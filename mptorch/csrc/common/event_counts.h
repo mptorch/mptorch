@@ -155,11 +155,11 @@ namespace mptorch::events
   // results).
   template <class T>
   CUDA_HOST_DEVICE_INLINE EventThresholdsT<T> binaryK_thresholds(int man_bits, int exp_bits, int bias,
-                                                                 bool is_signed, SaturationMode saturation,
+                                                                 bool is_signed, Domain domain,
                                                                  SubnormalsMode subnormals)
   {
     EventThresholdsT<T> t;
-    const int reserved = (saturation != SaturationMode::SAT_FINITE) + (is_signed ? 0 : 1);
+    const int reserved = (domain == Domain::EXTENDED) + (is_signed ? 0 : 1);
     t.pos_max = largest_finite_word<T>(exp_bits, man_bits, bias, reserved);
     t.neg_max = t.pos_max;
     t.normal_min = subnormals == SubnormalsMode::SUBNORMALS ? pow2_word<T>(1 - bias)
@@ -174,10 +174,10 @@ namespace mptorch::events
   template <class T>
   CUDA_HOST_DEVICE_INLINE EventThresholdsT<T> superfp_thresholds(int man_bits, int exp_bits,
                                                                  int normal_binades, int bias,
-                                                                 bool is_signed, SaturationMode saturation)
+                                                                 bool is_signed, Domain domain)
   {
     EventThresholdsT<T> t;
-    const int reserved = (saturation != SaturationMode::SAT_FINITE) + (is_signed ? 0 : 1);
+    const int reserved = (domain == Domain::EXTENDED) + (is_signed ? 0 : 1);
     t.pos_max = largest_finite_word<T>(exp_bits, man_bits, bias, reserved);
     t.neg_max = t.pos_max;
     t.normal_min = pow2_word<T>(superfp_region_cutoffs(man_bits, exp_bits, normal_binades, bias).normal_cutoff);

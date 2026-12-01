@@ -32,7 +32,7 @@ SAT = SaturationMode.SAT_FINITE
 SR = RoundMode.SR
 # The finite domain's SatFinite, as the tutorial built them: `domain=None`
 # lets the mode choose the domain, where `replace` alone would keep E4M3's
-# extended one and give SAT_FINITE_EXTENDED.
+# extended one (SatFinite there, which saturates at 448).
 E4M3_SAT = replace(E4M3, saturation=SAT, domain=None)
 E5M2_SAT = replace(E5M2, saturation=SAT, domain=None)
 

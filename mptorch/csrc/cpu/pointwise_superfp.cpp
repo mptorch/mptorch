@@ -17,6 +17,7 @@ namespace
     int man_bits, exp_bits, normal_binades, bias, spec;
     bool is_signed;
     SaturationMode saturation;
+    Domain domain;
     RoundMode rm;
 
     template <class C>
@@ -26,7 +27,7 @@ namespace
       auto make = [&](auto m)
       {
         return mptorch::pointwise::make_superfp_round<T, decltype(m)::value>(
-            man_bits, exp_bits, normal_binades, bias, is_signed, spec, saturation);
+            man_bits, exp_bits, normal_binades, bias, is_signed, spec, saturation, domain);
       };
       if (is_signed)
         pw::run_mode<true>(c, rm, seed, make);
@@ -47,7 +48,8 @@ namespace
     return Launch{static_cast<int>(man_bits),       static_cast<int>(exp_bits),
                   static_cast<int>(normal_binades), static_cast<int>(bias),
                   static_cast<int>(prng_bits),      is_signed,
-                  static_cast<SaturationMode>(saturation_mode), rm};
+                  saturation_of(static_cast<int>(saturation_mode)),
+                  domain_of(static_cast<int>(saturation_mode)), rm};
   }
 } // namespace
 

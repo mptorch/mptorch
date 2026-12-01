@@ -25,9 +25,9 @@ normal binades, writing ``n = (2**exp_bits - b) * 2**man_bits``:
 * the special values are encoded as IEEE P3109 encodes them in a binaryK
   (``binaryK_values.py``): a signed format's NaN is the code with only the
   sign bit set, which a binary float would read as -0.0, and an unsigned
-  format's NaN is its top code; the extended domain (``SAT_NONE``,
-  ``SAT_PROPAGATE``, ``SAT_FINITE_EXTENDED``) spends the highest code left on
-  an infinity, the finite domain (``SAT_FINITE``) does not.
+  format's NaN is its top code; the extended domain (``--domain extended``,
+  the default for ``SAT_NONE`` and ``SAT_PROPAGATE``) spends the highest code
+  left on an infinity, the finite domain (``SAT_FINITE``'s default) does not.
 
 The format has one zero, unsigned, and the kernels never return -0.0.
 
@@ -54,9 +54,7 @@ import math
 import random
 import sys
 
-from binaryK_values import MAX_ENUMERATED, held_exactly
-
-SATURATIONS = ("SAT_NONE", "SAT_FINITE", "SAT_PROPAGATE", "SAT_FINITE_EXTENDED")
+from binaryK_values import DOMAINS, MAX_ENUMERATED, SATURATIONS, held_exactly, resolve_saturation
 
 
 class Entry:
@@ -155,15 +153,15 @@ def enumerate_format(
     normal_binades: int,
     bias: int,
     is_signed: bool,
-    saturation: str,
+    domain: str,
     codes: list[int] | None = None,
 ) -> list[Entry]:
     """Every code point of the format -- or, given ``codes``, those magnitude
-    codes and their negatives."""
+    codes and their negatives. ``domain`` is ``"finite"`` or ``"extended"``."""
     normal_cutoff, supernormal_cutoff = region_cutoffs(man_bits, exp_bits, normal_binades, bias)
     supernormal_codes = ((1 << exp_bits) - normal_binades) << man_bits
     top_magnitude, nan_code = top_magnitude_code(man_bits, exp_bits, is_signed)
-    inf_magnitude = top_magnitude if saturation != "SAT_FINITE" else None
+    inf_magnitude = top_magnitude if domain == "extended" else None
 
     entries: list[Entry] = []
     for c in range(top_magnitude + 1) if codes is None else codes:
@@ -218,7 +216,7 @@ def verify(entries: list[Entry], args: argparse.Namespace) -> int:
 
     import torch
 
-    from mptorch.number import FormatRangeWarning, RoundMode, SaturationMode
+    from mptorch.number import Domain, FormatRangeWarning, RoundMode, SaturationMode
     from mptorch.quant import superfp_quantize
 
     warnings.simplefilter("ignore", FormatRangeWarning)  # as in binaryK_values.verify
@@ -251,7 +249,7 @@ def verify(entries: list[Entry], args: argparse.Namespace) -> int:
     # in the extended domain, where the format has the code and the cast
     # clamps it to the largest finite value, as it does any overflow.
     want = x.clone()
-    if args.saturation == "SAT_FINITE_EXTENDED" and x.numel():
+    if args.saturation == "SAT_FINITE" and args.domain == "extended" and x.numel():
         top = x[torch.isfinite(x)].abs().max()
         want = torch.where(torch.isinf(x), torch.copysign(top, x), x)
     below = 0
@@ -273,6 +271,7 @@ def verify(entries: list[Entry], args: argparse.Namespace) -> int:
                 is_signed=args.signed,
                 rounding_mode=mode,
                 saturation_mode=SaturationMode[args.saturation],
+                domain=Domain[args.domain.upper()],
             )
 
         got = quant(x)
@@ -323,6 +322,7 @@ def main() -> int:
     p.add_argument("--bias", type=int, required=True, help="exponent bias (no default)")
     p.add_argument("--unsigned", action="store_true", help="no sign bit")
     p.add_argument("--saturation", choices=SATURATIONS, default="SAT_NONE")
+    p.add_argument("--domain", choices=DOMAINS, default=None, help="default: the saturation mode's")
     p.add_argument("--order", choices=("value", "code"), default="value")
     p.add_argument("--style", choices=("dec", "hex", "both"), default="dec")
     p.add_argument("--annotate", action="store_true", help="prefix each line with its code point")
@@ -349,6 +349,10 @@ def main() -> int:
             f"(--verify samples)"
         )
     args.signed = not args.unsigned
+    try:
+        args.saturation, args.domain = resolve_saturation(args.saturation, args.domain)
+    except ValueError as e:
+        p.error(str(e))
 
     normal_cutoff, supernormal_cutoff = region_cutoffs(
         args.man, args.exp, args.normal_binades, args.bias
@@ -371,7 +375,7 @@ def main() -> int:
         args.normal_binades,
         args.bias,
         args.signed,
-        args.saturation,
+        args.domain,
         sampled_codes(args.man, args.exp, args.normal_binades, args.signed) if sample else None,
     )
     if sample:
@@ -397,7 +401,7 @@ def main() -> int:
         mags = [abs(v) for v in (e.value for e in finite) if v not in (None, 0.0)]
         print(
             f"SuperFP m{args.man}e{args.exp}n{args.normal_binades}b{args.bias}"
-            f"{'' if args.signed else ' unsigned'} {args.saturation}\n"
+            f"{'' if args.signed else ' unsigned'} {args.saturation} {args.domain}\n"
             f"  normal region 2**{normal_cutoff} and up, supernormal region "
             f"2**{supernormal_cutoff} to 2**{normal_cutoff - 1}, below that zero\n"
             f"  {len(entries)} code points: "

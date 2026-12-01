@@ -98,12 +98,12 @@ using BinaryKParams = BinaryKParamsT<float>;
 
 // Builds the constants for a binaryK format with man_bits, exp_bits and
 // bias, in the carrier T, which defaults to binary32 (what every caller that
-// names no carrier wants). is_signed and saturation_mode decide which codes
-// at the top of the range are reserved; extended_normals selects the
+// names no carrier wants). is_signed and the domain decide which codes at
+// the top of the range are reserved; extended_normals selects the
 // EXTENDED_NORMALS floor (modes.h).
 template <class T = float>
 CUDA_HOST_DEVICE_INLINE BinaryKParamsT<T> make_binaryK_params(int man_bits, int exp_bits, int bias, bool is_signed,
-                                                              SaturationMode saturation_mode,
+                                                              SaturationMode saturation_mode, Domain domain,
                                                               bool extended_normals)
 {
     using F = FloatTraits<T>;
@@ -117,10 +117,9 @@ CUDA_HOST_DEVICE_INLINE BinaryKParamsT<T> make_binaryK_params(int man_bits, int 
     p.round_tie = round_p.tie;
     p.round_shift = round_p.shift;
 
-    // P3109's reserved codes at the top of the range: +infinity, except in
-    // the finite domain (SAT_FINITE; SAT_FINITE_EXTENDED keeps the infinity),
-    // and, in an unsigned format, the NaN above it.
-    const int reserved_codes = (saturation_mode != SaturationMode::SAT_FINITE) + (is_signed ? 0 : 1);
+    // P3109's reserved codes at the top of the range: +infinity in the
+    // extended domain and, in an unsigned format, the NaN above it.
+    const int reserved_codes = (domain == Domain::EXTENDED) + (is_signed ? 0 : 1);
     NormalRangeParamsT<T> normal_p =
         make_normal_range_params<T>(exp_bits, man_bits, bias, saturation_mode, reserved_codes, extended_normals);
     p.saturation_mode = normal_p.saturation_mode;
@@ -539,11 +538,11 @@ CUDA_HOST_DEVICE_INLINE T cast_absolute_down(T origin_float, SubnormalsMode subn
     else
     {
         quantize_bits = round_bitwise_down(target, p.round_bypass, p.round_mask);
-        // the clip's magnitude form: this helper is handed |x|, so the
-        // signed form would only put back a sign bit that is always clear
-        // (see clip_normal_range_exponent)
-        quantize_bits = clip_normal_range_magnitude<UnderflowMode::ZERO>(
-            target, quantize_bits, p.saturation_mode, p.min_num, p.half_num, p.max_num);
+        // the clip's toward-zero magnitude form: this helper is handed |x|,
+        // and a magnitude rounded toward zero overflows to max_num in every
+        // saturation mode (see clip_normal_range_magnitude_toward_zero)
+        quantize_bits = clip_normal_range_magnitude_toward_zero<UnderflowMode::ZERO>(quantize_bits, p.min_num,
+                                                                                    p.max_num);
         quantized = reinterpret_cast<const MPTORCH_THREAD T &>(quantize_bits);
     }
 

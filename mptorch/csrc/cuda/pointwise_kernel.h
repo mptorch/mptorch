@@ -49,6 +49,7 @@ namespace mptorch::pointwise_cuda
     int K, P, bias, spec;
     bool is_signed;
     SaturationMode saturation;
+    Domain domain;
     SubnormalsMode subnormals;
   };
   struct SuperfpFormat
@@ -56,6 +57,7 @@ namespace mptorch::pointwise_cuda
     int man_bits, exp_bits, normal_binades, bias, spec;
     bool is_signed;
     SaturationMode saturation;
+    Domain domain;
   };
   struct FixedPointFormat
   {

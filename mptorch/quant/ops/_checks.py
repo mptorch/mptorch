@@ -61,7 +61,8 @@ from typing import Any
 
 import torch
 
-from mptorch.number.base import _report_per_call
+from mptorch.number.base import _report_per_call, _resolve_domain
+from mptorch.number.modes import Domain, SaturationMode
 
 # One carrier's findings on one GEMM's formats: (error, warning) pairs, each
 # with exactly one of the two set, errors first. Empty when the carrier holds
@@ -227,6 +228,22 @@ def _palette_formats(
     palette is one format and is checked once.
     """
     return tuple(dict.fromkeys((fn, (*w, *shared)) for w in widths))
+
+
+def _role_saturation(
+    saturation: SaturationMode | None,
+    domain: Domain | None,
+    fallback: tuple[SaturationMode, Domain],
+    label: str,
+) -> tuple[SaturationMode, Domain]:
+    """Return a GEMM role's saturation mode and domain, resolved as a format
+    stores them (`_resolve_domain`). A role whose mode is ``None`` takes the
+    ``fallback`` format's mode, and its domain too unless it names one."""
+    if saturation is None:
+        saturation = fallback[0]
+        if domain is None:
+            domain = fallback[1]
+    return _resolve_domain(saturation, domain, label)
 
 
 def _check_stored(stored: tuple[_Stored, ...], storage: torch.dtype) -> None:

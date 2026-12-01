@@ -65,13 +65,13 @@ namespace
   template <typename scalar_t, bool IsSigned>
   void binaryK_kernel_impl(const scalar_t *a, scalar_t *o, int64_t size, int K, int P,
                            int bias, RoundMode round_mode,
-                           SaturationMode saturation_mode,
+                           SaturationMode saturation_mode, Domain domain,
                            SubnormalsMode subnormals_mode)
   {
     const int man_bits = P - 1;
     const int exp_bits = IsSigned ? K - P : K - P + 1;
     const BinaryKParamsT<carrier_t<scalar_t>> p = make_binaryK_params<carrier_t<scalar_t>>(
-        man_bits, exp_bits, bias, IsSigned, saturation_mode,
+        man_bits, exp_bits, bias, IsSigned, saturation_mode, domain,
         subnormals_mode == SubnormalsMode::EXTENDED_NORMALS);
 
     // A float32 tensor in a format whose cast the vector loops of
@@ -143,13 +143,13 @@ namespace
   template <typename scalar_t, bool IsSigned>
   void binaryK_kernel_sr_impl(const scalar_t *a, scalar_t *o, int64_t size,
                               int K, int P, int bias, int prng_bits, uint64_t seed,
-                              SaturationMode saturation_mode,
+                              SaturationMode saturation_mode, Domain domain,
                               SubnormalsMode subnormals_mode)
   {
     const int man_bits = P - 1;
     const int exp_bits = IsSigned ? K - P : K - P + 1;
     const BinaryKParamsT<carrier_t<scalar_t>> p = make_binaryK_params<carrier_t<scalar_t>>(
-        man_bits, exp_bits, bias, IsSigned, saturation_mode,
+        man_bits, exp_bits, bias, IsSigned, saturation_mode, domain,
         subnormals_mode == SubnormalsMode::EXTENDED_NORMALS);
     // The stochastic rounding's constants, built once; prng_bits holds the
     // number of random bits and the SR variant (common/stochastic_host.h).
@@ -186,8 +186,8 @@ namespace
     RoundMode round_mode_ = static_cast<RoundMode>(round_mode);
     SubnormalsMode subnormals_mode_ =
         static_cast<SubnormalsMode>(subnormals_mode);
-    SaturationMode saturation_mode_ =
-        static_cast<SaturationMode>(saturation_mode);
+    const SaturationMode saturation_mode_ = saturation_of(static_cast<int>(saturation_mode));
+    const Domain domain_ = domain_of(static_cast<int>(saturation_mode));
 
     const int K_ = static_cast<int>(K);
     const int P_ = static_cast<int>(P);
@@ -202,10 +202,10 @@ namespace
         scalar_t *p_o = o.data_ptr<scalar_t>();
         if (is_signed)
           binaryK_kernel_impl<scalar_t, true>(p_a, p_o, size, K_, P_, bias_, round_mode_,
-                         saturation_mode_, subnormals_mode_);
+                         saturation_mode_, domain_, subnormals_mode_);
         else
           binaryK_kernel_impl<scalar_t, false>(p_a, p_o, size, K_, P_, bias_, round_mode_,
-                         saturation_mode_, subnormals_mode_); });
+                         saturation_mode_, domain_, subnormals_mode_); });
     }
     else
     {
@@ -216,10 +216,10 @@ namespace
         scalar_t *p_o = o.data_ptr<scalar_t>();
         if (is_signed)
           binaryK_kernel_sr_impl<scalar_t, true>(p_a, p_o, size, K_, P_, bias_, prng_bits_, seed,
-                         saturation_mode_, subnormals_mode_);
+                         saturation_mode_, domain_, subnormals_mode_);
         else
           binaryK_kernel_sr_impl<scalar_t, false>(p_a, p_o, size, K_, P_, bias_, prng_bits_, seed,
-                         saturation_mode_, subnormals_mode_); });
+                         saturation_mode_, domain_, subnormals_mode_); });
     }
   }
 

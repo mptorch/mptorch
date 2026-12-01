@@ -72,11 +72,11 @@ namespace
       s += "    c.elem_sfp = make_superfp_params<float>(" + i(at(BlockFmtField::ELEM_MAN_BITS)) + ", " +
            i(at(BlockFmtField::ELEM_EXP_BITS)) + ", " + i(at(BlockFmtField::ELEM_NORMAL_BINADES)) + ", " +
            i(at(BlockFmtField::ELEM_BIAS)) + ", " + b(host.elem_signed) +
-           ", SaturationMode::SAT_FINITE);\n";
+           ", SaturationMode::SAT_FINITE, Domain::FINITE);\n";
     else
       s += "    c.elem_bk = make_binaryK_params<float>(" + i(at(BlockFmtField::ELEM_MAN_BITS)) + ", " +
            i(at(BlockFmtField::ELEM_EXP_BITS)) + ", " + i(at(BlockFmtField::ELEM_BIAS)) + ", " +
-           b(host.elem_signed) + ", SaturationMode::SAT_FINITE, " +
+           b(host.elem_signed) + ", SaturationMode::SAT_FINITE, Domain::FINITE, " +
            b(host.elem_sub == SubnormalsMode::EXTENDED_NORMALS) + ");\n";
     s += "    c.scale_family = " + i(host.scale_family) + ";\n";
     if (at(BlockFmtField::SCALE_KIND) == static_cast<int64_t>(ScaleKind::MINIFLOAT))
@@ -85,11 +85,11 @@ namespace
         s += "    c.scale_sfp = make_superfp_params<float>(" + i(at(BlockFmtField::SCALE_MAN_BITS)) + ", " +
              i(at(BlockFmtField::SCALE_EXP_BITS)) + ", " + i(at(BlockFmtField::SCALE_NORMAL_BINADES)) + ", " +
              i(at(BlockFmtField::SCALE_BIAS)) + ", " + b(at(BlockFmtField::SCALE_SIGNED) != 0) +
-             ", SaturationMode::SAT_FINITE);\n";
+             ", SaturationMode::SAT_FINITE, Domain::FINITE);\n";
       else
         s += "    c.scale_bk = make_binaryK_params<float>(" + i(at(BlockFmtField::SCALE_MAN_BITS)) + ", " +
              i(at(BlockFmtField::SCALE_EXP_BITS)) + ", " + i(at(BlockFmtField::SCALE_BIAS)) + ", " +
-             b(at(BlockFmtField::SCALE_SIGNED) != 0) + ", SaturationMode::SAT_FINITE, " +
+             b(at(BlockFmtField::SCALE_SIGNED) != 0) + ", SaturationMode::SAT_FINITE, Domain::FINITE, " +
              b(at(BlockFmtField::SCALE_SUBNORMALS) == static_cast<int64_t>(SubnormalsMode::EXTENDED_NORMALS)) +
              ");\n";
     }

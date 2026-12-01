@@ -71,12 +71,17 @@ namespace mptorch::gemm
   // and the number of random bits stochastic rounding uses. A palette op
   // lists only the format *widths* per slot, and shares one of these between
   // all its slots.
+  //
+  // The domain comes last and defaults to the mode's own (modes.h's
+  // default_domain), so an initialiser that names no domain means the mode
+  // in its default domain, as a Python format given none does.
   struct BinaryKCommon
   {
     bool is_signed = true;
     SaturationMode sat{};
     SubnormalsMode sub{};
     int prng_bits = 0;
+    Domain domain = default_domain(sat);
   };
 
   struct SuperfpCommon
@@ -84,6 +89,7 @@ namespace mptorch::gemm
     bool is_signed = true;
     SaturationMode sat{};
     int prng_bits = 0;
+    Domain domain = default_domain(sat);
   };
 
   // One palette slot's widths. A palette op has `n_fmt` of these and one
@@ -122,6 +128,23 @@ namespace mptorch::gemm
     return BinaryKWidths{narrow_to_int(p - 1), narrow_to_int(is_signed ? k - p : k - p + 1), narrow_to_int(bias)};
   }
 
+  // A role's shared settings from the schema's integers, narrowed with
+  // narrow_to_int, its saturation code decoded into the mode and the domain
+  // (modes.h). A code that names no pair stays a value no SaturationMode
+  // has, which check_args_formats (format_host.h) refuses.
+  inline BinaryKCommon binaryK_common(bool is_signed, int64_t saturation, int64_t subnormals, int64_t prng_bits)
+  {
+    const int code = narrow_to_int(saturation);
+    return BinaryKCommon{is_signed, saturation_of(code), static_cast<SubnormalsMode>(narrow_to_int(subnormals)),
+                         narrow_to_int(prng_bits), domain_of(code)};
+  }
+
+  inline SuperfpCommon superfp_common(bool is_signed, int64_t saturation, int64_t prng_bits)
+  {
+    const int code = narrow_to_int(saturation);
+    return SuperfpCommon{is_signed, saturation_of(code), narrow_to_int(prng_bits), domain_of(code)};
+  }
+
   // A superfp format's widths, as the schema gives them, narrowed to int
   // with narrow_to_int.
   inline SuperfpWidths superfp_widths(int64_t man_bits, int64_t exp_bits, int64_t normal_binades,
@@ -140,14 +163,15 @@ namespace mptorch::gemm
   CUDA_HOST_DEVICE_INLINE BinaryKMultiplierT<T, RM> make_mul(const MPTORCH_THREAD BinaryKWidths &w,
                                                              const MPTORCH_THREAD BinaryKCommon &c)
   {
-    return BinaryKMultiplierT<T, RM>{w.man_bits, w.exp_bits, w.bias, c.is_signed, c.sat, c.sub, c.prng_bits};
+    return BinaryKMultiplierT<T, RM>{w.man_bits, w.exp_bits, w.bias, c.is_signed, c.sat, c.domain, c.sub,
+                                      c.prng_bits};
   }
 
   template <class T, RoundMode RM>
   CUDA_HOST_DEVICE_INLINE BinaryKAdderT<T, RM> make_add(const MPTORCH_THREAD BinaryKWidths &w,
                                                         const MPTORCH_THREAD BinaryKCommon &c)
   {
-    return BinaryKAdderT<T, RM>{w.man_bits, w.exp_bits, w.bias, c.is_signed, c.sat, c.sub, c.prng_bits};
+    return BinaryKAdderT<T, RM>{w.man_bits, w.exp_bits, w.bias, c.is_signed, c.sat, c.domain, c.sub, c.prng_bits};
   }
 
   template <class T, RoundMode RM>
@@ -155,7 +179,7 @@ namespace mptorch::gemm
                                                              const MPTORCH_THREAD SuperfpCommon &c)
   {
     return SuperfpMultiplierT<T, RM>{w.man_bits, w.exp_bits, w.normal_binades, w.bias, c.is_signed, c.sat,
-                                  c.prng_bits};
+                                  c.domain, c.prng_bits};
   }
 
   template <class T, RoundMode RM>
@@ -163,7 +187,7 @@ namespace mptorch::gemm
                                                         const MPTORCH_THREAD SuperfpCommon &c)
   {
     return SuperfpAdderT<T, RM>{w.man_bits, w.exp_bits, w.normal_binades, w.bias, c.is_signed, c.sat,
-                             c.prng_bits};
+                             c.domain, c.prng_bits};
   }
 
   // Each Args struct below has two constants that the driver and the kernel

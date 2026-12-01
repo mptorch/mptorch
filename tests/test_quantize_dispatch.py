@@ -51,10 +51,12 @@ from typing import Any
 import pytest
 import torch
 
-from mptorch.number import FormatRangeWarning, RoundMode, SaturationMode, SubnormalsMode
+from mptorch.number import Domain, FormatRangeWarning, RoundMode, SaturationMode, SubnormalsMode
+from mptorch.number.modes import _saturation_code
 from mptorch.quant import binaryK_quantize, fixedpoint_quantize, superfp_quantize
 from mptorch.quant.ops._checks import _narrowed
 from tests.markers import available_devices, float64_devices
+from tests.saturation_pairs import SATURATION_PAIRS
 from tests.test_binaryk_p3109 import _project
 
 # 100_003 is prime, so no vector width (4 floats, 2 doubles) divides it and the
@@ -62,13 +64,12 @@ from tests.test_binaryk_p3109 import _project
 SIZE = 100_003
 
 DETERMINISTIC = [rm for rm in RoundMode if not rm.is_stochastic]
-SATURATION_MODES = list(SaturationMode)
 
 
-def _fixedpoint(x, saturation_mode=None, **kw):
-    """``fixedpoint_quantize``, taking the ``saturation_mode`` the tests below pass
-    every op: a fixed-point format always saturates, so each mode means the same
-    to it."""
+def _fixedpoint(x, saturation_mode=None, domain=None, **kw):
+    """``fixedpoint_quantize``, taking the ``saturation_mode`` and ``domain`` the
+    tests below pass every op: a fixed-point format always saturates, so each
+    pair means the same to it."""
     return fixedpoint_quantize(x, **kw)
 
 
@@ -141,14 +142,14 @@ def test_float64_of_float32_values_matches_float32(device, op, round_mode):
 
 @pytest.mark.parametrize("device", float64_devices)
 @pytest.mark.parametrize("op", OP_NAMES)
-@pytest.mark.parametrize("saturation_mode", SATURATION_MODES)
-def test_float64_of_float32_values_across_saturation_modes(device, op, saturation_mode):
+@pytest.mark.parametrize("saturation_mode,domain", SATURATION_PAIRS)
+def test_float64_of_float32_values_across_saturation_modes(device, op, saturation_mode, domain):
     """The binary32 image holds in every saturation mode.
 
     Saturation decides the result only for operands past the format's range,
     which the scale of 8 in ``_float32_values`` provides."""
     x64 = _float32_values(device)
-    kw = {"saturation_mode": saturation_mode}
+    kw = {"saturation_mode": saturation_mode, "domain": domain}
     out64 = _quant_calls(x64)[op](**kw)
     out32 = _quant_calls(x64.float())[op](**kw)
     _assert_same_words(out64, out32.double(), f"{op} {saturation_mode.name}")
@@ -269,7 +270,7 @@ def _wide_inputs(K, P, bias, signed, device, n=65_536):
     return (x * sign).to(device)
 
 
-def _raw_binaryK(x, K, P, bias, signed, round_mode, saturation, prng_bits=0):
+def _raw_binaryK(x, K, P, bias, signed, round_mode, saturation, domain, prng_bits=0):
     """The ``binaryK_quant`` op itself, past the Python wrapper's format checks."""
     return torch.ops.mptorch.binaryK_quant.default(
         x,
@@ -279,24 +280,24 @@ def _raw_binaryK(x, K, P, bias, signed, round_mode, saturation, prng_bits=0):
         prng_bits,
         signed,
         round_mode.value,
-        saturation.value,
+        _saturation_code(saturation, domain),
         SubnormalsMode.SUBNORMALS.value,
     )
 
 
 @pytest.mark.parametrize("device", float64_devices)
 @pytest.mark.parametrize(("K", "P", "bias", "signed"), WIDE_FORMATS)
-@pytest.mark.parametrize("saturation", SATURATION_MODES)
-def test_float64_reaches_formats_past_binary32(device, K, P, bias, signed, saturation):
+@pytest.mark.parametrize("saturation,domain", SATURATION_PAIRS)
+def test_float64_reaches_formats_past_binary32(device, K, P, bias, signed, saturation, domain):
     """The binary64 kernel matches the P3109 projection in formats binary32 cannot hold.
 
     Catches a cast constant or shift that is still sized for binary32 (a
     32-bit word, a 23-bit significand) in the ``double`` instantiation."""
     x = _wide_inputs(K, P, bias, signed, device)
     for round_mode in DETERMINISTIC:
-        got = _raw_binaryK(x, K, P, bias, signed, round_mode, saturation)
-        want = _project(x.cpu(), K, P, signed, round_mode, saturation, bias).to(device)
-        ctx = f"K={K} P={P} bias={bias} {round_mode.name} {saturation.name}"
+        got = _raw_binaryK(x, K, P, bias, signed, round_mode, saturation, domain)
+        want = _project(x.cpu(), K, P, signed, round_mode, saturation, domain, bias).to(device)
+        ctx = f"K={K} P={P} bias={bias} {round_mode.name} {saturation.name} {domain.name}"
         _assert_same_words(got, want, ctx)
 
 
@@ -315,7 +316,8 @@ def test_the_wrapper_holds_float64_to_binary64s_bounds(device, K, P, bias, signe
     with warnings.catch_warnings():
         warnings.simplefilter("error", FormatRangeWarning)
         got = binaryK_quantize(x, K, P, **kw)
-    _assert_same_words(got, _raw_binaryK(x, K, P, bias, signed, RoundMode.RNE, sat), f"K={K} P={P}")
+    raw = _raw_binaryK(x, K, P, bias, signed, RoundMode.RNE, sat, Domain.FINITE)
+    _assert_same_words(got, raw, f"K={K} P={P}")
     if P > 24:
         with pytest.raises(ValueError, match="bits of precision"):
             binaryK_quantize(x.float(), K, P, **kw)
@@ -455,10 +457,10 @@ def test_float64_sr_lands_on_a_neighbour(device, K, P, bias, signed):
     x = _wide_inputs(K, P, bias, signed, device)
     prng_bits = min(30, 52 - (P - 1))
     sat = SaturationMode.SAT_FINITE
-    got = _raw_binaryK(x, K, P, bias, signed, RoundMode.SR, sat, prng_bits)
+    got = _raw_binaryK(x, K, P, bias, signed, RoundMode.SR, sat, Domain.FINITE, prng_bits)
     xc = x.cpu()
-    lo = _project(xc, K, P, signed, RoundMode.RD, sat, bias).to(device)
-    hi = _project(xc, K, P, signed, RoundMode.RU, sat, bias).to(device)
+    lo = _project(xc, K, P, signed, RoundMode.RD, sat, Domain.FINITE, bias).to(device)
+    hi = _project(xc, K, P, signed, RoundMode.RU, sat, Domain.FINITE, bias).to(device)
     ok = (got == lo) | (got == hi) | (torch.isnan(got) & torch.isnan(x))
     assert bool(ok.all()), f"{int((~ok).sum())} results are neither neighbour"
     assert not bool(torch.signbit(got[got == 0]).any()), "P3109's zero is unsigned"

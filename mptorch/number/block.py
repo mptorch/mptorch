@@ -52,7 +52,7 @@ from ._storage import _STORAGE
 from .base import Number, _report_per_call
 from .binaryk import BinaryK, _binaryK_findings, _binaryK_label
 from .fixedpoint import FixedPoint, _fixedpoint_findings, _fixedpoint_label
-from .modes import SaturationMode, SubnormalsMode
+from .modes import Domain, SaturationMode, SubnormalsMode
 from .superfp import SuperFP, _superfp_findings, _superfp_label
 
 
@@ -713,6 +713,7 @@ def _block_part_error(
             f.bias,
             f.is_signed,
             SaturationMode.SAT_FINITE,
+            Domain.FINITE,
             f.prng_bits,
             carrier,
         )
@@ -723,6 +724,7 @@ def _block_part_error(
             f.bias,
             f.is_signed,
             SaturationMode.SAT_FINITE,
+            Domain.FINITE,
             f.subnormals,
             f.prng_bits,
             carrier,

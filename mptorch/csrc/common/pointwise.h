@@ -451,12 +451,12 @@ namespace mptorch::pointwise
   template <class T, RoundMode RM>
   CUDA_HOST_DEVICE_INLINE BinaryKRound<T, RM> make_binaryK_round(int K, int P, int bias,
                                                                  bool is_signed, int spec,
-                                                                 SaturationMode saturation_mode,
+                                                                 SaturationMode saturation_mode, Domain domain,
                                                                  SubnormalsMode subnormals_mode)
   {
     BinaryKRound<T, RM> r{};
     r.p = make_binaryK_params<T>(P - 1, is_signed ? K - P : K - P + 1, bias, is_signed,
-                                 saturation_mode,
+                                 saturation_mode, domain,
                                  subnormals_mode == SubnormalsMode::EXTENDED_NORMALS);
     if constexpr (RM == RoundMode::SR)
       r.st = make_stochastic_binaryK<T>(r.p, subnormals_mode, is_signed, spec);
@@ -498,10 +498,11 @@ namespace mptorch::pointwise
   CUDA_HOST_DEVICE_INLINE SuperfpRound<T, RM> make_superfp_round(int man_bits, int exp_bits,
                                                                  int normal_binades, int bias,
                                                                  bool is_signed, int spec,
-                                                                 SaturationMode saturation_mode)
+                                                                 SaturationMode saturation_mode, Domain domain)
   {
     SuperfpRound<T, RM> r{};
-    r.p = make_superfp_params<T>(man_bits, exp_bits, normal_binades, bias, is_signed, saturation_mode);
+    r.p = make_superfp_params<T>(man_bits, exp_bits, normal_binades, bias, is_signed, saturation_mode,
+                                 domain);
     if constexpr (RM == RoundMode::SR)
       r.st = make_stochastic_superfp<T>(r.p, is_signed, spec);
     r.is_signed = is_signed;

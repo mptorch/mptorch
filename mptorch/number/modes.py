@@ -1,33 +1,45 @@
 """Enums for rounding, saturation, subnormals, accumulation, format domain, and overflow.
 
-:class:`RoundMode`, :class:`SaturationMode`, :class:`SubnormalsMode`, and
-:class:`AccumulateAlgorithm` mirror the C++ enums in ``csrc/common/modes.h``
-by name and integer value. Because kernels receive ``.value``, changes must be
-made in both places. :class:`Domain` and :class:`Overflow` exist only in
-Python: format objects fold ``Domain`` into their :class:`SaturationMode`, and
-fixed-point MACs pass ``Overflow`` as a boolean flag.
+:class:`RoundMode`, :class:`SaturationMode`, :class:`Domain`,
+:class:`SubnormalsMode`, and :class:`AccumulateAlgorithm` mirror the C++ enums
+in ``csrc/common/modes.h`` by name and integer value, so changes must be made
+in both places. Kernels receive ``.value``, except for a format's saturation
+mode and domain, which travel together as one integer, the saturation code
+(:func:`_saturation_code`). :class:`Overflow` exists only in Python:
+fixed-point MACs pass it as a boolean flag.
 """
 
-from enum import Enum
+from enum import Enum, EnumType
+from typing import Any
 
 
-class SaturationMode(Enum):
+class _SaturationModeType(EnumType):
+    """``SaturationMode``'s metaclass, which names the spelling that replaced a
+    removed member rather than raising a bare ``AttributeError``."""
+
+    def __getattr__(cls, name: str) -> Any:
+        if name == "SAT_FINITE_EXTENDED":
+            raise AttributeError(
+                "SaturationMode.SAT_FINITE_EXTENDED was removed: IEEE P3109 gives a format "
+                "its domain apart from its saturation mode, so write "
+                "saturation=SaturationMode.SAT_FINITE, domain=Domain.EXTENDED (a format's "
+                "fields, or a flat function's saturation_mode and domain arguments)"
+            )
+        raise AttributeError(f"type object {cls.__name__!r} has no attribute {name!r}")
+
+
+class SaturationMode(Enum, metaclass=_SaturationModeType):
     """What a format does with a result whose magnitude exceeds its largest finite value.
 
-    Mirrors ``SaturationMode`` in ``csrc/common/modes.h``, by name and value.
-    IEEE P3109 specifies two separate properties: a saturation mode
-    (``SatFinite``, ``SatPropagate`` or ``SatNone``) and a *domain* (see
-    :class:`Domain`), which says whether the format has infinities. The finite
-    domain has no infinities and allows only ``SatFinite``, so four
-    combinations are valid, and each member of this enum is one of them:
-    :attr:`SAT_FINITE` is the finite domain, and the other three members are
-    in the extended domain.
-
-    A :class:`BinaryK` or :class:`SuperFP` also accepts the two properties
-    separately, as P3109 states them: ``saturation=SAT_FINITE,
-    domain=Domain.EXTENDED`` is stored as :attr:`SAT_FINITE_EXTENDED`. The flat
-    ``*_quantize`` and ``*_matmul`` functions take no format object and no
-    ``domain``, so they need the combined member.
+    IEEE P3109's three saturation modes. Mirrors ``SaturationMode`` in
+    ``csrc/common/modes.h``, by name and value. P3109 gives a format its
+    *domain* (:class:`Domain`) separately: whether it has infinities, and so
+    what its largest finite value is. A :class:`BinaryK` or :class:`SuperFP`
+    takes both, as ``saturation=`` and ``domain=``, and so do the flat
+    ``*_quantize`` and ``*_matmul`` functions, as ``saturation_mode`` and
+    ``domain`` (``acc_domain``, ``outer_domain``, ... for a GEMM's other
+    formats). A domain left as ``None`` is the mode's default: finite for
+    :attr:`SAT_FINITE`, extended otherwise.
 
     Each format in an operation has its own saturation mode, so a GEMM can,
     for example, saturate its products and let its running sum overflow to
@@ -46,25 +58,26 @@ class SaturationMode(Enum):
         [1.125, 3.25, 480.0]
     """
 
-    #: P3109 ``SatFinite`` in the finite domain: any result beyond the largest
-    #: finite value, including an infinite input, is clamped to the largest
-    #: finite value of the same sign.
+    #: P3109 ``SatFinite``: any result beyond the largest finite value,
+    #: including an infinite input, is clamped to the largest finite value of
+    #: the same sign. Its default domain is the finite one.
     SAT_FINITE = 0
-    #: P3109 ``SatPropagate`` in the extended domain: a finite input that
-    #: rounds beyond the largest finite value is clamped to it, and an
-    #: infinite input stays infinite.
+    #: P3109 ``SatPropagate``: a finite input that rounds beyond the largest
+    #: finite value is clamped to it, and an infinite input stays infinite. In
+    #: the finite domain, which has no infinity, P3109 clamps an infinite input
+    #: too, which is :attr:`SAT_FINITE` exactly, and a format stores it so.
     SAT_PROPAGATE = 1
-    #: P3109 ``SatNone`` in the extended domain, the default: a result that
-    #: rounds beyond the largest finite value becomes :math:`\pm\infty`, in
-    #: every rounding mode, because overflow is tested after rounding. This
-    #: differs from IEEE 754, where, for example, round-toward-zero never turns
-    #: a finite value into an infinity.
+    #: P3109 ``SatNone``, the default, as P3109's interim report v4.1 states
+    #: it (section 4.7.5): a result that rounds beyond the largest finite
+    #: value becomes :math:`\pm\infty`, unless it was rounded toward zero
+    #: (``RZ``, ``RD`` above zero, ``RU`` below it), which gives the largest
+    #: finite value of its sign, as in IEEE 754. Overflow is tested after
+    #: rounding, so a value just past the largest finite value that rounds to
+    #: nearest back onto it stays finite. An infinite input stays infinite in
+    #: every rounding mode. In the finite domain P3109 gives a NaN instead of
+    #: an infinity, which MPTorch does not implement yet: that pair raises
+    #: ``ValueError``.
     SAT_NONE = 2
-    #: P3109 ``SatFinite`` in the extended domain: the format keeps its
-    #: infinity codes, so its largest finite value is the same as under
-    #: :attr:`SAT_NONE` and :attr:`SAT_PROPAGATE`. As under :attr:`SAT_FINITE`,
-    #: any result beyond it, including an infinite input, is clamped to it.
-    SAT_FINITE_EXTENDED = 3
 
 
 class Domain(Enum):
@@ -72,19 +85,18 @@ class Domain(Enum):
 
     In the *extended* domain the top code of each sign encodes
     :math:`\pm\infty`. The *finite* domain uses those codes for finite values
-    instead, so its largest finite value is one code higher, and it allows
-    only the ``SatFinite`` saturation mode. :class:`BinaryK` and
-    :class:`SuperFP` take the domain as ``domain=`` and record it in their
-    :class:`SaturationMode` when they are built. When ``domain`` is ``None``,
-    it follows from the saturation mode: finite for ``SAT_FINITE``, extended
-    otherwise.
+    instead, so its largest finite value is one code higher. :class:`BinaryK`
+    and :class:`SuperFP` take it as ``domain=``, and the flat functions as
+    ``domain`` beside each format's saturation mode. When it is ``None``, it
+    follows from the saturation mode: finite for ``SAT_FINITE``, extended
+    otherwise. Mirrors ``Domain`` in ``csrc/common/modes.h``.
 
     Example::
 
         >>> from mptorch import BinaryK, Domain, SaturationMode
         >>> f = BinaryK(8, 4, saturation=SaturationMode.SAT_FINITE, domain=Domain.EXTENDED)
-        >>> f.saturation, f == BinaryK(8, 4, saturation=SaturationMode.SAT_FINITE_EXTENDED)
-        (<SaturationMode.SAT_FINITE_EXTENDED: 3>, True)
+        >>> f.max_finite, BinaryK(8, 4, saturation=SaturationMode.SAT_FINITE).max_finite
+        (224.0, 240.0)
         >>> BinaryK(8, 4, saturation=SaturationMode.SAT_FINITE).domain
         <Domain.FINITE: 1>
     """
@@ -94,6 +106,38 @@ class Domain(Enum):
     #: Without infinities, so every code is a finite value or the NaN. These
     #: are P3109's ``f`` formats, such as ``Binary8p4sf``.
     FINITE = 1
+
+
+def _default_domain(saturation: SaturationMode) -> Domain:
+    """The domain a format has when it names none: finite for ``SAT_FINITE``,
+    extended otherwise (``csrc/common/modes.h``'s ``default_domain``)."""
+    return Domain.FINITE if saturation is SaturationMode.SAT_FINITE else Domain.EXTENDED
+
+
+#: What the saturation code adds for a domain that is not the mode's default.
+_DOMAIN_FLIP = 4
+
+
+def _saturation_code(saturation: SaturationMode, domain: Domain) -> int:
+    """The integer the kernels take for a format's saturation mode and domain.
+
+    The mode's value, plus 4 when the domain is not the mode's default, so the
+    three modes in their default domains are 0, 1 and 2, as their values
+    (``csrc/common/modes.h``'s ``saturation_code``, whose comment lists the
+    codes). ``domain`` is resolved, as a format stores it.
+    """
+    flip = 0 if domain is _default_domain(saturation) else _DOMAIN_FLIP
+    return saturation.value | flip
+
+
+def _saturation_from_code(code: int) -> tuple[SaturationMode, Domain]:
+    """The saturation mode and domain a saturation code holds, as a format
+    stores them (:func:`_saturation_code`'s inverse)."""
+    saturation = SaturationMode(code & 3)
+    domain = _default_domain(saturation)
+    if code & _DOMAIN_FLIP:
+        domain = Domain.EXTENDED if domain is Domain.FINITE else Domain.FINITE
+    return saturation, domain
 
 
 class Overflow(Enum):

@@ -93,12 +93,12 @@ namespace
     // gives the sign's bit to the exponent field.
     template <class T>
     BinaryKParamsT<T> binaryK_params(int K, int P, int bias, bool is_signed,
-                                     SaturationMode saturation_mode,
+                                     SaturationMode saturation_mode, Domain domain,
                                      SubnormalsMode subnormals_mode)
     {
         const int man_bits = P - 1;
         const int exp_bits = is_signed ? K - P : K - P + 1;
-        return make_binaryK_params<T>(man_bits, exp_bits, bias, is_signed, saturation_mode,
+        return make_binaryK_params<T>(man_bits, exp_bits, bias, is_signed, saturation_mode, domain,
                                       subnormals_mode == SubnormalsMode::EXTENDED_NORMALS);
     }
 
@@ -110,7 +110,7 @@ namespace
     void binaryK_kernel_impl(const scalar_t *a, scalar_t *o, int64_t size,
                              int K, int P, int bias, bool is_signed,
                              RoundMode round_mode,
-                             SaturationMode saturation_mode,
+                             SaturationMode saturation_mode, Domain domain,
                              SubnormalsMode subnormals_mode)
     {
         constexpr int BLOCK_SIZE = 256;
@@ -128,7 +128,7 @@ namespace
         };
 
         const BinaryKParamsT<carrier_t<scalar_t>> p =
-            binaryK_params<carrier_t<scalar_t>>(K, P, bias, is_signed, saturation_mode, subnormals_mode);
+            binaryK_params<carrier_t<scalar_t>>(K, P, bias, is_signed, saturation_mode, domain, subnormals_mode);
 
         switch (round_mode)
         {
@@ -160,7 +160,7 @@ namespace
     void binaryK_kernel_sr_impl(const scalar_t *a,
                                 scalar_t *o, int64_t size,
                                 int K, int P, int bias, int prng_bits, bool is_signed,
-                                SaturationMode saturation_mode,
+                                SaturationMode saturation_mode, Domain domain,
                                 SubnormalsMode subnormals_mode)
     {
         constexpr int BLOCK_SIZE = 256;
@@ -171,7 +171,7 @@ namespace
         cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
         const BinaryKParamsT<carrier_t<scalar_t>> p =
-            binaryK_params<carrier_t<scalar_t>>(K, P, bias, is_signed, saturation_mode, subnormals_mode);
+            binaryK_params<carrier_t<scalar_t>>(K, P, bias, is_signed, saturation_mode, domain, subnormals_mode);
         auto quantizer =
             BinaryKQuantizer<scalar_t, RoundMode::SR>{p, is_signed, subnormals_mode, prng_bits};
 
@@ -204,7 +204,8 @@ namespace
             return;
         RoundMode round_mode_ = static_cast<RoundMode>(round_mode);
         SubnormalsMode subnormals_mode_ = static_cast<SubnormalsMode>(subnormals_mode);
-        SaturationMode saturation_mode_ = static_cast<SaturationMode>(saturation_mode);
+        const SaturationMode saturation_mode_ = saturation_of(static_cast<int>(saturation_mode));
+        const Domain domain_ = domain_of(static_cast<int>(saturation_mode));
 
         const int K_ = static_cast<int>(K);
         const int P_ = static_cast<int>(P);
@@ -220,13 +221,13 @@ namespace
             {
                 binaryK_kernel_impl<scalar_t>(
                     p_a, p_o, size, K_, P_, bias_, is_signed,
-                    round_mode_, saturation_mode_, subnormals_mode_);
+                    round_mode_, saturation_mode_, domain_, subnormals_mode_);
             }
             else
             {
                 binaryK_kernel_sr_impl<scalar_t>(
                     p_a, p_o, size, K_, P_, bias_, prng_bits_, is_signed,
-                    saturation_mode_, subnormals_mode_);
+                    saturation_mode_, domain_, subnormals_mode_);
             } });
     }
 

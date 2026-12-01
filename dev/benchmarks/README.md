@@ -78,7 +78,7 @@ were taken out of this folder on 2026-11-12 for this reason.
 | tool | measures | run |
 |---|---|---|
 | `cpu_gemm_ab.cpp` | the shipped CPU GEMM kernel outside torch, built against two header trees (`git archive <commit> mptorch/csrc`) with the extension's host flags; `MPTORCH_CPU_SIMD=0` keeps the scalar loop; `-DMPTORCH_AB_ODD` (with `cpu/gemm_odd_tile.cpp` linked) adds the odd carrier step's GEMMs | `--threads N --reps R [--n SIZE] [--only NAME]`, the two binaries alternated |
-| `gemm_sr_ab.cu` | the shipped CUDA GEMM under SR, against two header trees: binaryK and superfp macs, and the fixed-point GEMM's carrier path and integer accumulator (`-DMPTORCH_AB_NO_FIXEDPOINT` for a tree from before it) | the two binaries alternated |
+| `gemm_sr_ab.cu` | the shipped CUDA GEMM under SR (or the mode `-DMPTORCH_AB_ROUND=RZ` names), against two header trees: binaryK and superfp macs, and the fixed-point GEMM's carrier path and integer accumulator (`-DMPTORCH_AB_NO_FIXEDPOINT` for a tree from before it) | the two binaries alternated |
 | `gemm_f64_unroll.cu` | the shipped binary64 GEMM kernels at other K-loop unrolls (`MPTORCH_GEMM_F64_UNROLL`) | one build per factor |
 | `benchmark_qmatmul.py` | the batched GEMM against a loop of 2D calls, and the accumulators against NAIVE | `--device cuda`, `--n` |
 | `benchmark_qlayers.py` | `QLinear`/`QConv2d` with quantizers; `conv-gemm`: the gathered conv ops against `unfold` and cuDNN | `layers`, `conv-gemm` |

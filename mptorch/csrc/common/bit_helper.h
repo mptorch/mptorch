@@ -697,9 +697,8 @@ struct NormalRangeParamsT
 // the way IEEE P3109 assigns them (arXiv:2606.04028, Section VII): of the
 // top binade's 2^man_bits codes, the last `reserved_codes` hold no finite
 // value, and max_num is the largest code left. binaryK and superfp both
-// reserve P3109's codes: +infinity except under SAT_FINITE (that is, in the
-// extended domain, SAT_FINITE_EXTENDED included) and, in an unsigned format,
-// the NaN above it.
+// reserve P3109's codes: +infinity in the extended domain (modes.h's Domain)
+// and, in an unsigned format, the NaN above it.
 //
 // With man_bits <= 1 the reserved codes can outnumber the top binade's, and
 // the largest finite code is then one or two binades lower. A format whose
@@ -1081,6 +1080,11 @@ enum class UnderflowMode
 // was finite and there is nothing to propagate). Non-finite inputs never get
 // here: every cast sends them to saturate_nonfinite before it rounds.
 //
+// This is the clip of a magnitude rounded to nearest, away from zero, to odd
+// or stochastically. A magnitude rounded toward zero takes
+// clip_normal_range_magnitude_toward_zero below, because SatNone gives it
+// the largest finite value instead of infinity.
+//
 // clip_normal_range_exponent below is this function plus the sign, and its
 // note says which callers want which.
 template <UnderflowMode U, class W>
@@ -1143,10 +1147,51 @@ CUDA_HOST_DEVICE_INLINE W clip_normal_range_exponent(W old_num, W quantized_num,
     return magnitude | (sign & -(W)(magnitude != 0));
 }
 
+// The clip of a magnitude rounded toward zero: cast_absolute_down's and
+// cast_superfp_absolute_down's, which serve RZ on either sign, RD on a
+// nonnegative input and RU on a negative one. That rounding never carries,
+// so its result is above max_num only when the input already is, and it
+// overflows to max_num under every saturation mode. SatFinite and
+// SatPropagate clamp any finite value that way. SatNone does it for exactly
+// these directions: IEEE P3109's interim report v4.1 (section 4.7.5, the
+// omega-Saturate rules for SatNone) gives TowardZero, and TowardNegative
+// above the largest finite value or TowardPositive below the smallest, the
+// extremal finite value rather than an infinity, as IEEE 754 does. Infinite
+// inputs never get here (saturate_nonfinite keeps them infinite outside
+// SatFinite). A rounding toward zero underflows to zero, so the floor's rule
+// is ZERO (binaryK) or NONE (superfp, whose normal arm has no floor).
+//
+// Unlike clip_normal_range_magnitude, it takes no input to test for zero: a
+// zero rounded toward zero is a zero magnitude once the mask clears a -0's
+// sign bit, which the floor flushes or, with no floor, returns, so a zero
+// input still gives P3109's unsigned zero. And the overflow is a min ahead
+// of the floor's compare rather than an arm beside it, which agrees because
+// max_num is either 0 or at least min_num (make_normal_range_params). Both
+// are for the GEMMs' K-loops, chains of dependent mac steps whose time is
+// each step's latency: the zero test became a third dependent select on
+// every step, and with it the CUDA RZ, RD and RU binaryK GEMMs were 1.4-4.2%
+// slower than with the clip this one replaced; in this form they are 4-8%
+// faster (dev/benchmarks/timing/gemm_sr_ab.cu, -DMPTORCH_AB_ROUND=RZ).
+template <UnderflowMode U, class W>
+CUDA_HOST_DEVICE_INLINE W clip_normal_range_magnitude_toward_zero(W quantized_num, W min_num, W max_num)
+{
+    static_assert(U == UnderflowMode::ZERO || U == UnderflowMode::NONE,
+                  "a rounding toward zero underflows to zero");
+    using F = WordTraits<W>;
+    quantized_num &= F::ABS_MASK;
+    quantized_num = quantized_num < max_num ? quantized_num : max_num;
+    if constexpr (U == UnderflowMode::ZERO)
+    {
+        if (quantized_num < min_num)
+            quantized_num = 0u;
+    }
+    return quantized_num;
+}
+
 // What an input whose exponent field is all ones (an infinity or a NaN)
 // becomes. A NaN passes through unchanged under every mode, payload
-// included. So does an infinity, except under P3109's SatFinite (SAT_FINITE
-// and SAT_FINITE_EXTENDED), which promises that every result is finite:
+// included. So does an infinity, except under P3109's SatFinite (SAT_FINITE,
+// in either domain), which promises that every result is finite:
 // there it becomes the format's largest finite magnitude, max_num, with the
 // input's sign, the same value an overflowing finite input saturates to
 // under those modes. Every integer-path cast's NaN/inf arm calls this; the
@@ -1158,8 +1203,15 @@ CUDA_HOST_DEVICE_INLINE W saturate_nonfinite(W target, SaturationMode saturation
 {
     using F = WordTraits<W>;
     bool is_inf = (target & F::MAN_MASK) == 0;
+    // The second test never holds: no SaturationMode is 3. It stays because
+    // this shape of the test is what the compilers were measured to handle
+    // best on this cold arm. With any single compare (five spellings tried),
+    // ptxas spilled the CUDA SR binaryK split GEMM at its 64-register cap
+    // (1.5% slower) and GCC unrolled and jammed one scalar CPU K-loop (the
+    // fused RNE GEMM 17% slower, the split one into the carrier 13%), which no
+    // loop pragma stops (dev/benchmarks/timing/gemm_sr_ab.cu, cpu_gemm_ab.cpp).
     bool clamps_inf =
-        saturation_mode == SaturationMode::SAT_FINITE || saturation_mode == SaturationMode::SAT_FINITE_EXTENDED;
+        saturation_mode == SaturationMode::SAT_FINITE || static_cast<int>(saturation_mode) == 3;
     return (is_inf && clamps_inf) ? ((target & F::SIGN_MASK) | max_num) : target;
 }
 

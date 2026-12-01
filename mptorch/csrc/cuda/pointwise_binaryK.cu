@@ -12,6 +12,6 @@ namespace mptorch::pointwise_cuda
       using scalar_t = decltype(tag);
       constexpr RoundMode RM = decltype(mode)::value;
       run<scalar_t, RM>(l, mptorch::pointwise::make_binaryK_round<carrier_t<scalar_t>, RM>(
-                               f.K, f.P, f.bias, f.is_signed, f.spec, f.saturation, f.subnormals)); });
+                               f.K, f.P, f.bias, f.is_signed, f.spec, f.saturation, f.domain, f.subnormals)); });
   }
 } // namespace mptorch::pointwise_cuda

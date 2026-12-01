@@ -71,8 +71,9 @@ class ScaledQuant:
 
     Scaling pairs naturally with saturating formats: under
     ``SaturationMode.SAT_FINITE``, the largest element lands on ``target`` in
-    every rounding mode, whereas ``SAT_NONE`` can carry it to infinity under
-    directed or stochastic rounding.
+    every rounding mode, whereas ``SAT_NONE`` can carry it to infinity when it
+    rounds away from zero (``RU`` on a positive peak, ``RD`` on a negative one,
+    or stochastic rounding).
 
     Args:
         fmt: Target format (:class:`~mptorch.BinaryK`,

@@ -219,7 +219,7 @@ namespace
           for (SubnormalsMode sub :
                {SubnormalsMode::SUBNORMALS, SubnormalsMode::NORMALS, SubnormalsMode::EXTENDED_NORMALS})
           {
-            BinaryKParamsT<T> p = make_binaryK_params<T>(f.man, f.exp, f.bias, is_signed, sat,
+            BinaryKParamsT<T> p = make_binaryK_params<T>(f.man, f.exp, f.bias, is_signed, sat, default_domain(sat),
                                                          sub == SubnormalsMode::EXTENDED_NORMALS);
             binaryK_casts(d, xs, is_signed, sub, p);
             if constexpr (std::is_same_v<T, float>)
@@ -263,7 +263,7 @@ namespace
       for (bool is_signed : {true, false})
         for (SaturationMode sat : {SaturationMode::SAT_NONE, SaturationMode::SAT_FINITE})
         {
-          SuperfpParamsT<T> p = make_superfp_params<T>(f.man, f.exp, f.binades, f.bias, is_signed, sat);
+          SuperfpParamsT<T> p = make_superfp_params<T>(f.man, f.exp, f.binades, f.bias, is_signed, sat, default_domain(sat));
           superfp_casts(d, xs, is_signed, p, f.man);
           if constexpr (std::is_same_v<T, float>)
             if (p.fast_rne)

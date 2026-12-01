@@ -46,7 +46,7 @@ from mptorch.number import (
     SuperFP,
 )
 from mptorch.number.base import _report_per_call
-from mptorch.number.binaryk import _binaryK_findings, check_binaryK_storage
+from mptorch.number.binaryk import _binaryK_findings, _check_binaryK_storage
 from mptorch.number.block import (
     _block_label,
     _block_storage_findings,
@@ -54,6 +54,7 @@ from mptorch.number.block import (
     check_block_carrier,
     check_block_storage,
 )
+from mptorch.number.modes import _saturation_code
 
 from ._accumulate import _checked_block_size
 from ._checks import (
@@ -916,17 +917,18 @@ class _BlockGemmSpec(NamedTuple):
 
 
 def _binaryK_fields(f: BinaryK | None) -> tuple[Any, ...]:
-    """A binaryK format as the op's fields, (quant, K, P, bias, is_signed, saturation,
-    subnormals, prng_bits), with ``quant`` False and placeholders for ``None``."""
+    """A binaryK format as the op's fields, (quant, K, P, bias, is_signed, saturation
+    code, subnormals, prng_bits), with ``quant`` False and placeholders for ``None``."""
     if f is None:
         return (False, 0, 0, 0, True, 0, 0, 0)
+    assert f.domain is not None  # resolved by BinaryK.__post_init__
     return (
         True,
         f.K,
         f.P,
         f.bias,
         f.is_signed,
-        f.saturation.value,
+        _saturation_code(f.saturation, f.domain),
         f.subnormals.value,
         f.prng_bits,
     )
@@ -954,7 +956,7 @@ def _block_gemm_spec(
     rounded = []
     for f in (acc, outer):
         if f is not None:
-            fmt = (f.K, f.P, f.bias, f.is_signed, f.saturation, f.subnormals)
+            fmt = (f.K, f.P, f.bias, f.is_signed, f.saturation, f.domain, f.subnormals)
             rounded.append((_binaryK_findings, (*fmt, f.prng_bits)))
     findings = _format_findings(rounded)
     last = (
@@ -966,8 +968,16 @@ def _block_gemm_spec(
     if last is not None:
         stored = (
             (
-                check_binaryK_storage,
-                (last.K, last.P, last.bias, last.is_signed, last.saturation, last.subnormals),
+                _check_binaryK_storage,
+                (
+                    last.K,
+                    last.P,
+                    last.bias,
+                    last.is_signed,
+                    last.saturation,
+                    last.domain,
+                    last.subnormals,
+                ),
             ),
         )
     a = _binaryK_fields(acc)

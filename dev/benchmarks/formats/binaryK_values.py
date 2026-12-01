@@ -21,10 +21,10 @@ The code points, for a format with exponent width E and precision P:
 * a signed format spends the code with the sign bit set and no magnitude --
   what a binary float would read as -0.0 -- on its single NaN, which is why
   the kernels never return -0.0; an unsigned format spends its top code on it;
-* the extended domain (``SAT_NONE``, ``SAT_PROPAGATE``, ``SAT_FINITE_EXTENDED``)
-  spends the top remaining magnitude code on an infinity, the finite domain
-  (``SAT_FINITE``) does not, and that one code is the whole difference between
-  them.
+* the extended domain (``--domain extended``, the default for ``SAT_NONE`` and
+  ``SAT_PROPAGATE``) spends the top remaining magnitude code on an infinity,
+  the finite domain (``--domain finite``, ``SAT_FINITE``'s default) does not,
+  and that one code is the whole difference between them.
 
 Examples::
 
@@ -58,7 +58,24 @@ import random
 import sys
 from fractions import Fraction
 
-SATURATIONS = ("SAT_NONE", "SAT_FINITE", "SAT_PROPAGATE", "SAT_FINITE_EXTENDED")
+SATURATIONS = ("SAT_NONE", "SAT_FINITE", "SAT_PROPAGATE")
+DOMAINS = ("finite", "extended")
+
+
+def resolve_saturation(saturation: str, domain: str | None) -> tuple[str, str]:
+    """The (saturation mode, domain) pair a format stores, by name: a ``None``
+    domain is the mode's default (finite for SAT_FINITE, extended otherwise),
+    and SAT_PROPAGATE in the finite domain is SAT_FINITE, which P3109 makes it
+    there. SAT_NONE in the finite domain is not implemented."""
+    if domain is None:
+        return saturation, "finite" if saturation == "SAT_FINITE" else "extended"
+    if domain == "finite":
+        if saturation == "SAT_NONE":
+            raise ValueError("SAT_NONE in the finite domain is not implemented")
+        return "SAT_FINITE", domain
+    return saturation, domain
+
+
 SUBNORMALS = ("SUBNORMALS", "NORMALS", "EXTENDED_NORMALS")
 
 
@@ -172,13 +189,13 @@ def enumerate_format(
     P: int,
     bias: int,
     is_signed: bool,
-    saturation: str,
+    domain: str,
     subnormals: str,
     codes: list[int] | None = None,
 ) -> list[Entry]:
     """Every code point of the format -- or, given ``codes``, those magnitude
-    codes and their negatives."""
-    extended = saturation != "SAT_FINITE"
+    codes and their negatives. ``domain`` is ``"finite"`` or ``"extended"``."""
+    extended = domain == "extended"
     top_magnitude, nan_code = _top_magnitude(K, is_signed)
     inf_magnitude = top_magnitude if extended else None
 
@@ -239,6 +256,7 @@ def verify(entries: list[Entry], args: argparse.Namespace) -> int:
     import torch
 
     from mptorch.number import (
+        Domain,
         FormatRangeWarning,
         RoundMode,
         SaturationMode,
@@ -278,7 +296,7 @@ def verify(entries: list[Entry], args: argparse.Namespace) -> int:
     # in the extended domain, where the format has the code and the cast
     # clamps it to the largest finite value, as it does any overflow.
     want = x.clone()
-    if args.saturation == "SAT_FINITE_EXTENDED" and x.numel():
+    if args.saturation == "SAT_FINITE" and args.domain == "extended" and x.numel():
         top = x[torch.isfinite(x)].abs().max()
         want = torch.where(torch.isinf(x), torch.copysign(top, x), x)
     below = 0
@@ -294,6 +312,7 @@ def verify(entries: list[Entry], args: argparse.Namespace) -> int:
             is_signed=args.signed,
             rounding_mode=mode,
             saturation_mode=SaturationMode[args.saturation],
+            domain=Domain[args.domain.upper()],
             subnormals_mode=SubnormalsMode[args.subnormals],
         )
         wrong = (got != want) | (torch.signbit(got) != torch.signbit(want))
@@ -313,6 +332,7 @@ def verify(entries: list[Entry], args: argparse.Namespace) -> int:
                 is_signed=args.signed,
                 rounding_mode=mode,
                 saturation_mode=SaturationMode[args.saturation],
+                domain=Domain[args.domain.upper()],
                 subnormals_mode=SubnormalsMode[args.subnormals],
             )
             below += int(((g != xs) | (torch.signbit(g) != torch.signbit(xs))).sum())
@@ -324,6 +344,7 @@ def verify(entries: list[Entry], args: argparse.Namespace) -> int:
             is_signed=args.signed,
             rounding_mode=mode,
             saturation_mode=SaturationMode[args.saturation],
+            domain=Domain[args.domain.upper()],
             subnormals_mode=SubnormalsMode[args.subnormals],
         )
         if not bool(nan.isnan().item()):
@@ -360,6 +381,7 @@ def main() -> int:
     )
     p.add_argument("--unsigned", action="store_true", help="no sign bit; E = K - P + 1")
     p.add_argument("--saturation", choices=SATURATIONS, default="SAT_NONE")
+    p.add_argument("--domain", choices=DOMAINS, default=None, help="default: the saturation mode's")
     p.add_argument("--subnormals", choices=SUBNORMALS, default="SUBNORMALS")
     p.add_argument("--order", choices=("value", "code"), default="value")
     p.add_argument("--style", choices=("dec", "hex", "both"), default="dec")
@@ -382,6 +404,10 @@ def main() -> int:
     if args.P < 1 or args.K < args.P:
         p.error(f"needs 1 <= P <= K, got K={args.K}, P={args.P}")
     args.signed = not args.unsigned
+    try:
+        args.saturation, args.domain = resolve_saturation(args.saturation, args.domain)
+    except ValueError as e:
+        p.error(str(e))
     if args.signed and args.K == args.P:
         p.error("a signed format needs a bit for the sign: P < K")
     exp_bits = args.K - args.P if args.signed else args.K - args.P + 1
@@ -396,7 +422,7 @@ def main() -> int:
         args.P,
         args.bias,
         args.signed,
-        args.saturation,
+        args.domain,
         args.subnormals,
         sampled_codes(args.K, args.P, args.signed) if sample else None,
     )
@@ -421,10 +447,10 @@ def main() -> int:
         finite = [e for e in entries if e.kind == "finite"]
         mags = [abs(v) for v in (e.value for e in finite) if v not in (None, 0.0)]
         name = f"Binary{args.K}p{args.P}{'s' if args.signed else 'u'}"
-        name += "f" if args.saturation == "SAT_FINITE" else "e"
+        name += "f" if args.domain == "finite" else "e"
         print(
             f"{name}: E={exp_bits} P-1={args.P - 1} bias={args.bias} "
-            f"{args.saturation} {args.subnormals}\n"
+            f"{args.saturation} {args.domain} {args.subnormals}\n"
             f"  {len(entries)} code points: {len(finite)} finite, "
             f"{sum(e.kind == 'inf' for e in entries)} infinite, "
             f"{sum(e.kind == 'nan' for e in entries)} NaN, "

@@ -254,8 +254,9 @@ them exhaustively against PyTorch's float8 dtypes):
   ``BinaryK(8, 4, bias=7)`` has E4M3's exact finite values up to 448. Only
   overflow behavior differs: PyTorch's ``torch.float8_e4m3fn`` saturates all
   overflows (including infinities) to :math:`\pm 448`. ``BinaryK(8, 4, bias=7)``
-  matches that under ``SAT_FINITE_EXTENDED`` (except that zero is always
-  :math:`+0.0`), while returning :math:`\pm\infty` under ``SAT_NONE``,
+  matches that under ``SAT_FINITE`` in the extended domain
+  (``domain=Domain.EXTENDED``; except that zero is always :math:`+0.0`), while
+  returning :math:`\pm\infty` under ``SAT_NONE``,
   clamping only finite overflows under ``SAT_PROPAGATE``, and clamping to
   :math:`\pm 480` under ``SAT_FINITE``.
 
@@ -301,38 +302,44 @@ than to :math:`x_{\min}`.
 
 **Top of the range (:class:`~mptorch.SaturationMode` and :class:`~mptorch.Domain`):**
 
-P3109 separates two choices at the top of the range: the **domain** (whether
-the top code encodes :math:`\pm\infty` or a finite value) and the **saturation
-mode** (what happens on overflow). Because the finite domain allows only
-``SatFinite``, there are four valid combinations, each represented by a member
-of :class:`~mptorch.SaturationMode`:
+P3109 separates two choices at the top of the range, and MPTorch takes them
+apart as P3109 does: the **domain** (:class:`~mptorch.Domain`, whether the top
+code encodes :math:`\pm\infty` or a finite value, and so what ``max_finite``
+is) and the **saturation mode** (:class:`~mptorch.SaturationMode`, what happens
+on overflow). A format given no domain takes its mode's default: finite for
+``SAT_FINITE``, extended otherwise.
 
 ``SAT_FINITE``
-   P3109 ``SatFinite`` in the finite domain. The top mantissa code is a finite
-   number, and all overflows—including infinite inputs—clamp to it. Outputs
-   never contain infinities; NaNs pass through.
-``SAT_FINITE_EXTENDED``
-   P3109 ``SatFinite`` in the extended domain. Infinity codes remain reserved
-   (so ``max_finite`` matches ``SAT_PROPAGATE`` and ``SAT_NONE``), and all
-   overflows—including infinite inputs—clamp to ``max_finite``.
+   P3109 ``SatFinite``: all overflows—including infinite inputs—clamp to
+   ``max_finite``, so outputs never contain infinities; NaNs pass through. In
+   the finite domain (its default) the top mantissa code is a finite number;
+   in the extended domain the infinity codes stay reserved, so ``max_finite``
+   is the one ``SAT_PROPAGATE`` and ``SAT_NONE`` have.
 ``SAT_PROPAGATE``
-   P3109 ``SatPropagate`` in the extended domain. Finite inputs that overflow
-   (or round onto the reserved infinity code, like ``480`` below) clamp to
-   ``max_finite``, while infinite inputs stay infinite.
+   P3109 ``SatPropagate``. Finite inputs that overflow (or round onto the
+   reserved infinity code, like ``480`` below) clamp to ``max_finite``, while
+   infinite inputs stay infinite. A finite-domain format has no infinity, and
+   there P3109's ``SatPropagate`` clamps infinite inputs too, which is
+   ``SAT_FINITE`` exactly: such a format is stored as ``SAT_FINITE``.
 ``SAT_NONE``
-   P3109 ``SatNone`` in the extended domain (the default). Any value that
-   rounds past ``max_finite`` becomes :math:`\pm\infty`. Because P3109 rounds
-   *before* testing overflow, this holds even under directed modes like
-   round-toward-zero (``RZ``), unlike IEEE 754.
+   P3109 ``SatNone`` (the default, in the extended domain). A value that rounds
+   past ``max_finite`` becomes :math:`\pm\infty`, unless it was rounded
+   toward zero: ``RZ``, ``RD`` on a positive value and ``RU`` on a negative one
+   give :math:`\pm` ``max_finite`` instead, as in IEEE 754 (P3109's interim
+   report v4.1, section 4.7.5). P3109 rounds *before* testing overflow, so under
+   round-to-nearest a value just past ``max_finite`` that rounds back onto it
+   stays finite. Infinite inputs stay infinite in every rounding mode. In the
+   finite domain P3109 gives NaN where the extended domain gives an infinity;
+   MPTorch does not implement that yet, and ``domain=Domain.FINITE`` with
+   ``SAT_NONE`` raises ``ValueError``.
 
-You can also pass ``domain=`` alongside ``saturation=`` on ``BinaryK`` or
-``SuperFP``. For example,
-``BinaryK(8, 4, saturation=SAT_FINITE, domain=Domain.EXTENDED)`` resolves to
-``saturation=SAT_FINITE_EXTENDED`` and compares equal to it. Omitting
-``domain`` infers finite for ``SAT_FINITE`` and extended otherwise; passing
-``domain=Domain.FINITE`` with any mode other than ``SAT_FINITE`` raises
-``ValueError``. Flat functions such as :func:`~mptorch.quant.binaryK_quantize`
-take only ``SaturationMode``.
+``BinaryK`` and ``SuperFP`` take the pair as ``saturation=`` and ``domain=``;
+``BinaryK(8, 4, saturation=SAT_FINITE, domain=Domain.EXTENDED)`` is
+``Binary8p4se`` saturating at 224, and naming a mode's default domain spells
+the same format as leaving it out. The flat functions take the same pair, as
+``saturation_mode`` and ``domain`` (and ``acc_domain``, ``outer_domain``, ...
+beside each GEMM format's saturation mode). The kernels receive the two as one
+integer per format.
 
 .. literalinclude:: ../snippets/formats_modes.py
    :language: python
@@ -374,8 +381,6 @@ P3109 format ``Binary<K>p<P>se`` for every width the standard defines:
      - default ``bias``
    * - ``SatNone``, ``SatPropagate``, ``SatFinite``
      - ``SAT_NONE``, ``SAT_PROPAGATE``, ``SAT_FINITE``
-   * - extended domain + ``SatFinite`` (single enum for flat functions)
-     - ``SAT_FINITE_EXTENDED``
    * - ``NearestTiesToEven``, ``NearestTiesToAway``
      - ``RoundMode.RNE``, ``RoundMode.RNA``
    * - ``TowardPositive``, ``TowardNegative``, ``TowardZero``

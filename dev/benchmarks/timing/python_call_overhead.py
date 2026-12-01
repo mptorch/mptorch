@@ -66,6 +66,7 @@ import torch
 from torch import nn
 
 from mptorch import MXFP8_E4M3, BinaryK, FixedPoint, RoundMode, SuperFP
+from mptorch.number.modes import _saturation_code
 from mptorch.quant import (
     BlockQuant,
     QAffineFormats,
@@ -138,7 +139,8 @@ CASES: list[tuple[str, _GemmSpec, Call2D, object]] = [
 
 FXP = FixedPoint(8, 4)
 RNE = RoundMode.RNE.value
-SAT, SUB = BK.saturation.value, BK.subnormals.value
+assert BK.domain is not None  # resolved by BinaryK.__post_init__
+SAT, SUB = _saturation_code(BK.saturation, BK.domain), BK.subnormals.value
 _E = MXFP8_E4M3
 
 # name, the bare op on a tensor, the Quant, and the flat quantizer. The block

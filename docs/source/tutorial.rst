@@ -55,7 +55,8 @@ input (note that ``BinaryK`` uses P3109's single unsigned zero, returning
 formats differ slightly:
 
 - **E4M3:** ``BinaryK(8, 4, bias=7)`` has the exact finite value set of OCP
-  E4M3 (up to 448). Under ``SAT_FINITE_EXTENDED``, it matches PyTorch's
+  E4M3 (up to 448). Under ``SAT_FINITE`` in the extended domain
+  (``domain=Domain.EXTENDED``), it matches PyTorch's
   ``float8_e4m3fn`` overflow clamping to :math:`\pm 448` (whereas default
   ``SAT_NONE`` yields :math:`\pm\infty`, and ``SAT_FINITE`` unlocks 480).
 - **E5M2:** Because ``BinaryK`` uses its top exponent field for finite values

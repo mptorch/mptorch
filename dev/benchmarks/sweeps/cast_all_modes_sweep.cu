@@ -113,7 +113,7 @@ struct Cfg
     int man_bits, exp_bits, bias;
     int normal_binades; // superfp only
     bool is_signed;
-    SaturationMode sat;
+    RefSaturation sat;   // the mode and the domain (reference_casts.h)
     SubnormalsMode subm; // binaryK only
     int rand_bits;       // SR
 };
@@ -276,11 +276,12 @@ static void run_exhaustive(const Cfg &c, const BinaryKParams &bp, const SuperfpP
 }
 #endif
 
-static const char *sat_name(SaturationMode s)
+static const char *sat_name(RefSaturation s)
 {
-    return s == SaturationMode::SAT_NONE ? "SAT_NONE"
-         : s == SaturationMode::SAT_FINITE ? "SAT_FINITE"
-         : s == SaturationMode::SAT_FINITE_EXTENDED ? "SAT_FINITE_EXTENDED" : "SAT_PROPAGATE";
+    const bool extended = s.domain == Domain::EXTENDED;
+    return s.mode == SaturationMode::SAT_NONE ? (extended ? "SAT_NONE" : "SAT_NONE, finite")
+         : s.mode == SaturationMode::SAT_FINITE ? (extended ? "SAT_FINITE, extended" : "SAT_FINITE")
+         : extended ? "SAT_PROPAGATE" : "SAT_PROPAGATE, finite";
 }
 static const char *sub_name(SubnormalsMode s)
 {
@@ -292,9 +293,10 @@ static int failures = 0, checked = 0;
 
 static void run_case(const Cfg &c)
 {
-    BinaryKParams bp = make_binaryK_params(c.man_bits, c.exp_bits, c.bias, c.is_signed, c.sat,
+    BinaryKParams bp = make_binaryK_params(c.man_bits, c.exp_bits, c.bias, c.is_signed, c.sat.mode, c.sat.domain,
                                            c.subm == SubnormalsMode::EXTENDED_NORMALS);
-    SuperfpParams sp = make_superfp_params(c.man_bits, c.exp_bits, c.normal_binades, c.bias, c.is_signed, c.sat);
+    SuperfpParams sp = make_superfp_params(c.man_bits, c.exp_bits, c.normal_binades, c.bias, c.is_signed, c.sat.mode,
+                           c.sat.domain);
     Counts h;
     memset(&h, 0, sizeof(h));
     run_exhaustive(c, bp, sp, &h);
@@ -657,7 +659,8 @@ static void fx_sr_mean()
 static void host_list()
 {
     const SaturationMode O = SaturationMode::SAT_NONE, F = SaturationMode::SAT_FINITE,
-                         P = SaturationMode::SAT_PROPAGATE, X = SaturationMode::SAT_FINITE_EXTENDED;
+                         P = SaturationMode::SAT_PROPAGATE;
+    const RefSaturation X{SaturationMode::SAT_FINITE, Domain::EXTENDED}; // SatFinite, extended domain
     const SubnormalsMode S = SubnormalsMode::SUBNORMALS, N = SubnormalsMode::NORMALS,
                          E = SubnormalsMode::EXTENDED_NORMALS;
     printf("binaryK -- 2^32 inputs x 9 rounding modes per configuration\n");
@@ -973,7 +976,7 @@ static bool faithful32(const Cfg &c)
     if (c.man_bits < 0 || c.man_bits > 23 || c.man_bits + c.rand_bits > 23 || c.exp_bits < 1 || c.exp_bits > 30)
         return false;
     const int binades = 1 << c.exp_bits;
-    const int reserved = (c.sat != SaturationMode::SAT_FINITE) + (c.is_binaryK && !c.is_signed ? 1 : 0);
+    const int reserved = (c.sat.domain == Domain::EXTENDED) + (c.is_binaryK && !c.is_signed ? 1 : 0);
     const int codes = 1 << c.man_bits;
     int top_code = codes - 1 - reserved, top_field = binades - 1;
     while (top_code < 0)
@@ -1021,11 +1024,13 @@ static unsigned long long image_excused = 0;
 static void image_run(const Cfg &c, ImageCounts *h)
 {
     const bool ext = c.subm == SubnormalsMode::EXTENDED_NORMALS;
-    BinaryKParams bp32 = make_binaryK_params(c.man_bits, c.exp_bits, c.bias, c.is_signed, c.sat, ext);
-    SuperfpParams sp32 = make_superfp_params(c.man_bits, c.exp_bits, c.normal_binades, c.bias, c.is_signed, c.sat);
-    BinaryKParamsT<double> bp64 = make_binaryK_params<double>(c.man_bits, c.exp_bits, c.bias, c.is_signed, c.sat, ext);
+    BinaryKParams bp32 = make_binaryK_params(c.man_bits, c.exp_bits, c.bias, c.is_signed, c.sat.mode, c.sat.domain, ext);
+    SuperfpParams sp32 = make_superfp_params(c.man_bits, c.exp_bits, c.normal_binades, c.bias, c.is_signed, c.sat.mode,
+                           c.sat.domain);
+    BinaryKParamsT<double> bp64 = make_binaryK_params<double>(c.man_bits, c.exp_bits, c.bias, c.is_signed, c.sat.mode, c.sat.domain, ext);
     SuperfpParamsT<double> sp64 =
-        make_superfp_params<double>(c.man_bits, c.exp_bits, c.normal_binades, c.bias, c.is_signed, c.sat);
+        make_superfp_params<double>(c.man_bits, c.exp_bits, c.normal_binades, c.bias, c.is_signed, c.sat.mode,
+                           c.sat.domain);
 
     // the top of SR's carrier-arithmetic region, as a magnitude
     double sr_below;
@@ -1081,7 +1086,7 @@ static void image_case(Cfg c)
     }
 }
 
-static Cfg image_cfg(bool binaryK, int man, int e, int bias, int nb, bool sgn, SaturationMode sat, SubnormalsMode sub)
+static Cfg image_cfg(bool binaryK, int man, int e, int bias, int nb, bool sgn, RefSaturation sat, SubnormalsMode sub)
 {
     return Cfg{binaryK, man, e, bias, nb, sgn, sat, sub, man + 8 <= 23 ? 8 : 23 - man};
 }
@@ -1240,13 +1245,14 @@ static void image_host_list()
 static void short_list()
 {
     const SaturationMode O = SaturationMode::SAT_NONE, F = SaturationMode::SAT_FINITE,
-                         P = SaturationMode::SAT_PROPAGATE, X = SaturationMode::SAT_FINITE_EXTENDED;
+                         P = SaturationMode::SAT_PROPAGATE;
+    const RefSaturation X{SaturationMode::SAT_FINITE, Domain::EXTENDED}; // SatFinite, extended domain
     const SubnormalsMode S = SubnormalsMode::SUBNORMALS, N = SubnormalsMode::NORMALS,
                          E = SubnormalsMode::EXTENDED_NORMALS;
-    auto bk = [](int man, int e, int bias, bool sgn, SaturationMode sat, SubnormalsMode sub) {
+    auto bk = [](int man, int e, int bias, bool sgn, RefSaturation sat, SubnormalsMode sub) {
         run_case(image_cfg(true, man, e, bias, 1, sgn, sat, sub));
     };
-    auto sf = [](int man, int e, int nb, int bias, bool sgn, SaturationMode sat) {
+    auto sf = [](int man, int e, int nb, int bias, bool sgn, RefSaturation sat) {
         run_case(image_cfg(false, man, e, bias, nb, sgn, sat, SubnormalsMode::SUBNORMALS));
     };
     printf("short, binaryK -- 2^32 inputs x 9 rounding modes per configuration\n");
@@ -1343,7 +1349,8 @@ static void short_list()
 static void short_host_list()
 {
     const SaturationMode O = SaturationMode::SAT_NONE, F = SaturationMode::SAT_FINITE,
-                         P = SaturationMode::SAT_PROPAGATE, X = SaturationMode::SAT_FINITE_EXTENDED;
+                         P = SaturationMode::SAT_PROPAGATE;
+    const RefSaturation X{SaturationMode::SAT_FINITE, Domain::EXTENDED}; // SatFinite, extended domain
     const SubnormalsMode S = SubnormalsMode::SUBNORMALS;
     printf("short host list -- 2^32 inputs x 9 rounding modes per configuration\n");
     run_case(image_cfg(true, 3, 4, 8, 1, true, X, S));
@@ -1494,10 +1501,11 @@ static void sr_expect(float x, double lo, double hi, int n, long long expect[3])
 
 static SrMeanResult sr_mean_case(const Cfg &c, bool old)
 {
-    const BinaryKParams bp = make_binaryK_params(c.man_bits, c.exp_bits, c.bias, c.is_signed, c.sat,
+    const BinaryKParams bp = make_binaryK_params(c.man_bits, c.exp_bits, c.bias, c.is_signed, c.sat.mode, c.sat.domain,
                                                  c.subm == SubnormalsMode::EXTENDED_NORMALS);
     const SuperfpParams sp =
-        make_superfp_params(c.man_bits, c.exp_bits, c.normal_binades, c.bias, c.is_signed, c.sat);
+        make_superfp_params(c.man_bits, c.exp_bits, c.normal_binades, c.bias, c.is_signed, c.sat.mode,
+                           c.sat.domain);
     constexpr int RU = 2, RZ = 4, SR = 6;
     const int n = c.rand_bits;
 
