@@ -25,17 +25,6 @@ namespace mptorch_cpu
 {
   namespace
   {
-    template <RoundMode RM>
-    [[gnu::always_inline]] inline float cast(float x, const BinaryKParams &p)
-    {
-#if defined(MPTORCH_FAST_CAST)
-      if constexpr (RM == RoundMode::RNE)
-        return cast_binaryK_rne_fast(x, p);
-      else
-#endif
-        return cast_binaryK_word<RM>(x, p);
-    }
-
     // No __restrict__: the in-place op passes a == o, which the loop allows,
     // since element i is read before it is written and nothing else is.
     template <RoundMode RM>
@@ -43,9 +32,18 @@ namespace mptorch_cpu
                                             const BinaryKParams &params)
     {
       const BinaryKParams p = params;
+#if defined(MPTORCH_FAST_CAST)
+      if constexpr (RM == RoundMode::RNE)
+      {
 #pragma omp simd
-      for (int64_t i = 0; i < n; ++i)
-        o[i] = cast<RM>(a[i], p);
+        for (int64_t i = 0; i < n; ++i)
+          o[i] = cast_binaryK_rne_fast(a[i], p);
+      }
+      else
+#endif
+      {
+        cast_binaryK_word_span<RM>(a, o, n, p);
+      }
     }
 
 // One mode's loop for one instruction set.

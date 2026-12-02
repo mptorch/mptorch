@@ -192,27 +192,22 @@ namespace mptorch::gemm_cpu
         if constexpr (KIND == 6) // FusedMacOdd::step: add(odd::fma(a, b, acc))
         {
           ops.template products<true>(a_pack + k, tk, b, sums, u, ti, tj);
-#pragma omp simd
-          for (int64_t l = 0; l < n; ++l)
-            sums[l] = cast_binaryK_word<RM>(u[l], pa);
+          cast_binaryK_word_span<RM>(u, sums, n, pa);
         }
         else if constexpr (KIND == 5) // ... over an IdentityAdder: acc + mul(odd::mul(a, b))
         {
           ops.template products<false>(a_pack + k, tk, b, sums, t, ti, tj);
+          cast_binaryK_word_span<RM>(t, t, n, pm);
 #pragma omp simd
           for (int64_t l = 0; l < n; ++l)
-            sums[l] = sums[l] + cast_binaryK_word<RM>(t[l], pm);
+            sums[l] = sums[l] + t[l];
         }
         else // SplitMacOdd::step: add(odd::add(acc, mul(odd::mul(a, b))))
         {
           ops.template products<false>(a_pack + k, tk, b, sums, t, ti, tj);
-#pragma omp simd
-          for (int64_t l = 0; l < n; ++l)
-            t[l] = cast_binaryK_word<RM>(t[l], pm);
+          cast_binaryK_word_span<RM>(t, t, n, pm);
           ops.odd_sums(sums, t, u, n);
-#pragma omp simd
-          for (int64_t l = 0; l < n; ++l)
-            sums[l] = cast_binaryK_word<RM>(u[l], pa);
+          cast_binaryK_word_span<RM>(u, sums, n, pa);
         }
       }
     }

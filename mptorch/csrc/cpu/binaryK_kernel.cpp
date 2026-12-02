@@ -83,7 +83,7 @@ namespace
           mptorch_cpu::vector_quants.run[static_cast<int>(round_mode)];
       if (f && mptorch_cpu::vector_quant_format(round_mode, subnormals_mode, p))
       {
-        at::parallel_for(0, size, mptorch_cpu::quant_grain_size, [=](int64_t begin, int64_t end)
+        at::parallel_for(0, size, mptorch_cpu::simd_quant_grain_size, [=](int64_t begin, int64_t end)
                          { f(a + begin, o + begin, end - begin, p); });
         return;
       }

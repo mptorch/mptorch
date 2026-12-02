@@ -40,7 +40,7 @@ namespace
   void run_rne_blocks(const pw::Call<scalar_t, ArithStep> &call,
                       const mptorch::pointwise::BinaryKRound<float, RoundMode::RNE> &round)
   {
-    at::parallel_for(0, call.g.numel, mptorch_cpu::quant_grain_size, [&](int64_t begin, int64_t end)
+    at::parallel_for(0, call.g.numel, mptorch_cpu::simd_quant_grain_size, [&](int64_t begin, int64_t end)
                      {
       const pw::Call<scalar_t, ArithStep> c = call;
       const auto r = round;
@@ -86,7 +86,7 @@ namespace
   void run_vec_blocks(const pw::BlockDriver<float> &driver, mptorch_cpu::VectorQuantFn vfn,
                       const BinaryKParams &p)
   {
-    at::parallel_for(0, driver.numel, mptorch_cpu::quant_grain_size, [&](int64_t begin, int64_t end)
+    at::parallel_for(0, driver.numel, mptorch_cpu::simd_quant_grain_size, [&](int64_t begin, int64_t end)
                      {
       const pw::BlockDriver<float> d = driver;
       alignas(64) float t[pw::POINTWISE_BLOCK];

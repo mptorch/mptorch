@@ -41,6 +41,12 @@ namespace mptorch_cpu
   // so that this header need not include ATen/TensorIterator.h for the
   // constant.
   constexpr int64_t quant_grain_size = 2048;
+
+  // Larger grain for SIMD-vectorized float32 quantizers and pointwise ops:
+  // vectorized casts run 8-16 elements per iteration, so 4096-8192 elements
+  // take only a few microseconds and cost less on one thread than waking the
+  // thread pool, while 16384+ elements still split across threads.
+  constexpr int64_t simd_quant_grain_size = 8192;
 }
 
 // o[i] = quant(a[i]) for i in [0, size), in parallel chunks of at least

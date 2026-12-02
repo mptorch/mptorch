@@ -3,13 +3,32 @@
 
 #include "../common/format_host.h"
 #include "../quant_ops.h"
+#include "fixedpoint_quant_vector.h"
 #include "pointwise_kernel.h"
+#include <algorithm>
 
 using at::Tensor;
 
 namespace
 {
   namespace pw = mptorch_cpu::pointwise;
+
+  void run_vec_blocks(const pw::BlockDriver<float> &driver, mptorch_cpu::FixedPointVectorFn vfn,
+                      const mptorch::gemm::FixedPointFast &fast)
+  {
+    at::parallel_for(0, driver.numel, mptorch_cpu::simd_quant_grain_size,
+                     [&](int64_t begin, int64_t end)
+                     {
+      const pw::BlockDriver<float> d = driver;
+      alignas(64) float t[pw::POINTWISE_BLOCK];
+      for (int64_t j0 = begin; j0 < end; j0 += pw::POINTWISE_BLOCK)
+      {
+        const int64_t n = std::min(pw::POINTWISE_BLOCK, end - j0);
+        d.step_fn(d.ctx, j0, n, t);
+        vfn(t, t, n, fast);
+        d.store_fn(d.o, j0, t, n);
+      } });
+  }
 
   // The format's cast in the call's round mode, around either step.
   struct Launch
@@ -22,6 +41,23 @@ namespace
     void operator()(const C &c, uint64_t seed) const
     {
       using T = carrier_t<typename C::scalar_type>;
+      if constexpr (std::is_same_v<T, float>)
+      {
+        if (rm == RoundMode::RNE)
+        {
+          if (const mptorch_cpu::FixedPointVectorFn vfn = mptorch_cpu::fixedpoint_vector_quants.rne)
+          {
+            const FixedPointParams p = make_fixedpoint_params<float>(wl, fl, is_signed, symmetric);
+            const mptorch::gemm::FixedPointFast fast =
+                mptorch::gemm::make_fixedpoint_fast(wl, fl, is_signed, p);
+            if (fast.on)
+            {
+              run_vec_blocks(pw::make_driver(c), vfn, fast);
+              return;
+            }
+          }
+        }
+      }
       auto make = [&](auto m)
       {
         return mptorch::pointwise::make_fixedpoint_round<T, decltype(m)::value>(

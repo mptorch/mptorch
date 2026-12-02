@@ -244,6 +244,23 @@ CUDA_HOST_DEVICE_INLINE BinaryKParamsT<T> make_binaryK_params(int man_bits, int 
 CUDA_HOST_DEVICE_INLINE float cast_binaryK_rne_fast(float origin_float, const MPTORCH_THREAD BinaryKParams &p)
 {
     using F = FloatTraits<float>;
+    // Fast path for normal in-range values [min_num, max_num]: since both
+    // endpoints are exact format values and RNE is monotone, no value in this
+    // range can underflow, overflow, or be non-finite, so the Veltkamp split
+    // alone (3 FP32 ops) is exact. Checked with one unsigned range compare so
+    // warps without subnormals/overflows skip the subnormal magic add, clamps,
+    // and overflow selects.
+#if defined(__CUDA_ARCH__)
+    {
+        const uint32_t target = reinterpret_cast<const uint32_t &>(origin_float);
+        const uint32_t ax_bits = target & F::ABS_MASK;
+        if ((ax_bits - p.min_num) <= (p.max_num - p.min_num))
+        {
+            float t = F::rn_mul(p.fast_split_c, origin_float);
+            return F::rn_sub(t, F::rn_sub(t, origin_float));
+        }
+    }
+#endif
     float ax = fabsf(origin_float);
     // Clamp before rounding, so that the Veltkamp product cannot overflow;
     // anything at or above the clamp is out of the format's range anyway.
@@ -361,6 +378,44 @@ CUDA_HOST_DEVICE_INLINE T cast_binaryK_nearest_even(T origin_float, bool is_sign
     return quantized;
 }
 
+// Single-compare normal-range guard shared by the non-RNE deterministic casts:
+// returns true iff target lies in [p.min_num, +inf) (magnitude for signed
+// formats, value for unsigned formats) and the format has both a representable
+// carrier floor and a finite maximum. Inputs passing this guard cannot be zero,
+// negative for an unsigned format, subnormal, infinite, or NaN, and rounding
+// cannot carry them to zero, so the fast path needs only bitwise rounding,
+// overflow clamping, and sign restoration.
+template <class T>
+CUDA_HOST_DEVICE_INLINE bool in_binaryK_normal_range(typename FloatTraits<T>::word_t target,
+                                                     bool is_signed,
+                                                     const MPTORCH_THREAD BinaryKParamsT<T> &p)
+{
+    using F = FloatTraits<T>;
+    using word_t = typename F::word_t;
+    const word_t lo = p.min_num;
+    if (lo == 0 || p.max_num == 0)
+        return false;
+    const word_t wmask = is_signed ? F::ABS_MASK : ~word_t(0);
+    return ((target & wmask) - lo) < (F::INF_BITS - lo);
+}
+
+template <class W>
+CUDA_HOST_DEVICE_INLINE W binaryK_overflow_away_bits(SaturationRule saturation_rule, W max_num)
+{
+    using F = WordTraits<W>;
+#if defined(__CUDA_ARCH__)
+    return (saturation_rule == SaturationRule::SAT_NONE_EXTENDED) ? W(F::INF_BITS)
+         : (saturation_rule == SaturationRule::SAT_NONE_FINITE)   ? quiet_nan_bits<W>()
+                                                                  : max_num;
+#else
+    return (saturation_rule == SaturationRule::SAT_FINITE ||
+            saturation_rule == SaturationRule::SAT_PROPAGATE)
+               ? max_num
+               : ((saturation_rule == SaturationRule::SAT_NONE_FINITE) ? quiet_nan_bits<W>()
+                                                                       : W(F::INF_BITS));
+#endif
+}
+
 // Rounds to nearest, ties away from zero. It reads the same BinaryKParamsT as
 // RNE, as every mode here does; round_shift is the one field it does not use.
 template <class T>
@@ -369,11 +424,21 @@ CUDA_HOST_DEVICE_INLINE T cast_binaryK_nearest_away(T origin_float, bool is_sign
 {
     using F = FloatTraits<T>;
     using word_t = typename F::word_t;
+    const word_t target = reinterpret_cast<const MPTORCH_THREAD word_t &>(origin_float);
+    if (in_binaryK_normal_range<T>(target, is_signed, p))
+    {
+        const word_t ax = target & F::ABS_MASK;
+        word_t q = (ax + p.round_tie) & ~p.round_mask;
+        if (q > p.max_num)
+            q = binaryK_overflow_away_bits(p.saturation_rule, p.max_num);
+        const word_t out = q | (target & F::SIGN_MASK);
+        return reinterpret_cast<const MPTORCH_THREAD T &>(out);
+    }
+
     if (MPTORCH_NEGATIVE_TO_UNSIGNED(origin_float, is_signed))
         return T(0);
 
-    word_t target, quantize_bits;
-    target = reinterpret_cast<const MPTORCH_THREAD word_t &>(origin_float);
+    word_t quantize_bits;
     T quantized;
 
     int target_exp = (int)((target >> F::MAN_BITS) & F::FIELD_MASK) - F::BIAS;
@@ -413,11 +478,22 @@ CUDA_HOST_DEVICE_INLINE T cast_binaryK_odd(T origin_float, bool is_signed, Subno
 {
     using F = FloatTraits<T>;
     using word_t = typename F::word_t;
+    const word_t target = reinterpret_cast<const MPTORCH_THREAD word_t &>(origin_float);
+    if (p.man_bits > 0 && in_binaryK_normal_range<T>(target, is_signed, p))
+    {
+        const word_t ax = target & F::ABS_MASK;
+        const word_t sticky = (ax & p.round_mask) != 0 ? (p.round_mask + word_t(1)) : word_t(0);
+        word_t q = (ax & ~p.round_mask) | sticky;
+        if (q > p.max_num)
+            q = binaryK_overflow_away_bits(p.saturation_rule, p.max_num);
+        const word_t out = q | (target & F::SIGN_MASK);
+        return reinterpret_cast<const MPTORCH_THREAD T &>(out);
+    }
+
     if (MPTORCH_NEGATIVE_TO_UNSIGNED(origin_float, is_signed))
         return T(0);
 
-    word_t target, quantize_bits;
-    target = reinterpret_cast<const MPTORCH_THREAD word_t &>(origin_float);
+    word_t quantize_bits;
     T quantized;
 
     int target_exp = (int)((target >> F::MAN_BITS) & F::FIELD_MASK) - F::BIAS;
@@ -549,13 +625,28 @@ CUDA_HOST_DEVICE_INLINE T cast_absolute_down(T origin_float, SubnormalsMode subn
     return quantized;
 }
 
-// The three directed modes (toward +inf, toward -inf, toward zero), built
-// from the two magnitude helpers above: rounding a negative value toward +inf
-// is rounding its magnitude toward zero, and so on.
+// The three directed modes (toward +inf, toward -inf, toward zero): normal
+// inputs take a single-compare branchless fast path directly on the word;
+// values outside the normal range fall back to the two magnitude helpers above.
 template <class T>
 CUDA_HOST_DEVICE_INLINE T cast_binaryK_up(T origin_float, bool is_signed, SubnormalsMode subnormals,
                                           const MPTORCH_THREAD BinaryKParamsT<T> &p)
 {
+    using F = FloatTraits<T>;
+    using word_t = typename F::word_t;
+    const word_t target = reinterpret_cast<const MPTORCH_THREAD word_t &>(origin_float);
+    if (in_binaryK_normal_range<T>(target, is_signed, p))
+    {
+        const word_t sign = target & F::SIGN_MASK;
+        const word_t ax = target & F::ABS_MASK;
+        const bool away = (sign == 0);
+        word_t q = (ax + (away ? p.round_mask : word_t(0))) & ~p.round_mask;
+        if (q > p.max_num)
+            q = away ? binaryK_overflow_away_bits(p.saturation_rule, p.max_num) : p.max_num;
+        const word_t out = q | sign;
+        return reinterpret_cast<const MPTORCH_THREAD T &>(out);
+    }
+
     if (MPTORCH_NEGATIVE_TO_UNSIGNED(origin_float, is_signed))
         return T(0);
 
@@ -576,6 +667,21 @@ template <class T>
 CUDA_HOST_DEVICE_INLINE T cast_binaryK_down(T origin_float, bool is_signed, SubnormalsMode subnormals,
                                             const MPTORCH_THREAD BinaryKParamsT<T> &p)
 {
+    using F = FloatTraits<T>;
+    using word_t = typename F::word_t;
+    const word_t target = reinterpret_cast<const MPTORCH_THREAD word_t &>(origin_float);
+    if (in_binaryK_normal_range<T>(target, is_signed, p))
+    {
+        const word_t sign = target & F::SIGN_MASK;
+        const word_t ax = target & F::ABS_MASK;
+        const bool away = (sign != 0);
+        word_t q = (ax + (away ? p.round_mask : word_t(0))) & ~p.round_mask;
+        if (q > p.max_num)
+            q = away ? binaryK_overflow_away_bits(p.saturation_rule, p.max_num) : p.max_num;
+        const word_t out = q | sign;
+        return reinterpret_cast<const MPTORCH_THREAD T &>(out);
+    }
+
     if (MPTORCH_NEGATIVE_TO_UNSIGNED(origin_float, is_signed))
         return T(0);
 
@@ -591,10 +697,26 @@ template <class T>
 CUDA_HOST_DEVICE_INLINE T cast_binaryK_zero(T origin_float, bool is_signed, SubnormalsMode subnormals,
                                             const MPTORCH_THREAD BinaryKParamsT<T> &p)
 {
+    using F = FloatTraits<T>;
+    using word_t = typename F::word_t;
+    const word_t target = reinterpret_cast<const MPTORCH_THREAD word_t &>(origin_float);
+    if (in_binaryK_normal_range<T>(target, is_signed, p))
+    {
+        const word_t ax = target & F::ABS_MASK;
+        word_t q = ax & ~p.round_mask;
+        if (q > p.max_num)
+            q = p.max_num;
+        const word_t out = q | (target & F::SIGN_MASK);
+        return reinterpret_cast<const MPTORCH_THREAD T &>(out);
+    }
+
+    if (MPTORCH_NEGATIVE_TO_UNSIGNED(origin_float, is_signed))
+        return T(0);
+
     if (MPTORCH_IS_NONNEGATIVE(origin_float))
-        return cast_binaryK_down(origin_float, is_signed, subnormals, p);
+        return cast_absolute_down(origin_float, subnormals, p);
     else
-        return cast_binaryK_up(origin_float, is_signed, subnormals, p);
+        return negate_magnitude(cast_absolute_down(flip_sign(origin_float), subnormals, p));
 }
 
 // Stochastic rounding: P3109's StochasticA, B or C with N random bits, as

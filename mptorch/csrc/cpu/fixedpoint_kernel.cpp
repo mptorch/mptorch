@@ -2,6 +2,7 @@
 #include "../common/stochastic_host.h"
 #include "../common/modes.h"
 #include "../common/dispatch.h"
+#include "fixedpoint_quant_vector.h"
 #include "utils.h"
 #include <ATen/ops/empty_like.h>
 
@@ -40,6 +41,25 @@ namespace
   {
     const FixedPointParamsT<carrier_t<scalar_t>> p = make_fixedpoint_params<carrier_t<scalar_t>>(
         wl, fl, IsSigned, symmetric);
+
+    if constexpr (std::is_same_v<scalar_t, float>)
+    {
+      if (round_mode == RoundMode::RNE)
+      {
+        if (const mptorch_cpu::FixedPointVectorFn vfn = mptorch_cpu::fixedpoint_vector_quants.rne)
+        {
+          const mptorch::gemm::FixedPointFast fast =
+              mptorch::gemm::make_fixedpoint_fast(wl, fl, IsSigned, p);
+          if (fast.on)
+          {
+            at::parallel_for(0, size, mptorch_cpu::simd_quant_grain_size,
+                             [=](int64_t begin, int64_t end)
+                             { vfn(a + begin, o + begin, end - begin, fast); });
+            return;
+          }
+        }
+      }
+    }
 
     switch (round_mode)
     {

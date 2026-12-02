@@ -18,6 +18,7 @@
 #include "../common/scaled_quant_host.h"
 #include "../common/stochastic_host.h"
 #include "binaryK_quant_vector.h"
+#include "fixedpoint_quant_vector.h"
 #include "utils.h"
 #include <ATen/ops/empty_like.h>
 #include <algorithm>
@@ -131,9 +132,10 @@ namespace
   // n elements of `buf` in place.
   template <typename T, class QuantBlock>
   void scaled_kernel_block(const void *a, void *o, mptorch::GemmDtype dt, int64_t size, const T *s,
-                           mptorch::ScaleLayout l, QuantBlock quant_block)
+                           mptorch::ScaleLayout l, QuantBlock quant_block,
+                           int64_t grain = mptorch_cpu::quant_grain_size)
   {
-    at::parallel_for(0, size, mptorch_cpu::quant_grain_size, [=](int64_t begin, int64_t end)
+    at::parallel_for(0, size, grain, [=](int64_t begin, int64_t end)
                      {
       alignas(64) T buf[SCALED_BLOCK];
       int64_t row = begin / l.cols;
@@ -248,7 +250,8 @@ namespace
         if (mptorch_cpu::vector_quant_format(round_mode, sm, p))
         {
           scaled_kernel_block<float>(a, o, dt, size, s, l,
-                                     [=](float *buf, int64_t n) { vfn(buf, buf, n, p); });
+                                     [=](float *buf, int64_t n) { vfn(buf, buf, n, p); },
+                                     mptorch_cpu::simd_quant_grain_size);
           return;
         }
       }
@@ -384,6 +387,24 @@ namespace
                               RoundMode round_mode)
   {
     const FixedPointParamsT<T> p = make_fixedpoint_params<T>(wl, fl, IsSigned, symmetric);
+    if constexpr (std::is_same_v<T, float>)
+    {
+      if (round_mode == RoundMode::RNE)
+      {
+        if (const mptorch_cpu::FixedPointVectorFn vfn = mptorch_cpu::fixedpoint_vector_quants.rne)
+        {
+          const mptorch::gemm::FixedPointFast fast =
+              mptorch::gemm::make_fixedpoint_fast(wl, fl, IsSigned, p);
+          if (fast.on)
+          {
+            scaled_kernel_block<float>(a, o, dt, size, s, l,
+                                       [=](float *buf, int64_t n) { vfn(buf, buf, n, fast); },
+                                       mptorch_cpu::simd_quant_grain_size);
+            return;
+          }
+        }
+      }
+    }
     switch (round_mode)
     {
     case RoundMode::RNE:

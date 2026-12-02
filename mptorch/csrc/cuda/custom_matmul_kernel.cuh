@@ -657,6 +657,19 @@ namespace mptorch::gemm_cuda
             }
             else
             {
+                // Every non-positional accumulator draws a fixed 0, 1, 2, or 4
+                // Philox words per K-step, so after every BLOCKSIZE (16) slab
+                // rng.state is guaranteed to wrap back to 0. Re-asserting
+                // state = 0 here lets nvcc constant-propagate PhiloxEngine's
+                // 4-word refill cadence across the unrolled slab, eliminating
+                // the per-step refill checks, 4-way word switches, and the live
+                // state register (and compiles away completely on deterministic
+                // modes where rng is never read).
+                if constexpr (requires { acc.rng.state; })
+                {
+                    if constexpr (UNROLL == BLOCKSIZE)
+                        acc.rng.state = 0;
+                }
 #pragma unroll UNROLL
                 for (int dotIdx = 0; dotIdx < BLOCKSIZE; ++dotIdx)
                 {

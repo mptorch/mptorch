@@ -217,6 +217,68 @@ namespace binaryk_word
     const uint32_t qn = clip_signed<UnderflowMode::AWAY>(w, qn_r, p);
     return (te < p.min_exp) ? qs : ((te == 128) ? nonfinite(w, p) : qn);
   }
+
+  // Overflow replacement when rounding away from zero (RNA, RO, and the
+  // away-from-zero direction of RU/RD): matches clip_magnitude's ovf_away.
+  inline uint32_t overflow_away(const BinaryKParams &p)
+  {
+    return (p.saturation_rule == SaturationRule::SAT_NONE_EXTENDED) ? INF
+         : (p.saturation_rule == SaturationRule::SAT_NONE_FINITE)   ? quiet_nan_bits<uint32_t>()
+                                                                    : p.max_num;
+  }
+
+  // Whether `p` has a representable carrier normal floor and finite maximum so
+  // that any signed SUBNORMALS word with magnitude 0 (±0.0) or in
+  // [p.min_num, INF) can use cast_normal below.
+  inline bool normal_word_fast_ok(const BinaryKParams &p)
+  {
+    return !p.round_bypass && p.min_num != 0u && p.min_num < INF && p.max_num != 0u &&
+           p.max_num < INF;
+  }
+
+  // Fast branchless cast for a signed SUBNORMALS input whose magnitude is
+  // either 0 (±0.0) or in [p.min_num, INF), for a format with
+  // normal_word_fast_ok(p). Bit-identical to cast_binaryK_word<RM> on that
+  // domain, without subnormal variable shifts, underflow clipping, or
+  // nonfinite handling.
+  template <RoundMode RM>
+  inline float cast_normal(float x, const BinaryKParams &p, uint32_t ovf_away)
+  {
+    const uint32_t w = word(x);
+    const uint32_t ax = w & ABS;
+    const uint32_t sign = w & SIGN;
+    const uint32_t rm = p.round_mask;
+    uint32_t q;
+    if constexpr (RM == RoundMode::RZ)
+    {
+      q = ax & ~rm;
+      q = (q > p.max_num) ? p.max_num : q;
+    }
+    else if constexpr (RM == RoundMode::RNA)
+    {
+      q = (ax + p.round_tie) & ~rm;
+      q = (q > p.max_num) ? ovf_away : q;
+    }
+    else if constexpr (RM == RoundMode::RO)
+    {
+      q = (ax & ~rm) | (uint32_t((ax & rm) != 0u) * (rm + 1u));
+      q = (q > p.max_num) ? ovf_away : q;
+    }
+    else
+    {
+      static_assert(RM == RoundMode::RU || RM == RoundMode::RD, "RNA, RU, RD, RZ or RO");
+      // Arithmetic right shift broadcasts the sign bit: ~0u for negative, 0u
+      // for nonnegative. RD rounds away from zero for negative words, RU for
+      // nonnegative words. For ±0.0 (ax == 0), (0 + (rm & away_mask)) & ~rm
+      // is 0 regardless of away_mask, and the zero mask below returns +0.0.
+      const uint32_t neg_mask = static_cast<uint32_t>(static_cast<int32_t>(w) >> 31);
+      const uint32_t away_mask = (RM == RoundMode::RD) ? neg_mask : ~neg_mask;
+      q = (ax + (rm & away_mask)) & ~rm;
+      const uint32_t ovf = p.max_num ^ ((ovf_away ^ p.max_num) & away_mask);
+      q = (q > p.max_num) ? ovf : q;
+    }
+    return value(q | (sign & -uint32_t(q != 0u)));
+  }
 } // namespace binaryk_word
 
 // Whether a format's casts in these modes may take the forms below: a signed
@@ -260,6 +322,73 @@ inline float cast_binaryK_word(float x, const BinaryKParams &p)
       return value(nonneg ? r : negate(r));
     }
   }
+}
+
+// Casts `n` binary32 values from `src` into `dst` (aliasing allowed when
+// `src == dst`). Processes strips of STRIP elements, taking the normal-or-zero
+// fast path whenever every lane in the strip is ±0.0 or in [p.min_num, INF),
+// and falling back to full cast_binaryK_word<RM> on any strip that contains a
+// subnormal, infinity, or NaN.
+template <RoundMode RM, int64_t STRIP = 16>
+[[gnu::always_inline]] inline void cast_binaryK_word_span(const float *src, float *dst, int64_t n,
+                                                          const BinaryKParams &p)
+{
+  if (binaryk_word::normal_word_fast_ok(p))
+  {
+    const uint32_t lo = p.min_num;
+    const uint32_t span = binaryk_word::INF - lo;
+    const uint32_t ovf_away = binaryk_word::overflow_away(p);
+    int64_t i = 0;
+    for (; i + STRIP <= n; i += STRIP)
+    {
+      uint32_t any_bad = 0u;
+#pragma omp simd reduction(| : any_bad)
+      for (int64_t k = 0; k < STRIP; ++k)
+      {
+        const uint32_t ax = binaryk_word::word(src[i + k]) & binaryk_word::ABS;
+        any_bad |= static_cast<uint32_t>((ax != 0u) & ((ax - lo) >= span));
+      }
+      if (__builtin_expect(any_bad == 0u, 1))
+      {
+#pragma omp simd
+        for (int64_t k = 0; k < STRIP; ++k)
+          dst[i + k] = binaryk_word::cast_normal<RM>(src[i + k], p, ovf_away);
+      }
+      else
+      {
+#pragma omp simd
+        for (int64_t k = 0; k < STRIP; ++k)
+          dst[i + k] = cast_binaryK_word<RM>(src[i + k], p);
+      }
+    }
+    if (i < n)
+    {
+      const int64_t rem = n - i;
+      uint32_t any_bad = 0u;
+#pragma omp simd reduction(| : any_bad)
+      for (int64_t k = 0; k < rem; ++k)
+      {
+        const uint32_t ax = binaryk_word::word(src[i + k]) & binaryk_word::ABS;
+        any_bad |= static_cast<uint32_t>((ax != 0u) & ((ax - lo) >= span));
+      }
+      if (__builtin_expect(any_bad == 0u, 1))
+      {
+#pragma omp simd
+        for (int64_t k = 0; k < rem; ++k)
+          dst[i + k] = binaryk_word::cast_normal<RM>(src[i + k], p, ovf_away);
+      }
+      else
+      {
+#pragma omp simd
+        for (int64_t k = 0; k < rem; ++k)
+          dst[i + k] = cast_binaryK_word<RM>(src[i + k], p);
+      }
+    }
+    return;
+  }
+#pragma omp simd
+  for (int64_t i = 0; i < n; ++i)
+    dst[i] = cast_binaryK_word<RM>(src[i], p);
 }
 
 #endif

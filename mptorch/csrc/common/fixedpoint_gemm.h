@@ -652,8 +652,7 @@ namespace mptorch::gemm
 
   CUDA_HOST_DEVICE_INLINE int64_t fx_floor_shr(int64_t v, int s)
   {
-    return v >= 0 ? static_cast<int64_t>(static_cast<uint64_t>(v) >> s)
-                  : -static_cast<int64_t>((static_cast<uint64_t>(-(v + 1)) >> s) + 1);
+    return v >> s;
   }
 
   // `frac * 2^k`, floored, for k of either sign: 2^k = 2^-s for a right shift.
@@ -688,24 +687,34 @@ namespace mptorch::gemm
     if (s == 0)
       return x; // nothing below the step (callers never pass a sticky value here)
     const int64_t q = fx_floor_shr(x, s);
-    const uint64_t rem = static_cast<uint64_t>(x - fx_shl(q, s)); // in [0, 2^s)
-    if (rem == 0 && !sticky)
-      return q;
-    const uint64_t mid = uint64_t(1) << (s - 1); // not `half`, an MSL type
+    const uint64_t rem = static_cast<uint64_t>(x) & ((uint64_t(1) << s) - 1); // in [0, 2^s)
     if constexpr (RM == RoundMode::RNE)
-      return q + ((rem > mid || (rem == mid && (sticky || (q & 1)))) ? 1 : 0);
+    {
+      const uint64_t mid = uint64_t(1) << (s - 1); // not `half`, an MSL type
+      const uint64_t up =
+          uint64_t(rem > mid) |
+          (uint64_t(rem == mid) & (uint64_t(sticky) | (static_cast<uint64_t>(q) & uint64_t(1))));
+      return q + static_cast<int64_t>(up);
+    }
     else if constexpr (RM == RoundMode::RNA)
-      return q + ((rem > mid || (rem == mid && (sticky || !neg))) ? 1 : 0);
+    {
+      const uint64_t mid = uint64_t(1) << (s - 1);
+      const uint64_t up =
+          uint64_t(rem > mid) | (uint64_t(rem == mid) & (uint64_t(sticky) | uint64_t(!neg)));
+      return q + static_cast<int64_t>(up);
+    }
     else if constexpr (RM == RoundMode::RU)
-      return q + 1;
+      return q + static_cast<int64_t>(uint64_t(rem != 0) | uint64_t(sticky));
     else if constexpr (RM == RoundMode::RD)
       return q;
     else if constexpr (RM == RoundMode::RZ)
-      return q + (neg ? 1 : 0);
+      return q + static_cast<int64_t>((uint64_t(rem != 0) | uint64_t(sticky)) & uint64_t(neg));
     else if constexpr (RM == RoundMode::RO)
-      return q | 1;
+      return q | static_cast<int64_t>(uint64_t(rem != 0) | uint64_t(sticky));
     else
     {
+      if (rem == 0 && !sticky)
+        return q;
       // |v|'s integer part and its fraction's bits in units of 2^-s, the
       // fraction's sticky part staying sticky
       int64_t mi;
@@ -854,27 +863,53 @@ namespace mptorch::gemm
       {
         const T p = a * b;
         const word_t word = draw(rng);
+#if !defined(__CUDA_ARCH__) && !defined(__METAL_VERSION__)
+        if (__builtin_expect(s == FIXEDPOINT_NAN_SUM || p != p, 0))
+          return FIXEDPOINT_NAN_SUM;
+#else
         if (s == FIXEDPOINT_NAN_SUM || p != p)
           return FIXEDPOINT_NAN_SUM;
+#endif
         const word_t w = reinterpret_cast<const MPTORCH_THREAD word_t &>(p);
         const bool p_neg = (w & F::SIGN_MASK) != 0;
         const word_t mag = w & F::ABS_MASK;
-#if defined(__METAL_VERSION__)
-        // on the words: p_top is a binary32 subnormal for a format whose top
-        // is below 2^-126, which the GPU's compare flushes to zero, and p is
-        // not a NaN here, so |p| >= p_top is the words' order
+        // p is non-NaN here, so comparing magnitudes on the word orders |p|
+        // against p_top exactly (and avoids subnormal flushing on Metal).
         const bool huge = mag >= reinterpret_cast<const MPTORCH_THREAD word_t &>(p_top);
+#if !defined(__CUDA_ARCH__) && !defined(__METAL_VERSION__)
+        if (__builtin_expect(huge && (!WRAP || mag >= F::INF_BITS), 0))
+          return p_neg ? lo : hi; // the sum saturates on the product's side
 #else
-        const bool huge = !(p < p_top && p > -p_top); // an infinity too
-#endif
         if (huge && (!WRAP || mag >= F::INF_BITS))
           return p_neg ? lo : hi; // the sum saturates on the product's side
-        // p = m * 2^e on the word
+#endif
+        // Deterministic fused steps always use guard == 2, letting the
+        // compiler constant-fold the shift, mask, and midpoint in round_sum.
+        const int g = (RM != RoundMode::SR) ? 2 : guard;
+        // p = m * 2^e on the word, aligned onto the grid 2^-(fl + g).
+        // On the host, avoid data-dependent branches on the shift direction
+        // and product sign (which mispredict on random products); on GPUs,
+        // compute only the taken shift so register pressure stays low.
         const int field = static_cast<int>(mag >> F::MAN_BITS);
+        const int e = (field == 0 ? 1 : field) - F::BIAS - F::MAN_BITS;
+        const int sh = e + acc_fl + g;
+#if !defined(__CUDA_ARCH__) && !defined(__METAL_VERSION__)
+        const uint64_t m = static_cast<uint64_t>(
+            (mag & F::MAN_MASK) | (field != 0 ? (word_t(1) << F::MAN_BITS) : word_t(0)));
+        const bool is_l = (sh >= 0) & (sh < 64);
+        const bool is_r = (sh < 0) & (sh > -64);
+        const unsigned lsh = is_l ? static_cast<unsigned>(sh) : 0u;
+        const unsigned rsh = is_r ? static_cast<unsigned>(-sh) : 0u;
+        const unsigned ldrop = is_r ? static_cast<unsigned>(64 + sh) : 0u;
+        const uint64_t pa = (is_l ? (m << lsh) : uint64_t(0)) | (is_r ? (m >> rsh) : uint64_t(0));
+        const uint64_t dropped = is_r ? (m << ldrop) : (sh <= -64 ? m : uint64_t(0));
+        const bool sticky = dropped != 0;
+        const uint64_t base = static_cast<uint64_t>(fx_shl(s, g));
+        const uint64_t sign_mask = p_neg ? ~uint64_t(0) : uint64_t(0);
+        const uint64_t ux = base + (pa ^ sign_mask) + (uint64_t(p_neg) & uint64_t(!sticky));
+#else
         const int64_t m = static_cast<int64_t>(
             field == 0 ? (mag & F::MAN_MASK) : ((mag & F::MAN_MASK) | (word_t(1) << F::MAN_BITS)));
-        const int e = (field == 0 ? 1 : field) - F::BIAS - F::MAN_BITS;
-        const int sh = e + acc_fl + guard; // m's shift onto the grid 2^-(fl + guard)
         int64_t pa;
         bool sticky = false;
         if (sh >= 0)
@@ -886,17 +921,15 @@ namespace mptorch::gemm
           sticky = d >= 64 ? m != 0 : (m - (kept << d)) != 0;
           pa = kept;
         }
-        // the magnitude's floor and sticky part, signed: -(pa + eps) is
-        // floor -pa - 1 with the complementary sticky part. The sum is taken
-        // modulo 2^64, on uint64, since under wrap-around pa can be 2^63.
-        const uint64_t base = static_cast<uint64_t>(fx_shl(s, guard));
+        const uint64_t base = static_cast<uint64_t>(fx_shl(s, g));
         const uint64_t ux = !p_neg ? base + static_cast<uint64_t>(pa)
                                    : base - static_cast<uint64_t>(pa) - (sticky ? 1u : 0u);
+#endif
         const int64_t x = static_cast<int64_t>(ux);
         // the sum's sign: the product's when it dominates (wrap-around past
         // the range, where x is only known modulo 2^64), x's own otherwise
         const bool neg = huge ? p_neg : x < 0;
-        return round_sum(x, sticky, guard, neg, word);
+        return round_sum(x, sticky, g, neg, word);
       }
     }
 

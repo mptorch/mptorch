@@ -76,24 +76,22 @@ namespace mptorch::gemm_cpu
         }
         if constexpr (KIND == 1) // SplitMac::step: add(acc + mul(a, b))
         {
+          cast_binaryK_word_span<RM>(t, t, n, pm);
 #pragma omp simd
           for (int64_t l = 0; l < n; ++l)
-            t[l] = cast_binaryK_word<RM>(t[l], pm);
-#pragma omp simd
-          for (int64_t l = 0; l < n; ++l)
-            sums[l] = cast_binaryK_word<RM>(sums[l] + t[l], pa);
+            t[l] = sums[l] + t[l];
+          cast_binaryK_word_span<RM>(t, sums, n, pa);
         }
         else if constexpr (KIND == 2) // ... over an IdentityAdder
         {
+          cast_binaryK_word_span<RM>(t, t, n, pm);
 #pragma omp simd
           for (int64_t l = 0; l < n; ++l)
-            sums[l] = sums[l] + cast_binaryK_word<RM>(t[l], pm);
+            sums[l] = sums[l] + t[l];
         }
         else // FusedMac::step: add(fma(a, b, acc))
         {
-#pragma omp simd
-          for (int64_t l = 0; l < n; ++l)
-            sums[l] = cast_binaryK_word<RM>(t[l], pa);
+          cast_binaryK_word_span<RM>(t, sums, n, pa);
         }
       }
     }
