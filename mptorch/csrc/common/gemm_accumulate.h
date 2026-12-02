@@ -203,22 +203,53 @@ struct StateTileView
 template <class T, class State>
 struct StateTile
 {
-    std::vector<State> states;
-    std::vector<PhiloxEngine> streams;
+    static constexpr bool use_inline_states =
+        (sizeof(State) * static_cast<size_t>(CPU_TILE_INLINE_CAP) <= 16384);
 
-    void resize(int64_t n)
+    struct EmptyInline
     {
-        states.resize(static_cast<size_t>(n));
-        streams.resize(static_cast<size_t>(n));
+    };
+    struct AlignedInline
+    {
+        alignas(64) State buf[CPU_TILE_INLINE_CAP];
+    };
+
+    [[no_unique_address]] std::conditional_t<use_inline_states, AlignedInline, EmptyInline>
+        inline_states;
+    std::vector<State> heap_states;
+    std::vector<PhiloxEngine> streams;
+    State *states_ptr = nullptr;
+    PhiloxEngine *rng_ptr = nullptr;
+
+    MPTORCH_TILE_NOINLINE void resize(int64_t n, bool use_rng = true)
+    {
+        if constexpr (use_inline_states)
+        {
+            states_ptr = inline_states.buf;
+        }
+        else
+        {
+            heap_states.resize(static_cast<size_t>(n));
+            states_ptr = heap_states.data();
+        }
+        if (use_rng)
+        {
+            streams.resize(static_cast<size_t>(n));
+            rng_ptr = streams.data();
+        }
+        else
+        {
+            rng_ptr = cpu_dummy_rng_streams();
+        }
     }
 
-    StateTileView<State> view() { return {states.data(), streams.data()}; }
+    StateTileView<State> view() { return {states_ptr, rng_ptr}; }
 
     // Resets the whole state of the first `n` elements to zero for a new
     // tile. (A TreeState's levels would not need it, since they are written
     // before they are read, but its total does, and one fill is simpler than
     // two rules.)
-    void begin(int64_t n) { std::fill_n(states.data(), static_cast<size_t>(n), State{}); }
+    void begin(int64_t n) { std::fill_n(states_ptr, static_cast<size_t>(n), State{}); }
 
     void seed_rng(int64_t idx, uint64_t seed, uint64_t subsequence, uint64_t offset = 0)
     {
@@ -227,7 +258,7 @@ struct StateTile
         e.set_offset(offset);
     }
 
-    T finalize(int64_t idx) const { return states[static_cast<size_t>(idx)].result(); }
+    T finalize(int64_t idx) const { return states_ptr[static_cast<size_t>(idx)].result(); }
 };
 #endif // !__METAL_VERSION__
 

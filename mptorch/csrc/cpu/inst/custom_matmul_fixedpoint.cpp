@@ -16,9 +16,9 @@ namespace mptorch::gemm_cpu
   using mptorch::gemm::FixedPointSplitArgs;
 
   template void CpuBackend::launch_as<float, FixedPointSplitArgs>(
-      const GemmShape &, const FixedPointSplitArgs &, const CpuBackend::LaunchContext &);
+      const GemmShape &, const FixedPointSplitArgs &, const CpuBackend::LaunchContext &, const TileSource<float> &);
   template void CpuBackend::launch_as<float, FixedPointIntSplitArgs<false>>(
-      const GemmShape &, const FixedPointIntSplitArgs<false> &, const CpuBackend::LaunchContext &);
+      const GemmShape &, const FixedPointIntSplitArgs<false> &, const CpuBackend::LaunchContext &, const TileSource<float> &);
   template void CpuBackend::launch_as<float, FixedPointIntSplitArgs<true>>(
-      const GemmShape &, const FixedPointIntSplitArgs<true> &, const CpuBackend::LaunchContext &);
+      const GemmShape &, const FixedPointIntSplitArgs<true> &, const CpuBackend::LaunchContext &, const TileSource<float> &);
 } // namespace mptorch::gemm_cpu

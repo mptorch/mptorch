@@ -13,7 +13,7 @@ namespace mptorch::gemm_cpu
   using mptorch::gemm::SuperfpFusedMixedArgs;
 
   template void CpuBackend::launch_as<double, SuperfpFusedArgs>(
-      const GemmShape &, const SuperfpFusedArgs &, const CpuBackend::LaunchContext &);
+      const GemmShape &, const SuperfpFusedArgs &, const CpuBackend::LaunchContext &, const TileSource<double> &);
   template void CpuBackend::launch_as<double, SuperfpFusedMixedArgs>(
-      const GemmShape &, const SuperfpFusedMixedArgs &, const CpuBackend::LaunchContext &);
+      const GemmShape &, const SuperfpFusedMixedArgs &, const CpuBackend::LaunchContext &, const TileSource<double> &);
 } // namespace mptorch::gemm_cpu

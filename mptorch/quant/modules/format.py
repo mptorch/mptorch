@@ -90,6 +90,11 @@ class QAffineFormats(nn.Module):
         recompute_weight: Same policy for the weight and ``weight_quant``.
             ``None`` defaults to ``True`` for every layer because the raw
             weight stays alive as the layer parameter. Default: ``None``
+        compact_saved: If ``True``, a saved ``float32`` quantized operand whose
+            format fits losslessly in ``float16`` or ``bfloat16`` is stored in
+            that 16-bit dtype and widened back in backward, halving saved
+            activation memory without changing any bit of any gradient.
+            Default: ``True``
 
     Example::
 
@@ -137,6 +142,7 @@ class QAffineFormats(nn.Module):
         bwd_wgrad_math: Callable | None = None,
         recompute_input: bool | None = None,
         recompute_weight: bool | None = None,
+        compact_saved: bool = True,
     ):
         super().__init__()
 
@@ -153,6 +159,7 @@ class QAffineFormats(nn.Module):
 
         self.recompute_input = recompute_input
         self.recompute_weight = recompute_weight
+        self.compact_saved = compact_saved
 
 
 class QMatmulFormats(nn.Module):
@@ -201,6 +208,9 @@ class QMatmulFormats(nn.Module):
             recomputation for any callable, as in :class:`QAffineFormats`.
             Default: ``None``
         recompute_b: Same policy for ``b`` and ``b_quant``. Default: ``None``
+        compact_saved: If ``True``, a saved ``float32`` quantized operand whose
+            format fits losslessly in ``float16`` or ``bfloat16`` is stored in
+            that 16-bit dtype and widened back in backward. Default: ``True``
 
     Example::
 
@@ -234,6 +244,7 @@ class QMatmulFormats(nn.Module):
         bwd_bgrad_math: Callable | None = None,
         recompute_a: bool | None = None,
         recompute_b: bool | None = None,
+        compact_saved: bool = True,
     ):
         super().__init__()
 
@@ -248,3 +259,4 @@ class QMatmulFormats(nn.Module):
 
         self.recompute_a = recompute_a
         self.recompute_b = recompute_b
+        self.compact_saved = compact_saved

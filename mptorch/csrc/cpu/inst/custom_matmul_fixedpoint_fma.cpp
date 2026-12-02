@@ -14,7 +14,7 @@ namespace mptorch::gemm_cpu
   using mptorch::gemm::FixedPointIntFusedArgs;
 
   template void CpuBackend::launch_as<float, FixedPointIntFusedArgs<false>>(
-      const GemmShape &, const FixedPointIntFusedArgs<false> &, const CpuBackend::LaunchContext &);
+      const GemmShape &, const FixedPointIntFusedArgs<false> &, const CpuBackend::LaunchContext &, const TileSource<float> &);
   template void CpuBackend::launch_as<float, FixedPointIntFusedArgs<true>>(
-      const GemmShape &, const FixedPointIntFusedArgs<true> &, const CpuBackend::LaunchContext &);
+      const GemmShape &, const FixedPointIntFusedArgs<true> &, const CpuBackend::LaunchContext &, const TileSource<float> &);
 } // namespace mptorch::gemm_cpu

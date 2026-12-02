@@ -111,12 +111,14 @@ class CustomArithMatmul(torch.autograd.Function):
             # _saved). A quantizer result that is not a tensor (a packed block
             # format, which the square-tiled slots of block_matmul_formats
             # return) is kept as it is.
+            compact_saved = getattr(formats, "compact_saved", True)
             q_a, saved_a, ctx.replay_a = quantize_operand(
                 a,
                 formats.a_quant,
                 getattr(formats, "recompute_a", None),
                 recompute_a,
                 ctx.needs_input_grad[1],
+                compact=compact_saved,
             )
             q_b, saved_b, ctx.replay_b = quantize_operand(
                 b,
@@ -124,6 +126,7 @@ class CustomArithMatmul(torch.autograd.Function):
                 getattr(formats, "recompute_b", None),
                 recompute_b,
                 ctx.needs_input_grad[0],
+                compact=compact_saved,
             )
 
             fwd_math = formats.fwd_math or CustomArithMatmul._default_fwd

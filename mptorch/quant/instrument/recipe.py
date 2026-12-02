@@ -405,6 +405,9 @@ class GemmFormats:
             pass, as in :class:`~mptorch.quant.QAffineFormats`. Default: ``None``.
         recompute_weight: Whether to re-quantize the saved weight (or ``b``) during the backward
             pass, as in :class:`~mptorch.quant.QAffineFormats`. Default: ``None``.
+        compact_saved: If ``True``, store saved ``float32`` quantized operands in ``float16`` or
+            ``bfloat16`` when their format fits losslessly, widening back in backward.
+            Default: ``True``.
         rotation: Hadamard rotation applied to forward pass operands along ``K`` and inverted on
             gradients. Default: ``None``.
 
@@ -435,6 +438,7 @@ class GemmFormats:
     bgrad_quant: Any = None
     recompute_input: bool | None = None
     recompute_weight: bool | None = None
+    compact_saved: bool = True
     rotation: Hadamard | None = None
 
     def __post_init__(self) -> None:
@@ -450,6 +454,8 @@ class GemmFormats:
         for name in ("recompute_input", "recompute_weight"):
             if getattr(self, name) is not None and not isinstance(getattr(self, name), bool):
                 raise TypeError(f"{name} is True, False or None, got {getattr(self, name)!r}")
+        if not isinstance(self.compact_saved, bool):
+            raise TypeError(f"compact_saved is True or False, got {self.compact_saved!r}")
         if self.rotation is not None and not isinstance(self.rotation, Hadamard):
             raise TypeError(f"rotation is a Hadamard or None, got {self.rotation!r}")
 
@@ -506,6 +512,7 @@ class GemmFormats:
         formats.bgrad_quant = _counting_quant(self.bgrad_quant, tally, "bgrad_quant")
         formats.recompute_input = self.recompute_input
         formats.recompute_weight = self.recompute_weight
+        formats.compact_saved = self.compact_saved
         formats._source = self
         return self._rotated(formats, ("input_quant", "weight_quant"), _AFFINE_GRADS)
 
@@ -679,6 +686,7 @@ class GemmFormats:
                 setattr(formats, slot, _counting_quant(value, _tally, name))
         formats.recompute_a = self.recompute_input
         formats.recompute_b = self.recompute_weight
+        formats.compact_saved = self.compact_saved
         if self.output_quant is not None and not self.palette:
             output = _counting_quant(self.output_quant, _tally, "output_quant")
             _with_output(formats, output, torch.matmul)

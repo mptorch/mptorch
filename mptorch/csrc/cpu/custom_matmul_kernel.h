@@ -1,13 +1,14 @@
 #pragma once
 
-// The CPU GEMM kernel, matmul_cpu_kernel_impl, and the four CpuBackend
-// templates that run it, all declared in cpu/gemm_backend.h: launch_as for
-// the NAIVE GEMM ops, launch_accumulated_as for the GEMM ops under KAHAN,
-// BLOCK and TREE (common/gemm_accumulate.h), launch_conv_as for the conv ops
-// and launch_block_as for the block GEMM. Only the instantiation units in
-// cpu/inst/ include this header, the odd ones through
-// cpu/custom_matmul_odd_kernel.h. The entry points (cpu/custom_*_entry.cpp)
-// see only the declarations, so they compile no kernel.
+// The CPU GEMM kernel, matmul_cpu_kernel_impl, and the two CpuBackend
+// templates that run it, declared in cpu/gemm_backend.h: launch_as for
+// the NAIVE and counted GEMM ops, and launch_accumulated_as for KAHAN,
+// BLOCK and TREE (common/gemm_accumulate.h). Dense GEMMs, gathered
+// convolutions, and block-format GEMMs share these instantiations via
+// TileSource<T>. Only the instantiation units in cpu/inst/ include this
+// header, the odd ones through cpu/custom_matmul_odd_kernel.h. The entry
+// points (cpu/custom_*_entry.cpp) see only the declarations, so they
+// compile no kernel.
 //
 // How the instantiations are divided among the units. Each file in cpu/inst/
 // holds nothing but explicit instantiations of these templates, for a few
@@ -228,10 +229,20 @@ namespace mptorch::gemm_cpu
     }
   }
 
+  // Keep the gathered and block-format tile packers out of line so that every
+  // dense GEMM instantiation emits only a cold call stub instead of inlining
+  // ConvGeom/block decode logic into each rounding-mode K-loop. As inline
+  // templates they remain COMDAT-deduplicated to one copy per carrier T.
+#if defined(__GNUC__) || defined(__clang__)
+#define MPTORCH_CPU_NOINLINE __attribute__((noinline))
+#else
+#define MPTORCH_CPU_NOINLINE
+#endif
+
   template <class T>
-  inline void store_gather_tile(void *C, mptorch::GemmDtype dt, const T *src,
-                                const mptorch::gemm::ConvGeom &g, int64_t bId, int64_t M,
-                                int64_t i0, int64_t j0, int64_t ti, int64_t tj)
+  MPTORCH_CPU_NOINLINE inline void store_gather_tile(void *C, mptorch::GemmDtype dt, const T *src,
+                                                     const mptorch::gemm::ConvGeom &g, int64_t bId, int64_t M,
+                                                     int64_t i0, int64_t j0, int64_t ti, int64_t tj)
   {
 #define MPTORCH_STORE_GATHER_TILE(S) store_gather_tile_impl<S, T>(C, src, g, bId, M, i0, j0, ti, tj)
     MPTORCH_GEMM_BY_DTYPE(dt, MPTORCH_STORE_GATHER_TILE)
@@ -239,9 +250,9 @@ namespace mptorch::gemm_cpu
   }
 
   template <class T>
-  inline void pack_gather_a(const void *A, mptorch::GemmDtype dt, T *dst,
-                            const mptorch::gemm::ConvGeom &g, int64_t bId, int64_t i0, int64_t k0,
-                            int64_t ti, int64_t tk)
+  MPTORCH_CPU_NOINLINE inline void pack_gather_a(const void *A, mptorch::GemmDtype dt, T *dst,
+                                                 const mptorch::gemm::ConvGeom &g, int64_t bId, int64_t i0, int64_t k0,
+                                                 int64_t ti, int64_t tk)
   {
 #define MPTORCH_PACK_GATHER_A(S) pack_gather_a_impl<S, T>(A, dst, g, bId, i0, k0, ti, tk)
     MPTORCH_GEMM_BY_DTYPE(dt, MPTORCH_PACK_GATHER_A)
@@ -249,9 +260,9 @@ namespace mptorch::gemm_cpu
   }
 
   template <class T>
-  inline void pack_gather_b(const void *B, mptorch::GemmDtype dt, T *dst,
-                            const mptorch::gemm::ConvGeom &g, int64_t bId, int64_t k0, int64_t j0,
-                            int64_t tk, int64_t tj)
+  MPTORCH_CPU_NOINLINE inline void pack_gather_b(const void *B, mptorch::GemmDtype dt, T *dst,
+                                                 const mptorch::gemm::ConvGeom &g, int64_t bId, int64_t k0, int64_t j0,
+                                                 int64_t tk, int64_t tj)
   {
 #define MPTORCH_PACK_GATHER_B(S) pack_gather_b_impl<S, T>(B, dst, g, bId, k0, j0, tk, tj)
     MPTORCH_GEMM_BY_DTYPE(dt, MPTORCH_PACK_GATHER_B)
@@ -265,8 +276,10 @@ namespace mptorch::gemm_cpu
   // scales). Like every pack, each decodes an element once per tile. `off`
   // is the batch element's offset into the codes, in bytes.
   template <class T>
-  void pack_block_a(const void *A, T *__restrict__ dst, const mptorch::gemm::BlockOperandT<T> &o,
-                    int64_t bId, int64_t off, int64_t i0, int64_t k0, int64_t ti, int64_t tk)
+  MPTORCH_CPU_NOINLINE inline void pack_block_a(const void *A, T *__restrict__ dst,
+                                                const mptorch::gemm::BlockOperandT<T> &o,
+                                                int64_t bId, int64_t off, int64_t i0, int64_t k0,
+                                                int64_t ti, int64_t tk)
   {
     for (int64_t i = 0; i < ti; ++i)
       for (int64_t k = 0; k < tk; ++k)
@@ -274,8 +287,10 @@ namespace mptorch::gemm_cpu
   }
 
   template <class T>
-  void pack_block_b(const void *B, T *__restrict__ dst, const mptorch::gemm::BlockOperandT<T> &o,
-                    int64_t bId, int64_t off, int64_t k0, int64_t j0, int64_t tk, int64_t tj)
+  MPTORCH_CPU_NOINLINE inline void pack_block_b(const void *B, T *__restrict__ dst,
+                                                const mptorch::gemm::BlockOperandT<T> &o,
+                                                int64_t bId, int64_t off, int64_t k0, int64_t j0,
+                                                int64_t tk, int64_t tj)
   {
     for (int64_t k = 0; k < tk; ++k)
       for (int64_t j = 0; j < tj; ++j)
@@ -309,28 +324,30 @@ namespace mptorch::gemm_cpu
   // tile. Without them the primary templates' switch would take its default
   // arm and read a float64 operand as float.
   template <>
-  inline void pack_gather_a<double>(const void *A, mptorch::GemmDtype, double *dst,
-                                    const mptorch::gemm::ConvGeom &g, int64_t bId, int64_t i0,
-                                    int64_t k0, int64_t ti, int64_t tk)
+  MPTORCH_CPU_NOINLINE inline void pack_gather_a<double>(const void *A, mptorch::GemmDtype, double *dst,
+                                                         const mptorch::gemm::ConvGeom &g, int64_t bId, int64_t i0,
+                                                         int64_t k0, int64_t ti, int64_t tk)
   {
     pack_gather_a_impl<double, double>(A, dst, g, bId, i0, k0, ti, tk);
   }
 
   template <>
-  inline void pack_gather_b<double>(const void *B, mptorch::GemmDtype, double *dst,
-                                    const mptorch::gemm::ConvGeom &g, int64_t bId, int64_t k0,
-                                    int64_t j0, int64_t tk, int64_t tj)
+  MPTORCH_CPU_NOINLINE inline void pack_gather_b<double>(const void *B, mptorch::GemmDtype, double *dst,
+                                                         const mptorch::gemm::ConvGeom &g, int64_t bId, int64_t k0,
+                                                         int64_t j0, int64_t tk, int64_t tj)
   {
     pack_gather_b_impl<double, double>(B, dst, g, bId, k0, j0, tk, tj);
   }
 
   template <>
-  inline void store_gather_tile<double>(void *C, mptorch::GemmDtype, const double *src,
-                                        const mptorch::gemm::ConvGeom &g, int64_t bId, int64_t M,
-                                        int64_t i0, int64_t j0, int64_t ti, int64_t tj)
+  MPTORCH_CPU_NOINLINE inline void store_gather_tile<double>(void *C, mptorch::GemmDtype, const double *src,
+                                                             const mptorch::gemm::ConvGeom &g, int64_t bId, int64_t M,
+                                                             int64_t i0, int64_t j0, int64_t ti, int64_t tj)
   {
     store_gather_tile_impl<double, double>(C, src, g, bId, M, i0, j0, ti, tj);
   }
+
+#undef MPTORCH_CPU_NOINLINE
 
   // The cache-tiled batched GEMM: C[b] = op(A[b]) @ op(B[b]) for each batch
   // element b, where op(X) is X transposed when the matching trans flag is
@@ -368,6 +385,8 @@ namespace mptorch::gemm_cpu
                               int64_t batch, int64_t stride_a, int64_t stride_b,
                               Accumulator acc_proto,
                               bool use_rng, uint64_t seed,
+                              const TileSource<typename Accumulator::value_t> &tile_src =
+                                  TileSource<typename Accumulator::value_t>::dense(),
                               PaletteArg<MIXED, typename Accumulator::mac_type> pal = {},
                               const int32_t *__restrict__ prec_idx = nullptr,
                               int64_t idx_row_stride = 0, int64_t idx_col_stride = 0,
@@ -418,8 +437,9 @@ namespace mptorch::gemm_cpu
       // SR. The Mac policy is not part of the tile: the call has one copy of
       // it (mac_single, below) or, on the palette path, a pointer per element
       // into the palette.
+      static_assert(TI * TJ <= CPU_TILE_INLINE_CAP);
       typename Accumulator::tile_type tile;
-      tile.resize(TI * TJ);
+      tile.resize(TI * TJ, use_rng);
       const auto tv = tile.view();
 
       // The single-format path's one Mac, copied into the task's frame
@@ -481,13 +501,7 @@ namespace mptorch::gemm_cpu
         // reduction, so a copy would only take frame space.
         if constexpr (MIXED)
         {
-          // The dense branch comes first, here and at the packs below. The
-          // parallel_for lambda captures by reference, and GCC lays out its
-          // closure in the order the body first names each variable,
-          // discarded branches included, so a gathered branch ahead of the
-          // dense one would reorder the captures and move the stack slots of
-          // every existing instantiation.
-          if constexpr (!mptorch::gemm::is_gathered_v<Accumulator>)
+          if (tile_src.kind != TileSource<T>::Kind::Gathered) [[likely]]
           {
             for (int64_t i = 0; i < ti; ++i)
               for (int64_t j = 0; j < tj; ++j)
@@ -500,15 +514,16 @@ namespace mptorch::gemm_cpu
             // A conv op's format map is indexed by the result tensor's
             // (sample, channel, position), and this tile's rows are channels
             // of one group (common/gemm_gather.h).
+            const mptorch::gemm::ConvGeom &geom = *tile_src.geom;
             int64_t b;
             int32_t grp;
-            mptorch::gemm::conv_batch(acc_proto.geom, bId, b, grp);
+            mptorch::gemm::conv_batch(geom, bId, b, grp);
             for (int64_t i = 0; i < ti; ++i)
               for (int64_t j = 0; j < tj; ++j)
                 slot_of[i * tj + j] =
                     &pal.slot(prec_idx[b * idx_batch_stride +
                                        mptorch::gemm::conv_result_row(grp, M, i0 + i) * idx_row_stride +
-                                       mptorch::gemm::conv_result_col(acc_proto.geom,
+                                       mptorch::gemm::conv_result_col(geom,
                                                                       static_cast<int32_t>(j0 + j)) *
                                            idx_col_stride]);
           }
@@ -517,28 +532,24 @@ namespace mptorch::gemm_cpu
         for (int64_t k0 = 0; k0 < K; k0 += TK)
         {
           int64_t tk = std::min<int64_t>(TK, K - k0);
-          // A gathered policy (the conv ops) packs the same tiles through its
-          // geometry, and nothing else in the loop changes for it. Every other
-          // policy compiles to the code it would without this branch; the
-          // branches are in the palette lookup's order, above.
-          if constexpr (!mptorch::gemm::is_gathered_v<Accumulator> &&
-                        !mptorch::gemm::is_blocked_v<Accumulator>)
+          // Dispatch tile packing once per 32 x 32 tile outside the K-loop.
+          if (tile_src.kind == TileSource<T>::Kind::Dense) [[likely]]
           {
             pack_a(A, dt, a_pack, M, K, trans_a, i0, k0, ti, tk, a_off);
             pack_b(B, dt, b_pack, K, N, trans_b, k0, j0, tk, tj, b_off);
           }
-          else if constexpr (mptorch::gemm::is_gathered_v<Accumulator>)
+          else if (tile_src.kind == TileSource<T>::Kind::Gathered)
           {
             static_assert(TK <= GATHER_TILE && TJ <= GATHER_TILE);
-            pack_gather_a(A, dt, a_pack, acc_proto.geom, bId, i0, k0, ti, tk);
-            pack_gather_b(B, dt, b_pack, acc_proto.geom, bId, k0, j0, tk, tj);
+            pack_gather_a(A, dt, a_pack, *tile_src.geom, bId, i0, k0, ti, tk);
+            pack_gather_b(B, dt, b_pack, *tile_src.geom, bId, k0, j0, tk, tj);
           }
           else
           {
-            // A blocked policy (the block GEMM) decodes its block-format
+            // A blocked call (the block GEMM) decodes its block-format
             // operands; for it, a_off and b_off are in bytes.
-            pack_block_a(A, a_pack, acc_proto.block_a, bId, a_off, i0, k0, ti, tk);
-            pack_block_b(B, b_pack, acc_proto.block_b, bId, b_off, k0, j0, tk, tj);
+            pack_block_a(A, a_pack, *tile_src.block_a, bId, a_off, i0, k0, ti, tk);
+            pack_block_b(B, b_pack, *tile_src.block_b, bId, b_off, k0, j0, tk, tj);
           }
           // A single-format binaryK GEMM in binary32 under RNE whose formats
           // admit it (rne_tile_kind) runs this K-block, the tk steps of the
@@ -622,10 +633,10 @@ namespace mptorch::gemm_cpu
           for (int64_t i = 0; i < ti; ++i)
             for (int64_t j = 0; j < tj; ++j)
               c_pack[i * tj + j] = tile.finalize(i * tj + j);
-          if constexpr (!mptorch::gemm::is_gathered_v<Accumulator>)
+          if (tile_src.kind != TileSource<T>::Kind::Gathered) [[likely]]
             store_tile(C, dt, c_pack, N, i0, j0, ti, tj, c_off);
           else
-            store_gather_tile(C, dt, c_pack, acc_proto.geom, bId, M, i0, j0, ti, tj);
+            store_gather_tile(C, dt, c_pack, *tile_src.geom, bId, M, i0, j0, ti, tj);
         }
         else
         {
@@ -634,7 +645,7 @@ namespace mptorch::gemm_cpu
           static_assert(!MIXED, "the fixed-point GEMM has no palette ops");
           if (mac_single.wide)
           {
-            if constexpr (!mptorch::gemm::is_gathered_v<Accumulator>)
+            if (tile_src.kind != TileSource<T>::Kind::Gathered) [[likely]]
             {
               double *__restrict__ dst = static_cast<double *>(C) + c_off;
               for (int64_t i = 0; i < ti; ++i)
@@ -648,7 +659,7 @@ namespace mptorch::gemm_cpu
               for (int64_t i = 0; i < ti; ++i)
                 for (int64_t j = 0; j < tj; ++j)
                   w_pack[i * tj + j] = Accumulator::result_wide(tile, i * tj + j, mac_single);
-              store_gather_tile(C, dt, w_pack, acc_proto.geom, bId, M, i0, j0, ti, tj);
+              store_gather_tile(C, dt, w_pack, *tile_src.geom, bId, M, i0, j0, ti, tj);
             }
           }
           else
@@ -656,10 +667,10 @@ namespace mptorch::gemm_cpu
             for (int64_t i = 0; i < ti; ++i)
               for (int64_t j = 0; j < tj; ++j)
                 c_pack[i * tj + j] = Accumulator::result(tile, i * tj + j, mac_single);
-            if constexpr (!mptorch::gemm::is_gathered_v<Accumulator>)
+            if (tile_src.kind != TileSource<T>::Kind::Gathered) [[likely]]
               store_tile(C, dt, c_pack, N, i0, j0, ti, tj, c_off);
             else
-              store_gather_tile(C, dt, c_pack, acc_proto.geom, bId, M, i0, j0, ti, tj);
+              store_gather_tile(C, dt, c_pack, *tile_src.geom, bId, M, i0, j0, ti, tj);
           }
         }
       }
@@ -674,14 +685,16 @@ namespace mptorch::gemm_cpu
     });
   }
 
-  // One body for every NAIVE GEMM op, in either carrier T (float or
-  // double). The Args type names the Accumulator policy, which is the only
-  // thing that differs between the ops, and dispatch_round_mode turns the
-  // round mode into a template parameter here, so the accumulate step
-  // compiles to straight-line code instead of a switch per multiply-add.
-  // Explicitly instantiated in cpu/inst/.
+  // One body for every NAIVE and counted GEMM op (dense, conv, and block),
+  // in either carrier T (float or double). The Args type names the
+  // Accumulator policy, which is the only thing that differs between the
+  // ops, and dispatch_round_mode turns the round mode into a template
+  // parameter here, so the accumulate step compiles to straight-line code
+  // instead of a switch per multiply-add. Explicitly instantiated in
+  // cpu/inst/.
   template <class T, class Args>
-  void CpuBackend::launch_as(const GemmShape &s, const Args &args, const LaunchContext &ctx)
+  void CpuBackend::launch_as(const GemmShape &s, const Args &args, const LaunchContext &ctx,
+                             const TileSource<T> &tile_src)
   {
     mptorch::dispatch_round_mode(s.rm, [&](auto rm_c)
     {
@@ -692,7 +705,7 @@ namespace mptorch::gemm_cpu
         {
           matmul_cpu_kernel_impl<true>(s.a, s.b, s.c, s.dt, s.M, s.K, s.N, s.trans_a, s.trans_b,
                                        s.batch, s.stride_a, s.stride_b,
-                                       acc, s.use_rng, ctx.seed, pal, s.prec_idx,
+                                       acc, s.use_rng, ctx.seed, tile_src, pal, s.prec_idx,
                                        s.idx_row_stride, s.idx_col_stride, s.idx_batch_stride);
         });
       }
@@ -701,20 +714,22 @@ namespace mptorch::gemm_cpu
         args.template with_accumulator<T, RM>([&](auto acc)
         {
           matmul_cpu_kernel_impl(s.a, s.b, s.c, s.dt, s.M, s.K, s.N, s.trans_a, s.trans_b,
-                                 s.batch, s.stride_a, s.stride_b, acc, s.use_rng, ctx.seed);
+                                 s.batch, s.stride_a, s.stride_b, acc, s.use_rng, ctx.seed,
+                                 tile_src);
         });
       }
     });
   }
 
-  // The same body for the GEMM ops under KAHAN, BLOCK and TREE: the
-  // algorithm ALG is a template parameter, and args builds the accumulator
-  // for it. Instantiated by the cpu/inst/custom_matmul_*_{kahan,block,tree}*
-  // units.
+  // The same body for the GEMM ops (dense, conv, and block) under KAHAN,
+  // BLOCK and TREE: the algorithm ALG is a template parameter, and args
+  // builds the accumulator for it. Instantiated by the
+  // cpu/inst/custom_matmul_*_{kahan,block,tree}* units.
   template <class T, AccumulateAlgorithm ALG, class Base>
   void CpuBackend::launch_accumulated_as(const GemmShape &s,
                                          const mptorch::gemm::AccumulateArgs<Base> &args,
-                                         const LaunchContext &ctx)
+                                         const LaunchContext &ctx,
+                                         const TileSource<T> &tile_src)
   {
     mptorch::dispatch_round_mode(s.rm, [&](auto rm_c)
     {
@@ -722,86 +737,9 @@ namespace mptorch::gemm_cpu
       args.template with_accumulator<T, RM, ALG>([&](auto acc)
       {
         matmul_cpu_kernel_impl(s.a, s.b, s.c, s.dt, s.M, s.K, s.N, s.trans_a, s.trans_b,
-                               s.batch, s.stride_a, s.stride_b, acc, s.use_rng, ctx.seed);
+                               s.batch, s.stride_a, s.stride_b, acc, s.use_rng, ctx.seed,
+                               tile_src);
       });
-    });
-  }
-
-  // The conv ops (common/gemm_gather.h): the accumulator that `Inner`
-  // builds, as its GEMM op builds it, wrapped in a Gathered that carries the
-  // geometry, and run over the pass's [batch, M, N] with no transposes and
-  // no batch strides, since the gathered packs address the operands
-  // themselves. Instantiated by the cpu/inst/custom_conv_* units.
-  template <class T, AccumulateAlgorithm ALG, class Inner>
-  void CpuBackend::launch_conv_as(const GemmShape &s, const mptorch::gemm::ConvArgs<Inner> &args,
-                                  const LaunchContext &ctx)
-  {
-    using mptorch::gemm::Gathered;
-    mptorch::dispatch_round_mode(s.rm, [&](auto rm_c)
-    {
-      constexpr RoundMode RM = decltype(rm_c)::value;
-      if constexpr (Inner::mixed)
-      {
-        args.inner.template with_palette<T, RM>([&](auto acc, const auto &pal)
-        {
-          matmul_cpu_kernel_impl<true>(s.a, s.b, s.c, s.dt, s.M, s.K, s.N, false, false, s.batch, 0, 0,
-                                       Gathered<decltype(acc)>{acc, args.geom}, s.use_rng, ctx.seed,
-                                       pal, s.prec_idx, s.idx_row_stride, s.idx_col_stride,
-                                       s.idx_batch_stride);
-        });
-      }
-      else if constexpr (ALG == AccumulateAlgorithm::NAIVE)
-      {
-        args.inner.template with_accumulator<T, RM>([&](auto acc)
-        {
-          matmul_cpu_kernel_impl(s.a, s.b, s.c, s.dt, s.M, s.K, s.N, false, false, s.batch, 0, 0,
-                                 Gathered<decltype(acc)>{acc, args.geom}, s.use_rng, ctx.seed);
-        });
-      }
-      else
-      {
-        args.inner.template with_accumulator<T, RM, ALG>([&](auto acc)
-        {
-          matmul_cpu_kernel_impl(s.a, s.b, s.c, s.dt, s.M, s.K, s.N, false, false, s.batch, 0, 0,
-                                 Gathered<decltype(acc)>{acc, args.geom}, s.use_rng, ctx.seed);
-        });
-      }
-    });
-  }
-
-  // The block GEMM (common/gemm_block.h): the accumulator that `Inner`
-  // builds, wrapped in a Blocked that carries the two block-format operands,
-  // and run over [batch, M, N] with the operands' own trans flags and their
-  // codes' batch strides in bytes. Instantiated by the
-  // cpu/inst/custom_matmul_block* units.
-  template <class T, AccumulateAlgorithm ALG, class Inner>
-  void CpuBackend::launch_block_as(const GemmShape &s, const mptorch::gemm::BlockGemmArgs<Inner> &args,
-                                   const LaunchContext &ctx)
-  {
-    using mptorch::gemm::Blocked;
-    mptorch::dispatch_round_mode(s.rm, [&](auto rm_c)
-    {
-      constexpr RoundMode RM = decltype(rm_c)::value;
-      if constexpr (ALG == AccumulateAlgorithm::NAIVE)
-      {
-        args.inner.template with_accumulator<T, RM>([&](auto acc)
-        {
-          matmul_cpu_kernel_impl(s.a, s.b, s.c, s.dt, s.M, s.K, s.N, s.trans_a, s.trans_b, s.batch,
-                                 s.stride_a, s.stride_b,
-                                 Blocked<decltype(acc)>{acc, args.template operand_a<T>(), args.template operand_b<T>()},
-                                 s.use_rng, ctx.seed);
-        });
-      }
-      else
-      {
-        args.inner.template with_accumulator<T, RM, ALG>([&](auto acc)
-        {
-          matmul_cpu_kernel_impl(s.a, s.b, s.c, s.dt, s.M, s.K, s.N, s.trans_a, s.trans_b, s.batch,
-                                 s.stride_a, s.stride_b,
-                                 Blocked<decltype(acc)>{acc, args.template operand_a<T>(), args.template operand_b<T>()},
-                                 s.use_rng, ctx.seed);
-        });
-      }
     });
   }
 } // namespace mptorch::gemm_cpu

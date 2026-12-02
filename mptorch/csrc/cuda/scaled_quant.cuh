@@ -17,32 +17,20 @@
 // twice, and the _rn intrinsics are never contracted.
 
 #include "../common/bit_helper.h"
-#include "../common/scaled_quant_host.h"
+#include "quant_kernel.h"
 #include "utils.cuh"
-#include <ATen/core/Tensor.h>
-#include <c10/util/Exception.h>
 #include <cstdint>
-#include <limits>
 #include <type_traits>
 
 namespace mptorch_cuda_scaled
 {
 
+  using mptorch::quant_cuda::ScaleShape;
+
   __device__ __forceinline__ float mul_rn(float x, float s) { return __fmul_rn(x, s); }
   __device__ __forceinline__ double mul_rn(double x, double s) { return __dmul_rn(x, s); }
   __device__ __forceinline__ float div_rn(float x, float s) { return __fdiv_rn(x, s); }
   __device__ __forceinline__ double div_rn(double x, double s) { return __ddiv_rn(x, s); }
-
-  // The scale layout as the kernels index it. A row's position fits in 32
-  // bits (the launcher checks), so the per-lane division is a 32-bit one;
-  // only the row of a vector's first element takes a 64-bit division.
-  struct ScaleShape
-  {
-    int64_t cols;
-    uint32_t cols32;
-    uint32_t block;
-    int64_t per_row;
-  };
 
   // The row and column of one element, from which the scales of the
   // elements after it in a vector follow.
@@ -197,53 +185,30 @@ namespace mptorch_cuda_scaled
     }
   }
 
-  // The kernels' view of a layout. A tensor with one scale (one row, one
-  // block) takes the Single kernels, which index nothing; any other layout
-  // needs rows of fewer than 2^31 elements, so that a position in a row is a
-  // 32-bit integer.
-  inline ScaleShape scale_shape(const mptorch::ScaleLayout &l, int64_t size, bool &single,
-                                const char *op)
-  {
-    single = l.cols == size && l.per_row == 1;
-    TORCH_CHECK(single || l.cols <= std::numeric_limits<int32_t>::max(), op,
-                ": a row of the tensor has ", l.cols, " elements, and the CUDA kernel takes rows "
-                "of at most 2^31 - 1 elements when the row has several scales or the tensor "
-                "several rows");
-    return ScaleShape{l.cols, static_cast<uint32_t>(single ? 1 : l.cols),
-                      static_cast<uint32_t>(single ? 1 : l.block), l.per_row};
-  }
-
   // Launch the deterministic kernel for `quant` over a contiguous, 16-byte
-  // aligned `a`, on the current stream.
+  // aligned `a`, on `stream`.
   template <typename scalar_t, class Quant>
   void launch_scaled(const scalar_t *a, scalar_t *o, int64_t size, const carrier_t<scalar_t> *s,
-                     const mptorch::ScaleLayout &layout, Quant quant, const char *op)
+                     ScaleShape l, bool single, Quant quant, cudaStream_t stream)
   {
     constexpr int BLOCK_SIZE = 256;
     constexpr int64_t vec_elems = SIMDTraits<scalar_t>::vec_elems;
-    bool single;
-    const ScaleShape l = scale_shape(layout, size, single, op);
     const int grid = grid_for(std::max(size / vec_elems, size % vec_elems), BLOCK_SIZE);
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     if (single)
       scaled_quant_kernel_all<scalar_t, true><<<grid, BLOCK_SIZE, 0, stream>>>(a, o, size, s, l, quant);
     else
       scaled_quant_kernel_all<scalar_t, false><<<grid, BLOCK_SIZE, 0, stream>>>(a, o, size, s, l, quant);
   }
 
-  // Launch the RoundMode::SR kernel, with a (seed, offset) pair from ATen's
-  // generator, which it advances as an elementwise quantizer's call does.
+  // Launch the RoundMode::SR kernel on `stream` with pre-drawn `rng_args`.
   template <typename scalar_t, class Quant>
   void launch_scaled_sr(const scalar_t *a, scalar_t *o, int64_t size, const carrier_t<scalar_t> *s,
-                        const mptorch::ScaleLayout &layout, Quant quant, const char *op)
+                        ScaleShape l, bool single, Quant quant, cudaStream_t stream,
+                        at::PhiloxCudaState rng_args)
   {
     constexpr int BLOCK_SIZE = 256;
     constexpr int64_t vec_elems = SIMDTraits<scalar_t>::vec_elems;
-    bool single;
-    const ScaleShape l = scale_shape(layout, size, single, op);
     const int grid = grid_for(std::max(size / vec_elems, size % vec_elems), BLOCK_SIZE);
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    at::PhiloxCudaState rng_args = quant_rng_engine_inputs();
     if (single)
       scaled_quant_kernel_all_sr<scalar_t, true>
           <<<grid, BLOCK_SIZE, 0, stream>>>(a, o, size, s, l, quant, rng_args);

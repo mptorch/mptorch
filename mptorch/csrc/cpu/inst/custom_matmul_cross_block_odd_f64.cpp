@@ -17,7 +17,7 @@ namespace mptorch::gemm_cpu
   using mptorch::gemm::OddArgs;
   using mptorch::gemm::SuperfpBinaryKArgs;
   template void CpuBackend::launch_accumulated_as<double, AccumulateAlgorithm::BLOCK, OddArgs<BinaryKSuperfpArgs>>(
-      const GemmShape &, const AccumulateArgs<OddArgs<BinaryKSuperfpArgs>> &, const CpuBackend::LaunchContext &);
+      const GemmShape &, const AccumulateArgs<OddArgs<BinaryKSuperfpArgs>> &, const CpuBackend::LaunchContext &, const TileSource<double> &);
   template void CpuBackend::launch_accumulated_as<double, AccumulateAlgorithm::BLOCK, OddArgs<SuperfpBinaryKArgs>>(
-      const GemmShape &, const AccumulateArgs<OddArgs<SuperfpBinaryKArgs>> &, const CpuBackend::LaunchContext &);
+      const GemmShape &, const AccumulateArgs<OddArgs<SuperfpBinaryKArgs>> &, const CpuBackend::LaunchContext &, const TileSource<double> &);
 } // namespace mptorch::gemm_cpu

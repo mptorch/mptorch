@@ -14,5 +14,5 @@ namespace mptorch::gemm_cpu
   using mptorch::gemm::OddPaletteArgs;
 
   template void CpuBackend::launch_as<double, OddPaletteArgs<BinaryKFusedMixedArgs>>(
-      const GemmShape &, const OddPaletteArgs<BinaryKFusedMixedArgs> &, const CpuBackend::LaunchContext &);
+      const GemmShape &, const OddPaletteArgs<BinaryKFusedMixedArgs> &, const CpuBackend::LaunchContext &, const TileSource<double> &);
 } // namespace mptorch::gemm_cpu

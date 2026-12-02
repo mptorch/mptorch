@@ -13,7 +13,7 @@ namespace mptorch::gemm_cpu
   using mptorch::gemm::BinaryKFusedMixedArgs;
 
   template void CpuBackend::launch_as<float, BinaryKFusedArgs>(
-      const GemmShape &, const BinaryKFusedArgs &, const CpuBackend::LaunchContext &);
+      const GemmShape &, const BinaryKFusedArgs &, const CpuBackend::LaunchContext &, const TileSource<float> &);
   template void CpuBackend::launch_as<float, BinaryKFusedMixedArgs>(
-      const GemmShape &, const BinaryKFusedMixedArgs &, const CpuBackend::LaunchContext &);
+      const GemmShape &, const BinaryKFusedMixedArgs &, const CpuBackend::LaunchContext &, const TileSource<float> &);
 } // namespace mptorch::gemm_cpu

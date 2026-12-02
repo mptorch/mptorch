@@ -152,12 +152,14 @@ class CustomArithConvNd(torch.autograd.Function):
             # gradient, and q_weight only the input gradient. For an operand
             # that is read, what is saved is either its quantized value or the
             # raw operand, quantized again in backward (see _saved).
+            compact_saved = getattr(formats, "compact_saved", True)
             q_input, saved_input, ctx.replay_input = quantize_operand(
                 input,
                 formats.input_quant,
                 getattr(formats, "recompute_input", None),
                 recompute_input,
                 ctx.needs_input_grad[1],
+                compact=compact_saved,
             )
             q_weight, saved_weight, ctx.replay_weight = quantize_operand(
                 weight,
@@ -165,6 +167,7 @@ class CustomArithConvNd(torch.autograd.Function):
                 getattr(formats, "recompute_weight", None),
                 recompute_weight,
                 ctx.needs_input_grad[0],
+                compact=compact_saved,
             )
             q_bias = formats.bias_quant(bias) if formats.bias_quant and bias is not None else bias
 

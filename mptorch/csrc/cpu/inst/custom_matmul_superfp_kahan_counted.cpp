@@ -16,8 +16,8 @@ namespace mptorch::gemm_cpu
 
   template void CpuBackend::launch_as<float, CountingArgs<SuperfpSplitArgs, AccumulateAlgorithm::KAHAN>>(
     const GemmShape &, const CountingArgs<SuperfpSplitArgs, AccumulateAlgorithm::KAHAN> &,
-    const CpuBackend::LaunchContext &);
+    const CpuBackend::LaunchContext &, const TileSource<float> &);
   template void CpuBackend::launch_as<float, CountingArgs<SuperfpFusedArgs, AccumulateAlgorithm::KAHAN>>(
     const GemmShape &, const CountingArgs<SuperfpFusedArgs, AccumulateAlgorithm::KAHAN> &,
-    const CpuBackend::LaunchContext &);
+    const CpuBackend::LaunchContext &, const TileSource<float> &);
 } // namespace mptorch::gemm_cpu

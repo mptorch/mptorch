@@ -13,7 +13,7 @@ namespace mptorch::gemm_cpu
   using mptorch::gemm::SuperfpBinaryKArgs;
 
   template void CpuBackend::launch_as<double, BinaryKSuperfpArgs>(
-      const GemmShape &, const BinaryKSuperfpArgs &, const CpuBackend::LaunchContext &);
+      const GemmShape &, const BinaryKSuperfpArgs &, const CpuBackend::LaunchContext &, const TileSource<double> &);
   template void CpuBackend::launch_as<double, SuperfpBinaryKArgs>(
-      const GemmShape &, const SuperfpBinaryKArgs &, const CpuBackend::LaunchContext &);
+      const GemmShape &, const SuperfpBinaryKArgs &, const CpuBackend::LaunchContext &, const TileSource<double> &);
 } // namespace mptorch::gemm_cpu

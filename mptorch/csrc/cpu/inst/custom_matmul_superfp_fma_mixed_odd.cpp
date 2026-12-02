@@ -14,5 +14,5 @@ namespace mptorch::gemm_cpu
   using mptorch::gemm::SuperfpFusedMixedArgs;
 
   template void CpuBackend::launch_as<float, OddPaletteArgs<SuperfpFusedMixedArgs>>(
-      const GemmShape &, const OddPaletteArgs<SuperfpFusedMixedArgs> &, const CpuBackend::LaunchContext &);
+      const GemmShape &, const OddPaletteArgs<SuperfpFusedMixedArgs> &, const CpuBackend::LaunchContext &, const TileSource<float> &);
 } // namespace mptorch::gemm_cpu

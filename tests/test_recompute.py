@@ -28,9 +28,11 @@ import pytest
 import torch
 from torch import nn
 
-from mptorch import MXFP8_E4M3, NVFP4, BinaryK, RoundMode
+from mptorch import MXFP8_E4M3, NVFP4, BinaryK, FixedPoint, RoundMode
 from mptorch.quant import (
     BlockQuant,
+    GemmFormats,
+    Hadamard,
     QAffineFormats,
     QConv1d,
     QConv2d,
@@ -378,13 +380,16 @@ def test_held_bytes_drop_by_the_quantized_copies():
     the forward, exactly the quantized copies fewer under the default than
     with both flags off: one input copy per layer, and one weight copy per
     layer whose input needs a gradient (not the first: the data needs none).
+    With ``compact_saved=True`` (the default), those saved copies are 2 bytes
+    per element (float16) instead of 4 bytes (float32).
     """
 
-    def held(flags):
+    def held(flags, compact_saved=False):
         torch.manual_seed(7)
         layers = []
         for _ in range(3):
             f = _formats("conv2d", Quant(BinaryK(8, 4)), flags)
+            f.compact_saved = compact_saved
             layers += [QConv2d(16, 16, 3, padding=1, bias=False, formats=f), nn.ReLU()]
         model = nn.Sequential(*layers).cuda()
         x = torch.randn(2, 16, 16, 16, device="cuda")
@@ -397,6 +402,119 @@ def test_held_bytes_drop_by_the_quantized_copies():
     def block(nbytes):  # the caching allocator rounds every block up to 512 bytes
         return -(-nbytes // 512) * 512
 
-    activation = block(2 * 16 * 16 * 16 * 4)
-    weight = block(16 * 16 * 3 * 3 * 4)
-    assert held((False, False)) - held(None) == 3 * activation + 2 * weight
+    act32 = block(2 * 16 * 16 * 16 * 4)
+    w32 = block(16 * 16 * 3 * 3 * 4)
+    assert held((False, False), compact_saved=False) - held(None) == 3 * act32 + 2 * w32
+
+    act16 = block(2 * 16 * 16 * 16 * 2)
+    w16 = block(16 * 16 * 3 * 3 * 2)
+    assert held((False, False), compact_saved=True) - held(None) == 3 * act16 + 2 * w16
+
+
+@pytest.mark.parametrize(
+    ("fmt", "want_dtype"),
+    [
+        (BinaryK(8, 4), torch.float16),
+        (BinaryK(15, 11), torch.float16),
+        (BinaryK(8, 2), torch.bfloat16),
+        (BinaryK(15, 8), torch.bfloat16),
+        (FixedPoint(8, 4), torch.float16),
+        (BinaryK(16, 11), torch.float32),  # P3109 bias=16 reaches 2^-25, below float16's 2^-24
+        (BinaryK(16, 8), torch.float32),  # P3109 bias=128 reaches 2^-134, below bfloat16's 2^-133
+        (BinaryK(16, 12), torch.float32),
+        (FixedPoint(24, 12), torch.float32),
+    ],
+)
+def test_compact_saved_chooses_lossless_dtype(fmt, want_dtype):
+    """
+    A saved ``float32`` quantized operand is stored in ``float16`` or
+    ``bfloat16`` when the format fits losslessly, and stays ``float32``
+    otherwise or when ``compact_saved=False``.
+    """
+    f = _formats("linear", Quant(fmt), (False, False))
+    layer, x, w = _layer("linear", "cpu", f)
+    x.requires_grad_()
+    out = layer(x)
+    assert out.grad_fn.saved_tensors[0].dtype is want_dtype
+    assert out.grad_fn.saved_tensors[1].dtype is want_dtype
+
+    f_off = _formats("linear", Quant(fmt), (False, False))
+    f_off.compact_saved = False
+    layer_off, x_off, _ = _layer("linear", "cpu", f_off)
+    x_off.requires_grad_()
+    out_off = layer_off(x_off)
+    assert out_off.grad_fn.saved_tensors[0].dtype is torch.float32
+    assert out_off.grad_fn.saved_tensors[1].dtype is torch.float32
+
+
+@pytest.mark.parametrize("device", available_devices)
+@pytest.mark.parametrize("kind", ["linear", "conv2d", "matmul"])
+@pytest.mark.parametrize("fmt", [BinaryK(8, 4, prng_bits=8), BinaryK(8, 2, prng_bits=8)])
+@pytest.mark.parametrize("rounding", [RoundMode.RNE, RoundMode.SR])
+def test_compact_saved_is_bit_identical(device, kind, fmt, rounding):
+    """
+    Compact saved copies produce bit-identical outputs, gradients, and RNG
+    states compared to ``compact_saved=False``.
+    """
+    q = Quant(fmt, rounding)
+    f_on = _formats(kind, q, (False, False))
+    f_on.compact_saved = True
+    f_off = _formats(kind, q, (False, False))
+    f_off.compact_saved = False
+    _equal(_step(kind, device, f_on), _step(kind, device, f_off))
+
+
+def test_compact_saved_gemm_formats_and_rotation():
+    """
+    ``GemmFormats.compact_saved`` propagates to ``affine()`` and ``matmul()``,
+    validates its type, and works with Hadamard-rotated operands.
+    """
+    with pytest.raises(TypeError, match="compact_saved"):
+        GemmFormats(compact_saved="yes")  # ty: ignore[invalid-argument-type]
+
+    gf_on = GemmFormats(
+        input_quant=Quant(BinaryK(8, 4)),
+        weight_quant=Quant(BinaryK(8, 4)),
+        rotation=Hadamard(8),
+        recompute_input=False,
+        recompute_weight=False,
+        compact_saved=True,
+    )
+    gf_off = dataclasses.replace(gf_on, compact_saved=False)
+
+    assert gf_on.affine().compact_saved is True
+    assert gf_off.affine().compact_saved is False
+    assert gf_on.matmul().compact_saved is True
+    assert gf_off.matmul().compact_saved is False
+
+    layer_on, x_on, _ = _layer("linear", "cpu", gf_on.affine())
+    x_on.requires_grad_()
+    out_on = layer_on(x_on)
+    assert out_on.grad_fn.saved_tensors[0].dtype is torch.float16
+    _equal(_step("linear", "cpu", gf_on.affine()), _step("linear", "cpu", gf_off.affine()))
+
+
+def test_compact_saved_with_torch_compile():
+    """
+    ``compact_saved=True`` traces cleanly under ``torch.compile`` and matches
+    eager execution bit-for-bit.
+    """
+    q = Quant(BinaryK(8, 4))
+    f_eager = _formats("linear", q, (False, False))
+    f_eager.compact_saved = False
+    f_comp = _formats("linear", q, (False, False))
+    f_comp.compact_saved = True
+
+    layer_e, x_e, w_e = _layer("linear", "cpu", f_eager)
+    layer_c, x_c, w_c = _layer("linear", "cpu", f_comp)
+    x_e.requires_grad_()
+    x_c.requires_grad_()
+
+    out_e = layer_e(x_e)
+    out_e.sum().backward()
+
+    compiled = torch.compile(layer_c, fullgraph=True)
+    out_c = compiled(x_c)
+    out_c.sum().backward()
+
+    _equal([out_c.detach(), x_c.grad, w_c.grad], [out_e.detach(), x_e.grad, w_e.grad])

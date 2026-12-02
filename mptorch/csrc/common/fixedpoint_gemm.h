@@ -947,16 +947,24 @@ namespace mptorch::gemm
 
   struct FixedPointIntTile
   {
-    std::vector<int64_t> sums;
+    alignas(64) int64_t sums[CPU_TILE_INLINE_CAP];
     std::vector<PhiloxEngine> streams;
+    PhiloxEngine *rng_ptr = nullptr;
 
-    void resize(int64_t n)
+    MPTORCH_TILE_NOINLINE void resize(int64_t n, bool use_rng = true)
     {
-      sums.resize(static_cast<size_t>(n));
-      streams.resize(static_cast<size_t>(n));
+      if (use_rng)
+      {
+        streams.resize(static_cast<size_t>(n));
+        rng_ptr = streams.data();
+      }
+      else
+      {
+        rng_ptr = cpu_dummy_rng_streams();
+      }
     }
-    FixedPointIntTileView view() { return {sums.data(), streams.data()}; }
-    void begin(int64_t n) { std::fill_n(sums.data(), static_cast<size_t>(n), int64_t(0)); }
+    FixedPointIntTileView view() { return {sums, rng_ptr}; }
+    void begin(int64_t n) { std::fill_n(sums, static_cast<size_t>(n), int64_t(0)); }
     void seed_rng(int64_t idx, uint64_t seed, uint64_t subsequence, uint64_t offset = 0)
     {
       PhiloxEngine &e = streams[static_cast<size_t>(idx)];

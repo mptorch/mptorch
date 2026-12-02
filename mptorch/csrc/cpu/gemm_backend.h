@@ -22,6 +22,47 @@
 namespace mptorch::gemm_cpu
 {
 
+  // Runtime descriptor for how the CPU GEMM kernel packs operand tiles and
+  // stores output tiles. Dense GEMMs, gathered convolutions (common/gemm_gather.h),
+  // and block-format GEMMs (common/gemm_block.h) share the same compiled K-loop
+  // instantiations; the tile source is checked once per 32 x 32 tile outside the
+  // inner reduction loop.
+  template <class T>
+  struct TileSource
+  {
+    enum class Kind : uint8_t
+    {
+      Dense = 0,
+      Gathered = 1,
+      Blocked = 2,
+    };
+
+    Kind kind = Kind::Dense;
+    const mptorch::gemm::ConvGeom *geom = nullptr;
+    const mptorch::gemm::BlockOperandT<T> *block_a = nullptr;
+    const mptorch::gemm::BlockOperandT<T> *block_b = nullptr;
+
+    static TileSource dense() { return {}; }
+
+    static TileSource gathered(const mptorch::gemm::ConvGeom &g)
+    {
+      TileSource ts;
+      ts.kind = Kind::Gathered;
+      ts.geom = &g;
+      return ts;
+    }
+
+    static TileSource blocked(const mptorch::gemm::BlockOperandT<T> &a,
+                              const mptorch::gemm::BlockOperandT<T> &b)
+    {
+      TileSource ts;
+      ts.kind = Kind::Blocked;
+      ts.block_a = &a;
+      ts.block_b = &b;
+      return ts;
+    }
+  };
+
   struct CpuBackend
   {
     struct LaunchContext
@@ -45,7 +86,8 @@ namespace mptorch::gemm_cpu
     // cpu/inst/, once per Args type and carrier; nothing else instantiates it.
     template <class T, class Args>
     static void launch_as(const mptorch::gemm::GemmShape &s, const Args &args,
-                          const LaunchContext &ctx);
+                          const LaunchContext &ctx,
+                          const TileSource<T> &tile_src = TileSource<T>::dense());
 
     // Picks the carrier once per call, as the CUDA backend does: a float64
     // GEMM runs the binary64 kernel, and every other dtype the binary32 one,
@@ -75,25 +117,27 @@ namespace mptorch::gemm_cpu
     template <class T, AccumulateAlgorithm ALG, class Base>
     static void launch_accumulated_as(const mptorch::gemm::GemmShape &s,
                                       const mptorch::gemm::AccumulateArgs<Base> &args,
-                                      const LaunchContext &ctx);
+                                      const LaunchContext &ctx,
+                                      const TileSource<T> &tile_src = TileSource<T>::dense());
 
     template <class T, class Base>
     static void launch_accumulated(const mptorch::gemm::GemmShape &s,
                                    const mptorch::gemm::AccumulateArgs<Base> &args,
-                                   const LaunchContext &ctx)
+                                   const LaunchContext &ctx,
+                                   const TileSource<T> &tile_src = TileSource<T>::dense())
     {
       switch (args.alg)
       {
       case AccumulateAlgorithm::KAHAN:
-        return launch_accumulated_as<T, AccumulateAlgorithm::KAHAN>(s, args, ctx);
+        return launch_accumulated_as<T, AccumulateAlgorithm::KAHAN>(s, args, ctx, tile_src);
       case AccumulateAlgorithm::BLOCK:
-        return launch_accumulated_as<T, AccumulateAlgorithm::BLOCK>(s, args, ctx);
+        return launch_accumulated_as<T, AccumulateAlgorithm::BLOCK>(s, args, ctx, tile_src);
       case AccumulateAlgorithm::TREE:
         // TREE sums products, and a fused mac has no separate product to sum:
         // check_accumulate_algorithm has refused it, and no such kernel is
         // instantiated.
         if constexpr (mptorch::gemm::AccumulateArgs<Base>::has_product)
-          return launch_accumulated_as<T, AccumulateAlgorithm::TREE>(s, args, ctx);
+          return launch_accumulated_as<T, AccumulateAlgorithm::TREE>(s, args, ctx, tile_src);
         return;
       case AccumulateAlgorithm::NAIVE:
         return; // run_custom_matmul_accumulated has refused it: NAIVE is the twin op's
@@ -111,39 +155,22 @@ namespace mptorch::gemm_cpu
       launch_accumulated<float>(s, args, ctx);
     }
 
-    // The conv ops (common/gemm_gather.h): the same kernel over a Gathered
-    // policy built from `Inner`, the Args of the GEMM op whose arithmetic the
-    // conv op runs (a single-format op's Args, its AccumulateArgs, or a
-    // palette op's Args). ALG is NAIVE unless Inner is an AccumulateArgs.
-    // Defined in the kernel header next to launch_as and instantiated by the
-    // cpu/inst/custom_conv_* units, the cross-family ones included.
-    template <class T, AccumulateAlgorithm ALG, class Inner>
-    static void launch_conv_as(const mptorch::gemm::GemmShape &s,
-                               const mptorch::gemm::ConvArgs<Inner> &args, const LaunchContext &ctx);
-
+    // The conv ops (common/gemm_gather.h): forwards directly to the dense
+    // kernel instantiation for `Inner` with a Gathered TileSource carrying
+    // args.geom, so conv ops need no separate CPU kernel instantiations.
     template <class T, class Inner>
-    static void launch_conv(const mptorch::gemm::GemmShape &s, const mptorch::gemm::ConvArgs<Inner> &args,
+    static void launch_conv(const mptorch::gemm::GemmShape &s,
+                            const mptorch::gemm::ConvArgs<Inner> &args,
                             const LaunchContext &ctx)
     {
+      const TileSource<T> tile_src = TileSource<T>::gathered(args.geom);
       if constexpr (requires { args.inner.alg; })
       {
-        switch (args.inner.alg)
-        {
-        case AccumulateAlgorithm::KAHAN:
-          return launch_conv_as<T, AccumulateAlgorithm::KAHAN>(s, args, ctx);
-        case AccumulateAlgorithm::BLOCK:
-          return launch_conv_as<T, AccumulateAlgorithm::BLOCK>(s, args, ctx);
-        case AccumulateAlgorithm::TREE:
-          if constexpr (Inner::has_product)
-            return launch_conv_as<T, AccumulateAlgorithm::TREE>(s, args, ctx);
-          return;
-        case AccumulateAlgorithm::NAIVE:
-          return; // a NAIVE conv call is launched with plain Args, not these
-        }
+        launch_accumulated<T>(s, args.inner, ctx, tile_src);
       }
       else
       {
-        launch_conv_as<T, AccumulateAlgorithm::NAIVE>(s, args, ctx);
+        launch_as<T>(s, args.inner, ctx, tile_src);
       }
     }
 
@@ -158,37 +185,24 @@ namespace mptorch::gemm_cpu
       launch_conv<float>(s, args, ctx);
     }
 
-    // The block GEMM (common/gemm_block.h): the same kernel over a Blocked
-    // policy built from `Inner`, the Args of the mac it runs (BlockSplitArgs,
-    // BinaryKFusedArgs, or an AccumulateArgs of either). Defined in the kernel
-    // header and instantiated by the cpu/inst/custom_matmul_block* units.
-    template <class T, AccumulateAlgorithm ALG, class Inner>
-    static void launch_block_as(const mptorch::gemm::GemmShape &s,
-                                const mptorch::gemm::BlockGemmArgs<Inner> &args, const LaunchContext &ctx);
-
+    // The block GEMM (common/gemm_block.h): forwards to the unified kernel
+    // instantiation for `Inner` with a Blocked TileSource carrying the two
+    // block-format operands. BinaryKFusedArgs reuses the dense binaryK FMA
+    // instantiations; BlockSplitArgs is instantiated in cpu/inst/custom_matmul_block*.cpp.
     template <class T, class Inner>
     static void launch_block(const mptorch::gemm::GemmShape &s,
-                             const mptorch::gemm::BlockGemmArgs<Inner> &args, const LaunchContext &ctx)
+                             const mptorch::gemm::BlockGemmArgs<Inner> &args,
+                             const LaunchContext &ctx)
     {
+      const TileSource<T> tile_src =
+          TileSource<T>::blocked(args.template operand_a<T>(), args.template operand_b<T>());
       if constexpr (requires { args.inner.alg; })
       {
-        switch (args.inner.alg)
-        {
-        case AccumulateAlgorithm::KAHAN:
-          return launch_block_as<T, AccumulateAlgorithm::KAHAN>(s, args, ctx);
-        case AccumulateAlgorithm::BLOCK:
-          return launch_block_as<T, AccumulateAlgorithm::BLOCK>(s, args, ctx);
-        case AccumulateAlgorithm::TREE:
-          if constexpr (Inner::has_product)
-            return launch_block_as<T, AccumulateAlgorithm::TREE>(s, args, ctx);
-          return;
-        case AccumulateAlgorithm::NAIVE:
-          return; // a NAIVE call is launched with the mac's plain Args
-        }
+        launch_accumulated<T>(s, args.inner, ctx, tile_src);
       }
       else
       {
-        launch_block_as<T, AccumulateAlgorithm::NAIVE>(s, args, ctx);
+        launch_as<T>(s, args.inner, ctx, tile_src);
       }
     }
 

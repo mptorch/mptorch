@@ -14,5 +14,5 @@ namespace mptorch::gemm_cpu
   using mptorch::gemm::AccumulateArgs;
 
   template void CpuBackend::launch_accumulated_as<double, AccumulateAlgorithm::TREE, SuperfpSplitArgs>(
-    const GemmShape &, const AccumulateArgs<SuperfpSplitArgs> &, const CpuBackend::LaunchContext &);
+    const GemmShape &, const AccumulateArgs<SuperfpSplitArgs> &, const CpuBackend::LaunchContext &, const TileSource<double> &);
 } // namespace mptorch::gemm_cpu

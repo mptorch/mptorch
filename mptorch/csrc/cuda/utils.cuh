@@ -2,12 +2,9 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <mutex>
 #include <tuple>
 #include <type_traits>
 #include <cuda_runtime.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <ATen/cuda/CUDAGeneratorImpl.h>
 #include <ATen/cuda/PhiloxUtils.cuh>
 #include "../common/philox.h"
 #include "simd_traits.cuh"
@@ -21,22 +18,6 @@ inline int grid_for(int64_t work, int block)
     constexpr int64_t max_grid = 2147483647;
     int64_t grid = (work + block - 1) / block;
     return static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(grid, max_grid)));
-}
-
-// Takes (seed, offset) from ATen's default CUDA generator for one
-// elementwise RoundMode::SR launch, so that torch.manual_seed governs the
-// result, and advances the generator's offset by one 128-bit Philox block so
-// that no later op that draws random numbers reuses the same pair. The
-// GEMM's make_context (cuda/gemm_backend.cpp) does the same. One block is
-// enough because the kernel keys the Philox subsequence on the element's
-// index and reads only the first block of each subsequence, which at most
-// four elements share (PhiloxBlock in common/philox.h).
-inline at::PhiloxCudaState quant_rng_engine_inputs()
-{
-    auto gen = at::get_generator_or_default<at::CUDAGeneratorImpl>(
-        c10::nullopt, at::cuda::detail::getDefaultCUDAGenerator());
-    std::lock_guard<std::mutex> lock(gen->mutex_);
-    return gen->philox_cuda_state(1);
 }
 
 // Elementwise quantization over a flat array: the `size` elements at `a` are

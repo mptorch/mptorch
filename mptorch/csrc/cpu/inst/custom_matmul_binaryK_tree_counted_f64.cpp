@@ -19,8 +19,8 @@ namespace mptorch::gemm_cpu
 
   template void CpuBackend::launch_as<double, CountingArgs<BinaryKSplitArgs, AccumulateAlgorithm::TREE>>(
     const GemmShape &, const CountingArgs<BinaryKSplitArgs, AccumulateAlgorithm::TREE> &,
-    const CpuBackend::LaunchContext &);
+    const CpuBackend::LaunchContext &, const TileSource<double> &);
   template void CpuBackend::launch_as<double, CountingArgs<BinaryKFusedArgs, AccumulateAlgorithm::TREE>>(
     const GemmShape &, const CountingArgs<BinaryKFusedArgs, AccumulateAlgorithm::TREE> &,
-    const CpuBackend::LaunchContext &);
+    const CpuBackend::LaunchContext &, const TileSource<double> &);
 } // namespace mptorch::gemm_cpu

@@ -64,9 +64,12 @@ from .quantizer import Quantizer
 
 # (the CPU generator's state or None, ((device, that device's generator state), ...))
 _State = tuple[torch.Tensor | None, tuple[tuple[torch.device, torch.Tensor], ...]]
-# what backward needs to quantize a raw operand again: the quantizer, and the
-# generator states to run it under (None when it needs none)
-_Replay = tuple[Callable, _State | None]
+# what backward needs to restore a saved operand:
+# - torch.dtype: the saved tensor is a lossless narrowed copy (float16 or
+#   bfloat16) to widen back to this dtype;
+# - (quantizer, generator states): the saved tensor is the raw operand to
+#   quantize again (states is None when no generator state is needed).
+_Replay = torch.dtype | tuple[Callable, _State | None]
 
 
 class _Rotation:
@@ -124,27 +127,54 @@ def _capture(x: torch.Tensor, every: bool) -> _State:
     return cpu, ()
 
 
+def _compact_dtype(q: object, dtype: torch.dtype) -> torch.dtype | None:
+    """Return a 16-bit dtype that holds every value of ``q``'s format
+    losslessly when ``dtype`` is ``torch.float32``, or ``None``.
+
+    Only known out-of-place elementwise :class:`Quant` slots (including ones
+    wrapped in ``Quantizer``, ``_CountingQuant``, or ``_RotatedQuant``, where
+    ``Quant`` is the final step) qualify. ``_QuantSpec.result_stored[0]``
+    records every narrower dtype that cannot hold the format's entire value
+    set, so absence from that dict guarantees bit-exact round-tripping.
+    """
+    if dtype is not torch.float32:
+        return None
+    known = _known(q)
+    if not isinstance(known, Quant) or known._spec is None:
+        return None
+    findings = known._spec.result_stored[0]
+    if torch.float16 not in findings:
+        return torch.float16
+    if torch.bfloat16 not in findings:
+        return torch.bfloat16
+    return None
+
+
 def quantize_operand(
     x: torch.Tensor | BlockPacked,
     q: Callable | None,
     flag: bool | None,
     default: bool,
     needed: bool,
+    compact: bool = True,
 ) -> tuple[Any, Any, _Replay | None]:
     """Quantize one operand, and decide what backward keeps of it.
 
     ``q`` is the quantizer slot (``None`` means no quantization), ``flag`` the
     formats' recompute flag, ``default`` what a ``None`` flag means for this
-    operand, and ``needed`` whether any gradient reads the operand.
+    operand, ``needed`` whether any gradient reads the operand, and ``compact``
+    whether a saved ``float32`` quantized copy may be narrowed losslessly to
+    ``float16`` or ``bfloat16`` when ``q``'s format fits in one of them.
 
     Returns ``(q_x, saved, replay)``:
 
     * ``q_x``, the quantized operand, for the forward's math;
     * ``saved``, what to save for backward, or ``None`` when no gradient reads
       the operand, so that the forward saves nothing its backward never reads;
-    * ``replay``: ``None`` if ``saved`` is the quantized value, or the
-      ``(quantizer, generator states)`` that turn the raw ``saved`` back into
-      it.
+    * ``replay``: ``None`` if ``saved`` is the quantized value as-is, a
+      ``torch.dtype`` if ``saved`` is a lossless narrowed copy to widen back,
+      or the ``(quantizer, generator states)`` that turn the raw ``saved``
+      back into it.
 
     An operand that is not a tensor (a frozen layer's ``BlockPacked`` weight)
     is passed through as it is.
@@ -177,17 +207,24 @@ def quantize_operand(
         return q_x, None, None
     if recompute and isinstance(q_x, torch.Tensor):
         return q_x, x, (q, state)
+    if compact and isinstance(q_x, torch.Tensor):
+        compact_dt = _compact_dtype(q, q_x.dtype)
+        if compact_dt is not None:
+            return q_x, q_x.to(compact_dt), q_x.dtype
     return q_x, q_x, None
 
 
 def restore(saved: Any, replay: _Replay | None) -> Any:
     """Return the quantized operand from what ``quantize_operand`` saved.
 
-    That is ``saved`` itself, or the quantizer run again on the raw operand,
-    with the generators set to the state the forward's call saw and then set
-    back to their current state."""
+    That is ``saved`` itself, ``saved`` widened back from a lossless 16-bit
+    copy, or the quantizer run again on the raw operand with the generators
+    set to the state the forward's call saw and then set back to their
+    current state."""
     if replay is None:
         return saved
+    if isinstance(replay, torch.dtype):
+        return saved.to(replay)
     q, state = replay
     # the replay repeats casts the forward counted (simulate(events=True),
     # which compiled code never runs)

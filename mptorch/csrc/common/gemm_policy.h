@@ -465,32 +465,56 @@ struct NaiveTileView
 // K-loop touches on every step is a dense array of sums.
 //
 // The sums are in the carrier T, so a binary64 tile takes 8 B per sum.
+// Maximum tile size kept inline on a worker task's stack (32 x 32). Larger
+// tiles fall back to heap vectors automatically.
+inline constexpr int64_t CPU_TILE_INLINE_CAP = 1024;
+
+// Zero-initialized dummy Philox stream array used by deterministic CPU GEMM
+// calls (where RoundMode != SR never reads or mutates rng). Provides valid
+// addressable PhiloxEngine references for indices [0, CPU_TILE_INLINE_CAP)
+// without allocating 45 KB per worker task per call.
+inline PhiloxEngine *cpu_dummy_rng_streams()
+{
+    static PhiloxEngine dummy[CPU_TILE_INLINE_CAP];
+    return dummy;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+#define MPTORCH_TILE_NOINLINE __attribute__((noinline))
+#else
+#define MPTORCH_TILE_NOINLINE
+#endif
+
 template <class T>
 struct NaiveTile
 {
-    std::vector<T> sums;
+    alignas(64) T sums[CPU_TILE_INLINE_CAP];
     std::vector<PhiloxEngine> streams;
+    PhiloxEngine *rng_ptr = nullptr;
 
     // Called once per worker task rather than once per tile: the buffers are
-    // reused for every tile that task computes.
-    //
-    // The streams are allocated whether or not the mode is RoundMode::SR,
-    // which wastes 44 B per element under the six deterministic modes (45 KB
-    // per worker task for a 32x32 tile, never read). Both ways of avoiding it
-    // cost more than it does: a stride chosen at run time leaves a multiply
-    // in the innermost loop, and one fixed at compile time duplicates the
-    // whole K-loop, which measured 7-12% slower on the split macs, whose cast
-    // bodies are the largest.
-    void resize(int64_t n)
+    // reused for every tile that task computes. Sums live inline on the stack
+    // (4 KB in binary32, 8 KB in binary64), and Philox streams are allocated
+    // only when use_rng is true (RoundMode::SR), so deterministic CPU GEMMs
+    // perform zero heap allocations per worker task. Kept out of line so
+    // std::vector growth code does not inflate every GEMM kernel body.
+    MPTORCH_TILE_NOINLINE void resize(int64_t n, bool use_rng = true)
     {
-        sums.resize(static_cast<size_t>(n));
-        streams.resize(static_cast<size_t>(n));
+        if (use_rng)
+        {
+            streams.resize(static_cast<size_t>(n));
+            rng_ptr = streams.data();
+        }
+        else
+        {
+            rng_ptr = cpu_dummy_rng_streams();
+        }
     }
 
-    NaiveTileView<T> view() { return {sums.data(), streams.data()}; }
+    NaiveTileView<T> view() { return {sums, rng_ptr}; }
 
     // Zeroes the first `n` sums for a new tile.
-    void begin(int64_t n) { std::fill_n(sums.data(), static_cast<size_t>(n), T(0)); }
+    void begin(int64_t n) { std::fill_n(sums, static_cast<size_t>(n), T(0)); }
 
     // Seeds element `idx`'s stream. The kernel passes the element's linear
     // index in the whole output as the subsequence.

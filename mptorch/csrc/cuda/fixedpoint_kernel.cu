@@ -1,32 +1,15 @@
-// CUDA elementwise fixed-point quantizers (fixedpoint_quantize_cuda and its
-// in-place twin fixedpoint_quantize_cuda_): dispatches over storage dtype and
-// rounding mode using common/cast_fixedpoint.h, 16-byte vectorized loads
-// (vector_load.h), and per-element Philox streams under stochastic rounding.
+// CUDA elementwise fixed-point quantizer kernels, launched from
+// quant_entry.cpp over raw pointers (no ATen Tensor headers in this unit).
 
 #include "../common/cast_fixedpoint.h"
-#include "../common/stochastic_host.h"
-#include "../common/dispatch.h"
-#include "../quant_ops.h"
-#include <ATen/cuda/CUDAContext.h>
-#include <ATen/ops/empty_like.h>
-#include <cuda_fp16.h>
-#include <cuda_bf16.h>
+#include "quant_kernel.h"
 #include "utils.cuh"
-#include "vector_load.h"
-
-using namespace at;
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 
 namespace
 {
 
-    // The fixed-point twin of superfp_kernel.cu's SuperfpQuantizer: the
-    // per-thread quantizer of one launch, which the kernel takes by value so
-    // that it is placed in the constant bank. `p` is a FixedPointParams built
-    // once on the host by make_fixedpoint_params (the step, the two ends of
-    // the range and the shift stochastic rounding uses). T is the carrier the
-    // cast rounds in, double for a float64 tensor and float for every other
-    // dtype, and the rounding mode is a template parameter so that each
-    // instantiation holds exactly one cast body.
     template <typename scalar_t, RoundMode RM>
     struct FixedPointQuantizer
     {
@@ -76,20 +59,15 @@ namespace
         }
     };
 
-    // The six deterministic modes: build the parameters once, then launch
-    // the requested mode's instantiation of quant_kernel_all. The grid covers
-    // max(vector count, remainder count) threads because the kernel uses the
-    // same thread index for the vector body and for the scalar tail.
     template <typename scalar_t>
     void fixedpoint_kernel_impl(const scalar_t *a, scalar_t *o, int64_t size, int wl, int fl,
-                                bool is_signed, bool symmetric, RoundMode round_mode)
+                                bool is_signed, bool symmetric, RoundMode round_mode,
+                                cudaStream_t stream)
     {
         constexpr int BLOCK_SIZE = 256;
         int64_t elements_per_vec = SIMDTraits<scalar_t>::vec_elems;
         int64_t vec_size = size / elements_per_vec;
         int64_t rem_size = size % elements_per_vec;
-
-        cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
         auto launch_kernels = [&](auto quantizer)
         {
@@ -124,19 +102,15 @@ namespace
         }
     }
 
-    // RoundMode::SR: one launch of quant_kernel_all_sr with a (seed, offset)
-    // pair taken from ATen's generator; the kernel derives each element's
-    // random word from that pair and the element's own index.
     template <typename scalar_t>
     void fixedpoint_kernel_sr_impl(const scalar_t *a, scalar_t *o, int64_t size, int wl, int fl,
-                                   int prng_bits, bool is_signed, bool symmetric)
+                                   int prng_bits, bool is_signed, bool symmetric,
+                                   cudaStream_t stream, at::PhiloxCudaState rng_args)
     {
         constexpr int BLOCK_SIZE = 256;
         int64_t elements_per_vec = SIMDTraits<scalar_t>::vec_elems;
         int64_t vec_size = size / elements_per_vec;
         int64_t rem_size = size % elements_per_vec;
-
-        cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
         const FixedPointParamsT<carrier_t<scalar_t>> p = make_fixedpoint_params<carrier_t<scalar_t>>(
             wl, fl, is_signed, symmetric);
@@ -144,78 +118,52 @@ namespace
 
         int64_t max_threads = std::max(vec_size, rem_size);
         int grid = grid_for(max_threads, BLOCK_SIZE);
-        at::PhiloxCudaState rng_args = quant_rng_engine_inputs();
         quant_kernel_all_sr<<<grid, BLOCK_SIZE, 0, stream>>>(a, o, size, quantizer, rng_args);
     }
 
-    // The body of both entry points, like binaryK_quantize_into
-    // (cuda/binaryK_kernel.cu): `o` is `a` itself for the in-place op.
-    void fixedpoint_quantize_into(const Tensor &a, Tensor &o, int64_t wl, int64_t fl,
-                                  int64_t prng_bits, bool is_signed, bool symmetric,
-                                  int64_t round_mode)
+    template <typename scalar_t>
+    void dispatch_fixedpoint(const void *a, void *o, int64_t size, int wl, int fl, int prng_bits,
+                             bool is_signed, bool symmetric, RoundMode round_mode,
+                             cudaStream_t stream, at::PhiloxCudaState rng_args)
     {
-        // SR_B and SR_C run as SR, with the variant recorded in prng_bits
-        // (common/stochastic_host.h).
-        {
-            int variant;
-            round_mode = mptorch::sr_canonical(round_mode, variant);
-            if (variant >= 0)
-                prng_bits = mptorch::sr_encode(prng_bits, variant, "fixedpoint_quant");
-        }
-        const int64_t size = a.numel(); // an int would overflow past 2^31 elements
-        if (size == 0)
-            return;
-        RoundMode round_mode_ = static_cast<RoundMode>(round_mode);
-
-        const int wl_ = static_cast<int>(wl);
-        const int fl_ = static_cast<int>(fl);
-        const int prng_bits_ = static_cast<int>(prng_bits);
-
-        MPTORCH_DISPATCH_QUANT_TYPES(a.scalar_type(), "fixedpoint_quantize_cuda", [&]
-                                        {
-            const scalar_t *p_a = a.data_ptr<scalar_t>();
-            scalar_t *p_o = o.data_ptr<scalar_t>();
-
-            if (round_mode_ != RoundMode::SR)
-            {
-                fixedpoint_kernel_impl<scalar_t>(
-                    p_a, p_o, size, wl_, fl_, is_signed, symmetric, round_mode_);
-            }
-            else
-            {
-                fixedpoint_kernel_sr_impl<scalar_t>(
-                    p_a, p_o, size, wl_, fl_, prng_bits_, is_signed, symmetric);
-            } });
+        const auto *p_a = static_cast<const scalar_t *>(a);
+        auto *p_o = static_cast<scalar_t *>(o);
+        if (round_mode != RoundMode::SR)
+            fixedpoint_kernel_impl<scalar_t>(p_a, p_o, size, wl, fl, is_signed, symmetric,
+                                             round_mode, stream);
+        else
+            fixedpoint_kernel_sr_impl<scalar_t>(p_a, p_o, size, wl, fl, prng_bits, is_signed,
+                                                symmetric, stream, rng_args);
     }
 
 } // namespace
 
-Tensor fixedpoint_quantize_cuda(
-    Tensor a, int64_t wl, int64_t fl, int64_t prng_bits, bool is_signed, bool symmetric, int64_t round_mode)
+namespace mptorch::quant_cuda
 {
-    // The format, and under SR its random bits, checked before anything
-    // is built from them (common/stochastic_host.h).
-    mptorch::check_quantizer_format(mptorch::fixedpoint_format(wl - (is_signed ? 1 : 0), fl),
-                                    mptorch::carrier_bits(a.scalar_type() == at::kDouble), prng_bits,
-                                    round_mode, "fixedpoint_quant");
-    // The input is made contiguous, and aligned to 16 bytes for the kernel's
-    // vector loads, for the reasons binaryK_quantize_cuda gives.
-    auto a_c = mptorch::vector_loadable(a);
-    auto o = empty_like(a_c);
-    fixedpoint_quantize_into(a_c, o, wl, fl, prng_bits, is_signed, symmetric, round_mode);
-    return o;
-}
 
-// mptorch::fixedpoint_quant_: the same rounding written over `a`, which is
-// checked rather than copied, as in binaryK_quantize_cuda_.
-void fixedpoint_quantize_cuda_(
-    Tensor &a, int64_t wl, int64_t fl, int64_t prng_bits, bool is_signed, bool symmetric, int64_t round_mode)
-{
-    mptorch::check_vector_loadable_in_place(a, "fixedpoint_quant_", "fixedpoint_quant");
-    // The format, and under SR its random bits, checked before anything
-    // is built from them (common/stochastic_host.h).
-    mptorch::check_quantizer_format(mptorch::fixedpoint_format(wl - (is_signed ? 1 : 0), fl),
-                                    mptorch::carrier_bits(a.scalar_type() == at::kDouble), prng_bits,
-                                    round_mode, "fixedpoint_quant");
-    fixedpoint_quantize_into(a, a, wl, fl, prng_bits, is_signed, symmetric, round_mode);
-}
+    void launch_fixedpoint(const void *a, void *o, int64_t size, mptorch::GemmDtype dt, int wl,
+                           int fl, int prng_bits, bool is_signed, bool symmetric,
+                           RoundMode round_mode, cudaStream_t stream, at::PhiloxCudaState rng_args)
+    {
+        switch (dt)
+        {
+        case mptorch::GemmDtype::Double:
+            dispatch_fixedpoint<double>(a, o, size, wl, fl, prng_bits, is_signed, symmetric,
+                                        round_mode, stream, rng_args);
+            break;
+        case mptorch::GemmDtype::Half:
+            dispatch_fixedpoint<c10::Half>(a, o, size, wl, fl, prng_bits, is_signed, symmetric,
+                                           round_mode, stream, rng_args);
+            break;
+        case mptorch::GemmDtype::BFloat16:
+            dispatch_fixedpoint<c10::BFloat16>(a, o, size, wl, fl, prng_bits, is_signed, symmetric,
+                                               round_mode, stream, rng_args);
+            break;
+        default:
+            dispatch_fixedpoint<float>(a, o, size, wl, fl, prng_bits, is_signed, symmetric,
+                                       round_mode, stream, rng_args);
+            break;
+        }
+    }
+
+} // namespace mptorch::quant_cuda

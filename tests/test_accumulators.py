@@ -1054,8 +1054,8 @@ def test_without_the_flag_the_odd_accumulators_raise_naming_it():
 
 
 def test_every_odd_accumulated_unit_includes_the_overloads():
-    """Each of the 72 instantiation units of the odd step under KAHAN, BLOCK
-    and TREE includes common/carrier_odd_accumulate.h, whose
+    """Each of the 54 instantiation units of the odd step under KAHAN, BLOCK
+    and TREE (18 CPU, 36 CUDA) includes common/carrier_odd_accumulate.h, whose
     AccumulateFamily<OddArgs<B>> it cannot compile without, and a CPU one
     also cpu/custom_matmul_odd_kernel.h, which every CPU odd unit includes so
     that all of them see one set of the tile trait's specializations."""
@@ -1064,7 +1064,7 @@ def test_every_odd_accumulated_unit_includes_the_overloads():
     units = sorted(
         p for d in ("cpu", "cuda") for p in (csrc / d / "inst").iterdir() if stem.search(p.name)
     )
-    assert len(units) == 72
+    assert len(units) == 54
     for unit in units:
         text = unit.read_text()
         assert '#include "../../common/carrier_odd_accumulate.h"' in text, unit.name

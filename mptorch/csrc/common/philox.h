@@ -74,7 +74,11 @@ struct PhiloxEngine
     // fourth call, with at::philox_engine's bookkeeping.
     CUDA_HOST_DEVICE_INLINE uint32_t operator()()
     {
+#if !defined(__CUDA_ARCH__) && !defined(__METAL_VERSION__)
+        if (state == 0) [[unlikely]]
+#else
         if (state == 0)
+#endif
         {
             generate();
             incr();

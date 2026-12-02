@@ -1,29 +1,17 @@
-// The CUDA kernel of superfp_quant_scaled: a superfp format, each element
-// multiplied by its scale, rounded and divided by the scale again, in one
-// pass (cuda/scaled_quant.cuh; common/scaled_quant_host.h states the
-// operation). A file of its own, so that superfp_kernel.cu's objects are what
-// they were.
+// CUDA scaled superfp quantizer kernels, launched from quant_entry.cpp
+// over raw pointers (no ATen Tensor headers in this translation unit).
 
 #include "../common/cast_superfp.h"
-#include "../common/dispatch.h"
-#include "../common/scaled_quant_host.h"
-#include "../common/stochastic_host.h"
-#include "../quant_ops.h"
+#include "quant_kernel.h"
 #include "scaled_quant.cuh"
-#include "vector_load.h"
-#include <ATen/cuda/CUDAContext.h>
-#include <ATen/ops/empty_like.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
-using namespace at;
 using namespace mptorch_cuda_scaled;
 
 namespace
 {
 
-    // superfp_kernel.cu's SuperfpQuantizer, with the multiply before the
-    // cast and the divide after.
     template <typename scalar_t, RoundMode RM>
     struct SuperfpScaled
     {
@@ -58,75 +46,87 @@ namespace
     };
 
     template <typename scalar_t>
-    void superfp_scaled_impl(const scalar_t *a, scalar_t *o, int64_t size, const carrier_t<scalar_t> *s,
-                             const mptorch::ScaleLayout &l, int man_bits, int exp_bits, int normal_binades,
-                             int bias, int prng_bits, bool is_signed, RoundMode rm, SaturationMode sat,
-                             Domain dom)
+    void superfp_scaled_impl(const void *a_raw, void *o_raw, int64_t size, const void *s_raw,
+                             ScaleShape l, bool single, int man_bits, int exp_bits,
+                             int normal_binades, int bias, int prng_bits, bool is_signed,
+                             RoundMode rm, SaturationMode sat, Domain dom, cudaStream_t stream,
+                             at::PhiloxCudaState rng_args)
     {
         using T = carrier_t<scalar_t>;
-        const char *op = "superfp_quant_scaled";
+        const auto *a = static_cast<const scalar_t *>(a_raw);
+        auto *o = static_cast<scalar_t *>(o_raw);
+        const auto *s = static_cast<const T *>(s_raw);
         const SuperfpParamsT<T> p =
             make_superfp_params<T>(man_bits, exp_bits, normal_binades, bias, is_signed, sat, dom);
         switch (rm)
         {
         case RoundMode::RNE:
-            launch_scaled(a, o, size, s, l, SuperfpScaled<scalar_t, RoundMode::RNE>{p, is_signed, 0}, op);
+            launch_scaled(a, o, size, s, l, single,
+                          SuperfpScaled<scalar_t, RoundMode::RNE>{p, is_signed, 0}, stream);
             break;
         case RoundMode::RNA:
-            launch_scaled(a, o, size, s, l, SuperfpScaled<scalar_t, RoundMode::RNA>{p, is_signed, 0}, op);
+            launch_scaled(a, o, size, s, l, single,
+                          SuperfpScaled<scalar_t, RoundMode::RNA>{p, is_signed, 0}, stream);
             break;
         case RoundMode::RU:
-            launch_scaled(a, o, size, s, l, SuperfpScaled<scalar_t, RoundMode::RU>{p, is_signed, 0}, op);
+            launch_scaled(a, o, size, s, l, single,
+                          SuperfpScaled<scalar_t, RoundMode::RU>{p, is_signed, 0}, stream);
             break;
         case RoundMode::RD:
-            launch_scaled(a, o, size, s, l, SuperfpScaled<scalar_t, RoundMode::RD>{p, is_signed, 0}, op);
+            launch_scaled(a, o, size, s, l, single,
+                          SuperfpScaled<scalar_t, RoundMode::RD>{p, is_signed, 0}, stream);
             break;
         case RoundMode::RZ:
-            launch_scaled(a, o, size, s, l, SuperfpScaled<scalar_t, RoundMode::RZ>{p, is_signed, 0}, op);
+            launch_scaled(a, o, size, s, l, single,
+                          SuperfpScaled<scalar_t, RoundMode::RZ>{p, is_signed, 0}, stream);
             break;
         case RoundMode::RO:
-            launch_scaled(a, o, size, s, l, SuperfpScaled<scalar_t, RoundMode::RO>{p, is_signed, 0}, op);
+            launch_scaled(a, o, size, s, l, single,
+                          SuperfpScaled<scalar_t, RoundMode::RO>{p, is_signed, 0}, stream);
             break;
         default: // SR
-            launch_scaled_sr(a, o, size, s, l,
-                             SuperfpScaled<scalar_t, RoundMode::SR>{p, is_signed, prng_bits}, op);
+            launch_scaled_sr(a, o, size, s, l, single,
+                             SuperfpScaled<scalar_t, RoundMode::SR>{p, is_signed, prng_bits},
+                             stream, rng_args);
             break;
         }
     }
 
 } // namespace
 
-// superfp_quant's format checks first, then the scale operands'.
-Tensor superfp_quantize_scaled_cuda(Tensor a, Tensor scale, int64_t block_size, int64_t man_bits,
-                                    int64_t exp_bits, int64_t normal_binades, int64_t bias,
-                                    int64_t prng_bits, bool is_signed, int64_t round_mode,
-                                    int64_t saturation_mode)
+namespace mptorch::quant_cuda
 {
-    const char *op = "superfp_quant_scaled";
-    mptorch::check_quantizer_format(
-        mptorch::superfp_format(man_bits, exp_bits, normal_binades, bias, saturation_mode),
-        mptorch::carrier_bits(a.scalar_type() == at::kDouble), prng_bits, round_mode, op);
-    mptorch::check_scaled_operands(a, scale, block_size, op);
-    auto a_c = mptorch::vector_loadable(a);
-    auto s_c = scale.contiguous();
-    auto o = empty_like(a_c);
-    const int64_t size = a_c.numel();
-    if (size == 0)
-        return o;
-    // SR_B and SR_C run as SR (common/stochastic_host.h).
-    int variant;
-    round_mode = mptorch::sr_canonical(round_mode, variant);
-    if (variant >= 0)
-        prng_bits = mptorch::sr_encode(prng_bits, variant, op);
-    const mptorch::ScaleLayout l = mptorch::scale_layout(a_c, block_size);
-    MPTORCH_DISPATCH_QUANT_TYPES(a_c.scalar_type(), "superfp_quant_scaled", [&]
-                                 { superfp_scaled_impl<scalar_t>(
-                                       a_c.data_ptr<scalar_t>(), o.data_ptr<scalar_t>(), size,
-                                       s_c.data_ptr<carrier_t<scalar_t>>(), l, static_cast<int>(man_bits),
-                                       static_cast<int>(exp_bits), static_cast<int>(normal_binades),
-                                       static_cast<int>(bias), static_cast<int>(prng_bits), is_signed,
-                                       static_cast<RoundMode>(round_mode),
-                                       saturation_of(static_cast<int>(saturation_mode)),
-                                       domain_of(static_cast<int>(saturation_mode))); });
-    return o;
-}
+
+    void launch_superfp_scaled(const void *a, void *o, int64_t size, mptorch::GemmDtype dt,
+                               const void *s, ScaleShape l, bool single, int man_bits, int exp_bits,
+                               int normal_binades, int bias, int prng_bits, bool is_signed,
+                               RoundMode round_mode, SaturationMode saturation_mode, Domain domain,
+                               cudaStream_t stream, at::PhiloxCudaState rng_args)
+    {
+        switch (dt)
+        {
+        case mptorch::GemmDtype::Double:
+            superfp_scaled_impl<double>(a, o, size, s, l, single, man_bits, exp_bits,
+                                        normal_binades, bias, prng_bits, is_signed, round_mode,
+                                        saturation_mode, domain, stream, rng_args);
+            break;
+        case mptorch::GemmDtype::Half:
+            superfp_scaled_impl<c10::Half>(a, o, size, s, l, single, man_bits, exp_bits,
+                                           normal_binades, bias, prng_bits, is_signed, round_mode,
+                                           saturation_mode, domain, stream, rng_args);
+            break;
+        case mptorch::GemmDtype::BFloat16:
+            superfp_scaled_impl<c10::BFloat16>(a, o, size, s, l, single, man_bits, exp_bits,
+                                               normal_binades, bias, prng_bits, is_signed,
+                                               round_mode, saturation_mode, domain, stream,
+                                               rng_args);
+            break;
+        default:
+            superfp_scaled_impl<float>(a, o, size, s, l, single, man_bits, exp_bits, normal_binades,
+                                       bias, prng_bits, is_signed, round_mode, saturation_mode,
+                                       domain, stream, rng_args);
+            break;
+        }
+    }
+
+} // namespace mptorch::quant_cuda
