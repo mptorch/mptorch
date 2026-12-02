@@ -50,6 +50,7 @@ namespace mptorch_mps
     Pointwise,      // pointwise_kernel.metal's mpt_pointwise, after pointwise.metal
     GemmCounted,    // gemm.metal's mpt_gemm, after counted.metal: a CountingArgs
     GemmFixedPointCounted, // gemm.metal's mpt_gemm, after fixedpoint_counted.metal
+    ComputeScale,   // compute_scale.metal's mpt_compute_scale
   };
 
   // One argument of a launch, in buffer-index order: an MPS tensor, bound as

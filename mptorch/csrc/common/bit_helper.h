@@ -40,6 +40,17 @@
 #define MPTORCH_CONSTANT
 #endif
 
+// Cold slow paths in Metal GEMM casts: metal_runtime.mm defines
+// MPT_METAL_OUTLINE_SLOW for GEMM kernels so the 125-instruction subnormal /
+// overflow fallback stays out of line and SplitMac / 2D register blocking avoid
+// Apple GPU register/occupancy cliffs. Other Metal kernels (block, quantize,
+// pointwise) and all CPU/CUDA builds keep normal inlining.
+#if defined(__METAL_VERSION__) && defined(MPT_METAL_OUTLINE_SLOW)
+#define MPTORCH_METAL_NOINLINE __attribute__((noinline))
+#else
+#define MPTORCH_METAL_NOINLINE CUDA_HOST_DEVICE_INLINE
+#endif
+
 // MPTORCH_FAST_CAST enables the float-arithmetic fast paths of the casts in
 // cast_binaryK.h and cast_superfp.h. They replace about 125 branchy integer
 // instructions with about 14 branchless float ones, and they are exact only
@@ -84,13 +95,10 @@
 // and at 1.04-1.40x elementwise; on normal-region operands at 0.97x or
 // better, except bfloat16 elementwise on one thread, at 0.90-0.95x, a path
 // that is slow in every rounding mode for reasons of its own (see
-// cast_superfp_rne_fast). The Apple GPU does not take this path, for
-// correctness: Metal compiles the device's spelling, whose underflow test
-// compares against fast_super_half, which for a format with no underflow
-// region is a binary32 subnormal, and the GPU flushes a subnormal operand of
-// a compare to zero (see "The Apple GPU's flush of binary32 subnormals"
-// below).
-#if defined(MPTORCH_FAST_CAST) && !defined(__METAL_VERSION__)
+// The Apple GPU takes the word-compare host spelling (cast_superfp.h), whose
+// region tests compare 32-bit unsigned words rather than floats, so the GPU's
+// flush of binary32 subnormals cannot reach fast_super_half.
+#if defined(MPTORCH_FAST_CAST)
 #define MPTORCH_FAST_CAST_SUPERFP_RNE 1
 #endif
 

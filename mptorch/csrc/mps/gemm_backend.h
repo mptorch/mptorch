@@ -113,6 +113,65 @@ namespace mptorch::gemm_mps
         mptorch_mps::KernelSource::GemmFixedPointCounted;
   };
 
+  // Per-thread 2D register blocking (RM x RN outputs per thread) for dense
+  // deterministic NAIVE GEMMs on Apple GPUs (gemm.metal's MPT_REGBLOCK path).
+  // Low-register fused/RNE kernels take 4x2; deterministic split kernels take
+  // 2x2; SR, odd, integer-accumulator, mixed, counted, conv, block, and
+  // KAHAN/BLOCK/TREE kernels stay 1x1.
+  struct RegBlock
+  {
+    uint32_t m = 1, n = 1;
+  };
+
+  template <class Args>
+  inline RegBlock gemm_reg_block(RoundMode)
+  {
+    return {1, 1};
+  }
+  template <>
+  inline RegBlock gemm_reg_block<mptorch::gemm::BinaryKFusedArgs>(RoundMode rm)
+  {
+    return rm == RoundMode::SR ? RegBlock{1, 1} : RegBlock{4, 2};
+  }
+  template <>
+  inline RegBlock gemm_reg_block<mptorch::gemm::SuperfpFusedArgs>(RoundMode rm)
+  {
+    // SR uses per-element RNG state; RU/RD inline both cast_superfp_absolute_up
+    // and _down without a normal-range fast path, so reg-blocking spills.
+    if (rm == RoundMode::SR || rm == RoundMode::RU || rm == RoundMode::RD)
+      return {1, 1};
+    return {4, 2};
+  }
+  template <>
+  inline RegBlock gemm_reg_block<mptorch::gemm::BinaryKSplitArgs>(RoundMode rm)
+  {
+    if (rm == RoundMode::SR)
+      return {1, 1};
+    return rm == RoundMode::RNE ? RegBlock{4, 2} : RegBlock{2, 2};
+  }
+  template <>
+  inline RegBlock gemm_reg_block<mptorch::gemm::FixedPointSplitArgs>(RoundMode rm)
+  {
+    if (rm == RoundMode::SR)
+      return {1, 1};
+    return rm == RoundMode::RNE ? RegBlock{4, 2} : RegBlock{2, 2};
+  }
+  template <>
+  inline RegBlock gemm_reg_block<mptorch::gemm::SuperfpSplitArgs>(RoundMode rm)
+  {
+    return rm == RoundMode::SR ? RegBlock{1, 1} : RegBlock{2, 2};
+  }
+  template <>
+  inline RegBlock gemm_reg_block<mptorch::gemm::BinaryKSuperfpArgs>(RoundMode rm)
+  {
+    return rm == RoundMode::SR ? RegBlock{1, 1} : RegBlock{2, 2};
+  }
+  template <>
+  inline RegBlock gemm_reg_block<mptorch::gemm::SuperfpBinaryKArgs>(RoundMode rm)
+  {
+    return rm == RoundMode::SR ? RegBlock{1, 1} : RegBlock{2, 2};
+  }
+
   struct MpsBackend
   {
     // The SR seed, drawn as the CPU backend draws it, and the tensors, which
@@ -162,7 +221,9 @@ namespace mptorch::gemm_mps
     static void launch(const mptorch::gemm::GemmShape &s, const Args &args,
                        const LaunchContext &ctx)
     {
-      launch_source(s, variant_source(args), gemm_kernel_source<Args>::value, ctx, counts_of(args));
+      const RegBlock rb = gemm_reg_block<Args>(s.rm);
+      launch_source(s, variant_source(args), gemm_kernel_source<Args>::value, ctx, counts_of(args),
+                    rb.m, rb.n);
     }
 
     // KAHAN, BLOCK and TREE: the AccumulateArgs, with the algorithm, which
@@ -282,7 +343,7 @@ namespace mptorch::gemm_mps
 
     static void launch_source(const mptorch::gemm::GemmShape &s, const std::string &args,
                               mptorch_mps::KernelSource source, const LaunchContext &ctx,
-                              void *counts = nullptr);
+                              void *counts = nullptr, uint32_t rb_m = 1, uint32_t rb_n = 1);
     static void launch_conv(const mptorch::gemm::GemmShape &s, const std::string &args,
                             const mptorch::gemm::ConvGeom &geom, mptorch_mps::KernelSource source,
                             const LaunchContext &ctx, void *counts);

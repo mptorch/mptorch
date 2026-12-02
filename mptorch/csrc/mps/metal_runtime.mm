@@ -42,6 +42,8 @@ namespace mptorch_mps
         return metal_sources::block_project;
       case KernelSource::Pointwise:
         return metal_sources::pointwise_kernel;
+      case KernelSource::ComputeScale:
+        return metal_sources::compute_scale;
       default:
         return metal_sources::block;
       }
@@ -95,8 +97,27 @@ namespace mptorch_mps
         return "mpt_block_project";
       case KernelSource::Pointwise:
         return "mpt_pointwise";
+      case KernelSource::ComputeScale:
+        return "mpt_compute_scale";
       default:
         return "mpt_block_unpack";
+      }
+    }
+
+    // GEMM kernels outline the cold subnormal/overflow cast helpers so SplitMac
+    // and 2D register blocking stay below Apple GPU's register/occupancy cliff.
+    const char *kernel_prelude_defines(KernelSource s)
+    {
+      switch (s)
+      {
+      case KernelSource::Gemm:
+      case KernelSource::GemmOdd:
+      case KernelSource::GemmFixedPoint:
+      case KernelSource::GemmCounted:
+      case KernelSource::GemmFixedPointCounted:
+        return "#define MPT_METAL_OUTLINE_SLOW 1\n";
+      default:
+        return "";
       }
     }
 
@@ -106,8 +127,8 @@ namespace mptorch_mps
     id<MTLComputePipelineState> compile(KernelSource source, const std::string &tail,
                                         std::string &error)
     {
-      const std::string text = std::string(metal_sources::prelude) + kernel_head(source) +
-                               "#line 1 \"<instantiation>\"\n" + tail +
+      const std::string text = std::string(kernel_prelude_defines(source)) + metal_sources::prelude +
+                               kernel_head(source) + "#line 1 \"<instantiation>\"\n" + tail +
                                kernel_source(source);
       @autoreleasepool
       {

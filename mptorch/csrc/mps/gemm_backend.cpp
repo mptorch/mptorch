@@ -580,14 +580,16 @@ namespace mptorch::gemm_mps
   namespace
   {
     // The kernel counts in 32 bits, and a tile's indices run up to
-    // GEMM_TILE past the edge of C and of K.
-    void check_extents(const GemmShape &s)
+    // rb * GEMM_TILE past the edge of C and GEMM_TILE past K.
+    void check_extents(const GemmShape &s, uint32_t rb_m = 1, uint32_t rb_n = 1)
     {
       constexpr int64_t most = std::numeric_limits<uint32_t>::max();
-      constexpr int64_t most_mkn = most - mptorch_mps::GEMM_TILE;
-      TORCH_CHECK(s.M <= most_mkn && s.K <= most_mkn && s.N <= most_mkn && s.batch <= most,
-                  "mptorch: an MPS GEMM's M, K and N must each be at most 2^32 - 17, and its batch "
-                  "at most 2^32 - 1, got ",
+      const int64_t most_m = most - static_cast<int64_t>(rb_m) * mptorch_mps::GEMM_TILE;
+      const int64_t most_n = most - static_cast<int64_t>(rb_n) * mptorch_mps::GEMM_TILE;
+      constexpr int64_t most_k = most - mptorch_mps::GEMM_TILE;
+      TORCH_CHECK(s.M <= most_m && s.K <= most_k && s.N <= most_n && s.batch <= most,
+                  "mptorch: an MPS GEMM's M, K and N must fit in 32 bits with tile padding, and "
+                  "its batch must be at most 2^32 - 1, got ",
                   s.M, ", ", s.K, ", ", s.N, " and ", s.batch);
     }
 
@@ -627,20 +629,39 @@ namespace mptorch::gemm_mps
     // variant's buffers after them, and a counted op's counts last.
     void launch_gemm(const GemmShape &s, const std::string &tail, mptorch_mps::KernelSource source,
                      const MpsBackend::LaunchContext &ctx,
-                     std::vector<mptorch_mps::KernelArg> extra, void *counts = nullptr)
+                     std::vector<mptorch_mps::KernelArg> extra, void *counts = nullptr,
+                     uint32_t rb_m = 1, uint32_t rb_n = 1)
     {
       TORCH_INTERNAL_ASSERT(ctx.a && ctx.b && ctx.c, "mptorch: the MPS GEMM was not bound its tensors");
-      check_extents(s);
+      constexpr uint64_t tile = mptorch_mps::GEMM_TILE;
+      // Only use 2D register blocking when the blocked grid has at least 16
+      // threadgroups, keeping small GEMMs fully parallel on 1x1 tiles.
+      if (rb_m > 1 || rb_n > 1)
+      {
+        const uint64_t gx_rb = (static_cast<uint64_t>(s.N) + tile * rb_n - 1) / (tile * rb_n);
+        const uint64_t gy_rb = (static_cast<uint64_t>(s.M) + tile * rb_m - 1) / (tile * rb_m);
+        if (gx_rb * gy_rb * static_cast<uint64_t>(s.batch) < 16)
+        {
+          rb_m = 1;
+          rb_n = 1;
+        }
+      }
+      check_extents(s, rb_m, rb_n);
       const mptorch_mps::GemmLaunch g = launch_of(s, ctx.seed);
       const at::Tensor &idx = ctx.prec_idx ? *ctx.prec_idx : *ctx.c;
       std::vector<mptorch_mps::KernelArg> args{*ctx.a, *ctx.b, *ctx.c, mptorch_mps::KernelArg::params(g), idx};
       args.insert(args.end(), extra.begin(), extra.end());
       if (counts != nullptr)
         args.push_back(mptorch_mps::KernelArg::storage_at(counts));
-      constexpr uint64_t tile = mptorch_mps::GEMM_TILE;
-      mptorch_mps::launch_groups(source, tail_head(s, *ctx.c) + tail, args,
-                                 (static_cast<uint64_t>(s.N) + tile - 1) / tile,
-                                 (static_cast<uint64_t>(s.M) + tile - 1) / tile,
+      std::string full_tail = tail_head(s, *ctx.c) + tail;
+      if (rb_m > 1 || rb_n > 1)
+        full_tail += "#define MPT_RB_M " + std::to_string(rb_m) + "\n#define MPT_RB_N " +
+                     std::to_string(rb_n) + "\n";
+      const uint64_t bm = tile * rb_m;
+      const uint64_t bn = tile * rb_n;
+      mptorch_mps::launch_groups(source, full_tail, args,
+                                 (static_cast<uint64_t>(s.N) + bn - 1) / bn,
+                                 (static_cast<uint64_t>(s.M) + bm - 1) / bm,
                                  static_cast<uint64_t>(s.batch), tile, tile);
     }
 
@@ -673,9 +694,9 @@ namespace mptorch::gemm_mps
   // carrier step's Args and after the fixed-point GEMM's header for its own.
   void MpsBackend::launch_source(const GemmShape &s, const std::string &args,
                                  mptorch_mps::KernelSource source, const LaunchContext &ctx,
-                                 void *counts)
+                                 void *counts, uint32_t rb_m, uint32_t rb_n)
   {
-    launch_gemm(s, args, source, ctx, {}, counts);
+    launch_gemm(s, args, source, ctx, {}, counts, rb_m, rb_n);
   }
 
   void MpsBackend::launch_conv(const GemmShape &s, const std::string &args, const ConvGeom &geom,

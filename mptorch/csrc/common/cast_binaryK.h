@@ -468,6 +468,62 @@ CUDA_HOST_DEVICE_INLINE T cast_binaryK_nearest_away(T origin_float, bool is_sign
     return quantized; // already unsigned where it is zero, see the RNE cast
 }
 
+#if defined(__METAL_VERSION__) && defined(MPT_METAL_OUTLINE_SLOW)
+// Outlined cold slow path for cast_binaryK_odd in Metal GEMMs so SplitMac RO
+// stays below Apple GPU's register/occupancy cliff when the normal fast path runs.
+// `allow_sub` is passed as bool (not a 32-bit enum) to avoid an Apple Metal AIR
+// compiler miscompilation on 32-bit uniform integer args to noinline functions.
+template <class T>
+MPTORCH_METAL_NOINLINE T cast_binaryK_odd_slow(T origin_float, bool is_signed, bool allow_sub,
+                                               const MPTORCH_THREAD BinaryKParamsT<T> &p)
+{
+    using F = FloatTraits<T>;
+    using word_t = typename F::word_t;
+    const word_t target = reinterpret_cast<const MPTORCH_THREAD word_t &>(origin_float);
+
+    if (MPTORCH_NEGATIVE_TO_UNSIGNED(origin_float, is_signed))
+        return T(0);
+
+    word_t quantize_bits;
+    int target_exp = (int)((target >> F::MAN_BITS) & F::FIELD_MASK) - F::BIAS;
+    bool subnormal = (target_exp < p.min_exp);
+
+    if (subnormal && allow_sub)
+    {
+        int exp_diff = p.man_bits - (p.min_exp - target_exp);
+        if (exp_diff > 0)
+            quantize_bits = round_bitwise_odd(target, exp_diff);
+        else
+            quantize_bits = target & ~F::MAN_MASK;
+        quantize_bits = clip_subnormal_range_exponent_up(target, quantize_bits, p.subnormal_min_exponent_store);
+    }
+    else if (target_exp == F::INF_EXP)
+    {
+        quantize_bits = saturate_nonfinite(target, p.saturation_rule, p.max_num);
+    }
+    else
+    {
+        if (p.man_bits > 0)
+        {
+            quantize_bits = round_bitwise_odd(target, p.round_bypass, p.round_mask);
+        }
+        else
+        {
+            int bias = 1 - p.min_exp;
+            word_t mask = F::MAN_MASK;
+            bool sticky = (target & mask) != 0;
+            bool already_odd = ((target_exp + bias) & 1) != 0;
+            quantize_bits = target & ~mask;
+            if (sticky && !already_odd)
+                quantize_bits += (word_t(1) << F::MAN_BITS);
+        }
+        quantize_bits = clip_normal_range_exponent<UnderflowMode::AWAY>(
+            target, quantize_bits, p.saturation_rule, p.min_num, p.half_num, p.max_num);
+    }
+    return reinterpret_cast<const MPTORCH_THREAD T &>(quantize_bits);
+}
+#endif
+
 // Rounds to odd. The man_bits == 0 branch needs the bias itself, recovered
 // as `1 - p.min_exp` rather than stored; there the kept "bit" is the
 // exponent's lowest bit, so an inexact value moves up to the next power of
@@ -490,6 +546,9 @@ CUDA_HOST_DEVICE_INLINE T cast_binaryK_odd(T origin_float, bool is_signed, Subno
         return reinterpret_cast<const MPTORCH_THREAD T &>(out);
     }
 
+#if defined(__METAL_VERSION__) && defined(MPT_METAL_OUTLINE_SLOW)
+    return cast_binaryK_odd_slow(origin_float, is_signed, subnormals == SubnormalsMode::SUBNORMALS, p);
+#else
     if (MPTORCH_NEGATIVE_TO_UNSIGNED(origin_float, is_signed))
         return T(0);
 
@@ -540,6 +599,7 @@ CUDA_HOST_DEVICE_INLINE T cast_binaryK_odd(T origin_float, bool is_signed, Subno
     }
 
     return quantized; // already unsigned where it is zero, see the RNE cast
+#endif
 }
 
 // Rounds a magnitude up (away from zero), for cast_binaryK_up and
@@ -548,7 +608,8 @@ CUDA_HOST_DEVICE_INLINE T cast_binaryK_odd(T origin_float, bool is_signed, Subno
 // exp_diff) there derives its mask itself; only the normal branch's round,
 // which depends on man_bits alone, reads the precomputed constants.
 template <class T>
-CUDA_HOST_DEVICE_INLINE T cast_absolute_up(T origin_float, SubnormalsMode subnormals, const MPTORCH_THREAD BinaryKParamsT<T> &p)
+MPTORCH_METAL_NOINLINE T cast_absolute_up_impl(T origin_float, bool allow_sub,
+                                               const MPTORCH_THREAD BinaryKParamsT<T> &p)
 {
     using F = FloatTraits<T>;
     using word_t = typename F::word_t;
@@ -559,7 +620,7 @@ CUDA_HOST_DEVICE_INLINE T cast_absolute_up(T origin_float, SubnormalsMode subnor
     int target_exp = (int)((target >> F::MAN_BITS) & F::FIELD_MASK) - F::BIAS;
     bool subnormal = (target_exp < p.min_exp);
 
-    if (subnormal && (subnormals == SubnormalsMode::SUBNORMALS))
+    if (subnormal && allow_sub)
     {
         int exp_diff = p.man_bits - (p.min_exp - target_exp);
         quantize_bits = round_bitwise_up(target, exp_diff < 0 ? 0 : exp_diff);
@@ -585,9 +646,17 @@ CUDA_HOST_DEVICE_INLINE T cast_absolute_up(T origin_float, SubnormalsMode subnor
     return quantized;
 }
 
+template <class T>
+CUDA_HOST_DEVICE_INLINE T cast_absolute_up(T origin_float, SubnormalsMode subnormals,
+                                           const MPTORCH_THREAD BinaryKParamsT<T> &p)
+{
+    return cast_absolute_up_impl(origin_float, subnormals == SubnormalsMode::SUBNORMALS, p);
+}
+
 // Rounds a magnitude down (toward zero); the other half of cast_absolute_up.
 template <class T>
-CUDA_HOST_DEVICE_INLINE T cast_absolute_down(T origin_float, SubnormalsMode subnormals, const MPTORCH_THREAD BinaryKParamsT<T> &p)
+MPTORCH_METAL_NOINLINE T cast_absolute_down_impl(T origin_float, bool allow_sub,
+                                                 const MPTORCH_THREAD BinaryKParamsT<T> &p)
 {
     using F = FloatTraits<T>;
     using word_t = typename F::word_t;
@@ -598,7 +667,7 @@ CUDA_HOST_DEVICE_INLINE T cast_absolute_down(T origin_float, SubnormalsMode subn
     int target_exp = (int)((target >> F::MAN_BITS) & F::FIELD_MASK) - F::BIAS;
     bool subnormal = (target_exp < p.min_exp);
 
-    if (subnormal && subnormals == SubnormalsMode::SUBNORMALS)
+    if (subnormal && allow_sub)
     {
         int exp_diff = p.man_bits - (p.min_exp - target_exp);
         int not_uflow = exp_diff > -1;
@@ -623,6 +692,13 @@ CUDA_HOST_DEVICE_INLINE T cast_absolute_down(T origin_float, SubnormalsMode subn
     }
 
     return quantized;
+}
+
+template <class T>
+CUDA_HOST_DEVICE_INLINE T cast_absolute_down(T origin_float, SubnormalsMode subnormals,
+                                             const MPTORCH_THREAD BinaryKParamsT<T> &p)
+{
+    return cast_absolute_down_impl(origin_float, subnormals == SubnormalsMode::SUBNORMALS, p);
 }
 
 // The three directed modes (toward +inf, toward -inf, toward zero): normal

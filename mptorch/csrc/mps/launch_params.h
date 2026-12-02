@@ -112,4 +112,17 @@ namespace mptorch_mps
   };
   static_assert(sizeof(QuantLaunch) == 16, "QuantLaunch must have one layout on the host and the GPU");
 
+  // Fused scale calculation for ScaledQuant (compute_scale.metal).
+  struct ComputeScaleLaunch
+  {
+    uint32_t n;
+    float target;
+    float eps;
+    float margin_denom;
+    uint32_t has_margin;
+    uint32_t pow2;
+  };
+  static_assert(sizeof(ComputeScaleLaunch) == 24,
+                "ComputeScaleLaunch must have one layout on the host and the GPU");
+
 } // namespace mptorch_mps

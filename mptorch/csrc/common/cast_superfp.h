@@ -337,7 +337,8 @@ CUDA_HOST_DEVICE_INLINE float cast_superfp_rne_fast(float origin_float, const MP
     // a device pass compile the host's spelling, so that the GPU can run its
     // format grids over it (dev/benchmarks/sweeps/gemm_cast_superfp_arith.cu).
     // Nothing the extension builds defines it.
-#if (!defined(__CUDA_ARCH__) && !defined(__METAL_VERSION__)) || defined(MPTORCH_SUPERFP_RNE_HOST_SPELLING)
+    // Metal also takes the word-compare host spelling (immune to subnormal FTZ).
+#if !defined(__CUDA_ARCH__) || defined(MPTORCH_SUPERFP_RNE_HOST_SPELLING)
     // The host's spelling (see the note above). Everything is read from the
     // word: |x|'s for the region tests, and the signed one for the round.
     const uint32_t w = reinterpret_cast<const MPTORCH_THREAD uint32_t &>(origin_float);

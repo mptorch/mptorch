@@ -666,7 +666,11 @@ def test_compute_scale_bit_identity(device, in_dtype, out_dtype, pow2, margin):
     amax_nc = amax.transpose(0, 1)
     for t in (amax, amax_nc, amax[:, :0]):
         got = torch.ops.mptorch._compute_scale.default(t, 448.0, margin, 1e-30, pow2, out_dtype)
-        want = _ref_compute_scale(t, 448.0, margin, 1e-30, pow2, out_dtype)
+        # On MPS, PyTorch's eager ops flush binary32/bfloat16 subnormals to 0 in
+        # `(a > 0)`, while `_compute_scale` preserves exact IEEE subnormal semantics
+        # (matching the CPU reference bit for bit).
+        ref_in = t.cpu() if device == "mps" else t
+        want = _ref_compute_scale(ref_in, 448.0, margin, 1e-30, pow2, out_dtype).to(device)
         assert got.dtype is out_dtype
         assert got.shape == t.shape
         assert torch.equal(got, want)

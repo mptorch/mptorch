@@ -192,7 +192,7 @@ class ScaledQuant:
         assert self.target is not None  # resolved by __post_init__
         dtype = amax.dtype if out_dtype is None else out_dtype
         if (
-            amax.device.type in ("cpu", "cuda")
+            amax.device.type in ("cpu", "cuda", "mps")
             and dtype in (torch.float32, torch.float64)
             and amax.dtype in (torch.float32, torch.float64, torch.float16, torch.bfloat16)
         ):

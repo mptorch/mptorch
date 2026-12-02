@@ -112,6 +112,9 @@ at::Tensor compute_scale_cuda(at::Tensor amax, double target, int64_t margin, do
 at::Tensor compute_scale_cpu(at::Tensor amax, double target, int64_t margin, double eps,
                              bool pow2, c10::ScalarType out_dtype);
 
+at::Tensor compute_scale_mps(at::Tensor amax, double target, int64_t margin, double eps,
+                             bool pow2, c10::ScalarType out_dtype);
+
 at::Tensor binaryK_matmul_cuda(at::Tensor a, at::Tensor b, bool trans_a, bool trans_b,
                                int64_t mul_K, int64_t mul_P, int64_t mul_bias, bool mul_is_signed,
                                bool accumulate_quant, int64_t acc_K, int64_t acc_P,

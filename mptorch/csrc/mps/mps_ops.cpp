@@ -45,7 +45,7 @@ TORCH_LIBRARY_IMPL(mptorch, MPS, m)
   m.impl("superfp_quant_", TORCH_FN(superfp_quantize_mps_));
   m.impl("fixedpoint_quant_", TORCH_FN(fixedpoint_quantize_mps_));
   m.impl("narrow_float64", torch::CppFunction::makeFromBoxedFunction<&mps_via_cpu>());
-  m.impl("_compute_scale", torch::CppFunction::makeFromBoxedFunction<&mps_via_cpu>());
+  m.impl("_compute_scale", TORCH_FN(compute_scale_mps));
   m.impl("custom_matmul_binaryK", TORCH_FN(binaryK_matmul_mps));
   m.impl("custom_matmul_superfp", TORCH_FN(superfp_matmul_mps));
   m.impl("custom_matmul_binaryK_fma", TORCH_FN(binaryK_matmul_fma_mps));

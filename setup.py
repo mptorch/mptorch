@@ -513,6 +513,7 @@ def embed_metal_sources(mps_dir: Path, header: Path) -> None:
         "pointwise_kernel",
         "counted",
         "fixedpoint_counted",
+        "compute_scale",
     )
     # The roots compiled after the prelude, flattened against its headers.
     after_prelude = (
@@ -522,6 +523,7 @@ def embed_metal_sources(mps_dir: Path, header: Path) -> None:
         "pointwise",
         "counted",
         "fixedpoint_counted",
+        "compute_scale",
     )
     for root in roots:
         lines: list[str] = []

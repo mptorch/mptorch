@@ -339,6 +339,61 @@ template <RoundMode RM, int64_t STRIP = 16>
     const uint32_t span = binaryk_word::INF - lo;
     const uint32_t ovf_away = binaryk_word::overflow_away(p);
     int64_t i = 0;
+#if defined(__clang__)
+    // Under Clang (notably Apple Clang on arm64 NEON), staging the strip in a
+    // local buffer proves non-aliasing for both out-of-place and in-place
+    // calls after Clang unrolls the fixed STRIP loop, keeping cast_normal
+    // vectorized across all five modes instead of falling back to scalar.
+    for (; i + STRIP <= n; i += STRIP)
+    {
+      alignas(16) float buf[STRIP];
+      for (int64_t k = 0; k < STRIP; ++k)
+        buf[k] = src[i + k];
+      uint32_t any_bad = 0u;
+#pragma omp simd reduction(| : any_bad)
+      for (int64_t k = 0; k < STRIP; ++k)
+      {
+        const uint32_t ax = binaryk_word::word(buf[k]) & binaryk_word::ABS;
+        any_bad |= static_cast<uint32_t>((ax != 0u) & ((ax - lo) >= span));
+      }
+      if (__builtin_expect(any_bad == 0u, 1))
+      {
+#pragma omp simd
+        for (int64_t k = 0; k < STRIP; ++k)
+          buf[k] = binaryk_word::cast_normal<RM>(buf[k], p, ovf_away);
+      }
+      else
+      {
+        for (int64_t k = 0; k < STRIP; ++k)
+          buf[k] = cast_binaryK_word<RM>(buf[k], p);
+      }
+      for (int64_t k = 0; k < STRIP; ++k)
+        dst[i + k] = buf[k];
+    }
+    if (i < n)
+    {
+      const int64_t rem = n - i;
+      uint32_t any_bad = 0u;
+#pragma omp simd reduction(| : any_bad)
+      for (int64_t k = 0; k < rem; ++k)
+      {
+        const uint32_t ax = binaryk_word::word(src[i + k]) & binaryk_word::ABS;
+        any_bad |= static_cast<uint32_t>((ax != 0u) & ((ax - lo) >= span));
+      }
+      if (__builtin_expect(any_bad == 0u, 1))
+      {
+#pragma omp simd
+        for (int64_t k = 0; k < rem; ++k)
+          dst[i + k] = binaryk_word::cast_normal<RM>(src[i + k], p, ovf_away);
+      }
+      else
+      {
+        for (int64_t k = 0; k < rem; ++k)
+          dst[i + k] = cast_binaryK_word<RM>(src[i + k], p);
+      }
+    }
+    return;
+#else
     for (; i + STRIP <= n; i += STRIP)
     {
       uint32_t any_bad = 0u;
@@ -385,8 +440,11 @@ template <RoundMode RM, int64_t STRIP = 16>
       }
     }
     return;
+#endif
   }
+#if !defined(__clang__)
 #pragma omp simd
+#endif
   for (int64_t i = 0; i < n; ++i)
     dst[i] = cast_binaryK_word<RM>(src[i], p);
 }

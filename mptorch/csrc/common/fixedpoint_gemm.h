@@ -1064,6 +1064,171 @@ namespace mptorch::gemm
   // inherits, as is_positional_accumulator_v reads `positional`. Metal has no
   // derived classes and no `requires`, so there it is a specialization.
 #if defined(__METAL_VERSION__)
+  // 32-bit integer path for Apple GPUs, which emulate 64-bit integers in
+  // software. MPS already refuses wide formats (acc.mag() > 24), so any
+  // deterministic call whose finer-grid sum fits in signed 32 bits runs here
+  // with identical bits (1.9-3.3x faster on M3 Pro).
+  constexpr MPTORCH_CONSTANT int32_t FIXEDPOINT_NAN_SUM32 = static_cast<int32_t>(0x80000000u);
+
+  CUDA_HOST_DEVICE_INLINE int32_t fx_shl32(int32_t v, int s)
+  {
+    return static_cast<int32_t>(static_cast<uint32_t>(v) << s);
+  }
+
+  template <RoundMode RM>
+  CUDA_HOST_DEVICE_INLINE int32_t fixedpoint_round32(int32_t x, bool sticky, int s, bool neg)
+  {
+    if (s == 0)
+      return x;
+    const int32_t q = x >> s;
+    const uint32_t rem = static_cast<uint32_t>(x) & ((uint32_t(1) << s) - 1u);
+    if constexpr (RM == RoundMode::RNE)
+    {
+      const uint32_t mid = uint32_t(1) << (s - 1);
+      const uint32_t up =
+          uint32_t(rem > mid) |
+          (uint32_t(rem == mid) & (uint32_t(sticky) | (static_cast<uint32_t>(q) & 1u)));
+      return q + static_cast<int32_t>(up);
+    }
+    else if constexpr (RM == RoundMode::RNA)
+    {
+      const uint32_t mid = uint32_t(1) << (s - 1);
+      const uint32_t up =
+          uint32_t(rem > mid) | (uint32_t(rem == mid) & (uint32_t(sticky) | uint32_t(!neg)));
+      return q + static_cast<int32_t>(up);
+    }
+    else if constexpr (RM == RoundMode::RU)
+      return q + static_cast<int32_t>(uint32_t(rem != 0) | uint32_t(sticky));
+    else if constexpr (RM == RoundMode::RD)
+      return q;
+    else if constexpr (RM == RoundMode::RZ)
+      return q + static_cast<int32_t>((uint32_t(rem != 0) | uint32_t(sticky)) & uint32_t(neg));
+    else // RO
+      return q | static_cast<int32_t>(uint32_t(rem != 0) | uint32_t(sticky));
+  }
+
+  CUDA_HOST_DEVICE_INLINE int32_t fixedpoint_saturate_code32(int32_t q, int32_t lo, int32_t hi)
+  {
+    return q < lo ? lo : (q > hi ? hi : q);
+  }
+
+  CUDA_HOST_DEVICE_INLINE int32_t fixedpoint_wrap_code32(int32_t q, int wl, bool is_signed)
+  {
+    const uint32_t mask = (uint32_t(1) << wl) - 1u;
+    const uint32_t u = static_cast<uint32_t>(q) & mask;
+    if (!is_signed || (u >> (wl - 1)) == 0u)
+      return static_cast<int32_t>(u);
+    return static_cast<int32_t>(u) - static_cast<int32_t>(uint32_t(1) << wl);
+  }
+
+  template <class T, RoundMode RM, bool FUSED, bool WRAP>
+  struct FixedPointIntMac32
+  {
+    using value_t = T;
+    using F = FloatTraits<T>;
+    using word_t = typename F::word_t;
+
+    FixedPointMultiplierT<T, RM> mul;
+    int acc_wl, acc_fl;
+    bool acc_signed;
+    int32_t lo, hi;
+    int sh_s, sh_p;
+    T p_scale;
+    T p_top;
+    T out_scale;
+
+    CUDA_HOST_DEVICE_INLINE int32_t round_sum(int32_t x, bool sticky, int s, bool neg) const
+    {
+      const int32_t q = fixedpoint_round32<RM>(x, sticky, s, neg);
+      if constexpr (WRAP)
+        return fixedpoint_wrap_code32(q, acc_wl, acc_signed);
+      else
+        return fixedpoint_saturate_code32(q, lo, hi);
+    }
+
+    CUDA_HOST_DEVICE_INLINE int32_t step(int32_t s, T a, T b,
+                                         MPTORCH_THREAD PhiloxEngine &rng) const
+    {
+      if constexpr (!FUSED)
+      {
+        const T pq = mul(a, b, rng);
+        if (s == FIXEDPOINT_NAN_SUM32 || pq != pq)
+          return FIXEDPOINT_NAN_SUM32;
+        const int32_t p = static_cast<int32_t>(pq * p_scale);
+        const int32_t x = fx_shl32(s, sh_s) + fx_shl32(p, sh_p);
+        return round_sum(x, false, sh_s, x < 0);
+      }
+      else
+      {
+        const T p = a * b;
+        if (s == FIXEDPOINT_NAN_SUM32 || p != p)
+          return FIXEDPOINT_NAN_SUM32;
+        const word_t w = reinterpret_cast<const MPTORCH_THREAD word_t &>(p);
+        const bool p_neg = (w & F::SIGN_MASK) != 0;
+        const word_t mag = w & F::ABS_MASK;
+        const bool huge = mag >= reinterpret_cast<const MPTORCH_THREAD word_t &>(p_top);
+        if (huge && (!WRAP || mag >= F::INF_BITS))
+          return p_neg ? lo : hi;
+        constexpr int g = 2;
+        const int field = static_cast<int>(mag >> F::MAN_BITS);
+        const int e = (field == 0 ? 1 : field) - F::BIAS - F::MAN_BITS;
+        const int sh = e + acc_fl + g;
+        const int32_t m = static_cast<int32_t>(
+            field == 0 ? (mag & F::MAN_MASK) : ((mag & F::MAN_MASK) | (word_t(1) << F::MAN_BITS)));
+        int32_t pa;
+        bool sticky = false;
+        if (sh >= 0)
+          pa = sh >= 32 ? 0 : fx_shl32(m, sh);
+        else
+        {
+          const int d = -sh;
+          const int32_t kept = d >= 32 ? 0 : (m >> d);
+          sticky = d >= 32 ? m != 0 : (m - (kept << d)) != 0;
+          pa = kept;
+        }
+        const uint32_t base = static_cast<uint32_t>(fx_shl32(s, g));
+        const uint32_t ux = !p_neg ? base + static_cast<uint32_t>(pa)
+                                   : base - static_cast<uint32_t>(pa) - (sticky ? 1u : 0u);
+        const int32_t x = static_cast<int32_t>(ux);
+        const bool neg = huge ? p_neg : x < 0;
+        return round_sum(x, sticky, g, neg);
+      }
+    }
+
+    CUDA_HOST_DEVICE_INLINE T value(int32_t s) const
+    {
+      if (s == FIXEDPOINT_NAN_SUM32)
+      {
+        const word_t nan_bits = F::INF_BITS | F::TIE;
+        return reinterpret_cast<const MPTORCH_THREAD T &>(nan_bits);
+      }
+      return metal_mul_rn(static_cast<T>(s), out_scale);
+    }
+  };
+
+  template <class Mac32>
+  struct FixedPointIntAccumulator32
+  {
+    using mac_type = Mac32;
+    using value_t = typename Mac32::value_t;
+    static constexpr MPTORCH_CONSTANT bool int_result = true;
+
+    Mac32 mac{};
+    int32_t sum = 0;
+    PhiloxEngine rng{};
+
+    CUDA_HOST_DEVICE_INLINE void seed_rng(uint64_t seed, uint64_t subsequence, uint64_t offset = 0)
+    {
+      rng.reset_state(seed, subsequence);
+      rng.set_offset(offset);
+    }
+    CUDA_HOST_DEVICE_INLINE void accumulate(value_t a, value_t b)
+    {
+      sum = mac.step(sum, a, b, rng);
+    }
+    CUDA_HOST_DEVICE_INLINE value_t finalize() const { return mac.value(sum); }
+  };
+
   template <class A>
   struct has_int_result
   {
@@ -1072,6 +1237,12 @@ namespace mptorch::gemm
 
   template <class Mac>
   struct has_int_result<FixedPointIntAccumulator<Mac>>
+  {
+    static constexpr MPTORCH_CONSTANT bool value = true;
+  };
+
+  template <class Mac32>
+  struct has_int_result<FixedPointIntAccumulator32<Mac32>>
   {
     static constexpr MPTORCH_CONSTANT bool value = true;
   };
@@ -1155,12 +1326,68 @@ namespace mptorch::gemm
       return m;
     }
 
+#if defined(__METAL_VERSION__)
+    template <class T, RoundMode RM>
+    CUDA_HOST_DEVICE_INLINE FixedPointIntMac32<T, RM, FUSED, WRAP> make_mac32() const
+    {
+      FixedPointIntMac32<T, RM, FUSED, WRAP> m{};
+      if constexpr (!FUSED)
+        m.mul = FixedPointMultiplierT<T, RM>(mul, mul_c);
+      const int mag = acc.wl - (acc_c.is_signed ? 1 : 0);
+      m.acc_wl = acc.wl;
+      m.acc_fl = acc.fl;
+      m.acc_signed = acc_c.is_signed;
+      if (!acc_c.is_signed)
+      {
+        m.lo = 0;
+        m.hi = static_cast<int32_t>((uint32_t(1) << acc.wl) - 1u);
+      }
+      else
+      {
+        m.hi = static_cast<int32_t>((uint32_t(1) << mag) - 1u);
+        m.lo = acc_c.symmetric ? -m.hi : -m.hi - 1;
+      }
+      const int g = mul.fl > acc.fl ? mul.fl : acc.fl;
+      m.sh_s = g - acc.fl;
+      m.sh_p = g - mul.fl;
+      m.p_scale = fx_pow2<T>(mul.fl);
+      m.p_top = fx_pow2<T>(mag - acc.fl + 1);
+      m.out_scale = fx_pow2<T>(-acc.fl);
+      return m;
+    }
+
+    template <class T, RoundMode RM, class Fn>
+    void with_accumulator(MPTORCH_THREAD Fn &&f) const
+    {
+      if constexpr (RM != RoundMode::SR)
+      {
+        const int acc_mag = acc.wl - (acc_c.is_signed ? 1 : 0);
+        const int mul_mag = mul.wl - (mul_c.is_signed ? 1 : 0);
+        const int g = mul.fl > acc.fl ? mul.fl : acc.fl;
+        const int sh_s = g - acc.fl;
+        const int sh_p = g - mul.fl;
+        const bool fits_i32 =
+            FUSED ? (acc_mag <= 24)
+                  : (acc_mag <= 24 && mul_mag <= 24 && sh_s >= 0 && sh_p >= 0 &&
+                     sh_s <= 29 && sh_p <= 29 && acc_mag + sh_s <= 29 && mul_mag + sh_p <= 29);
+        if (fits_i32)
+        {
+          using Mac32 = FixedPointIntMac32<T, RM, FUSED, WRAP>;
+          f(FixedPointIntAccumulator32<Mac32>{make_mac32<T, RM>(), 0});
+          return;
+        }
+      }
+      using Mac = FixedPointIntMac<T, RM, FUSED, WRAP>;
+      f(FixedPointIntAccumulator<Mac>{make_mac<T, RM>(), 0});
+    }
+#else
     template <class T, RoundMode RM, class Fn>
     void with_accumulator(MPTORCH_THREAD Fn &&f) const
     {
       using Mac = FixedPointIntMac<T, RM, FUSED, WRAP>;
       f(FixedPointIntAccumulator<Mac>{make_mac<T, RM>(), 0});
     }
+#endif
   };
 
   template <bool WRAP>

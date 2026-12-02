@@ -24,6 +24,8 @@
 // than copy it as the out-of-place op does, since the kernel would then
 // write the copy instead of the caller's tensor.
 
+#include "../common/compute_scale.h"
+#include "../common/compute_scale_host.h"
 #include "../common/scaled_quant_host.h"
 #include "../common/stochastic_host.h"
 #include "../cpu/utils.h" // draw_cpu_seed
@@ -245,4 +247,31 @@ Tensor fixedpoint_quantize_scaled_mps(Tensor a, Tensor scale, int64_t block_size
   check_quant_format(a, mptorch::fixedpoint_format(wl - (is_signed ? 1 : 0), fl), prng_bits, round_mode, op);
   return quantize_scaled(op, a, scale, block_size, round_mode, is_signed, prng_bits,
                          fixedpoint_format_lines(wl, fl, is_signed, symmetric));
+}
+
+Tensor compute_scale_mps(Tensor amax, double target, int64_t margin, double eps, bool pow2,
+                         c10::ScalarType out_dtype)
+{
+  TORCH_CHECK(out_dtype != at::kDouble,
+              "_compute_scale: MPS does not support float64 output");
+  auto [a_c, out] = mptorch::compute_scale_tensors(amax, target, eps, out_dtype);
+  const int64_t n = a_c.numel();
+  if (n == 0)
+    return out;
+  TORCH_CHECK(n <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max()),
+              "_compute_scale: tensor exceeds 2^32 - 1 elements on MPS");
+  const char *storage = mptorch_mps::metal_storage_type(a_c.scalar_type(), "compute_scale_mps");
+  const bool has_margin = margin != 0;
+  const float margin_denom = has_margin ? mptorch::margin_power_of_two<float>(margin) : 1.0f;
+  const mptorch_mps::ComputeScaleLaunch q{static_cast<uint32_t>(n),
+                                          static_cast<float>(target),
+                                          static_cast<float>(eps),
+                                          margin_denom,
+                                          has_margin ? 1u : 0u,
+                                          pow2 ? 1u : 0u};
+  mptorch_mps::launch(mptorch_mps::KernelSource::ComputeScale,
+                      std::string("using mpt_storage_t = ") + storage + ";\n",
+                      {a_c, out, mptorch_mps::KernelArg::params(q)},
+                      static_cast<uint64_t>(n));
+  return out;
 }

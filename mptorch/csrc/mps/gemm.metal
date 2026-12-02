@@ -166,6 +166,13 @@
 #ifndef MPT_COUNTING
 #define MPT_COUNTING 0
 #endif
+#ifndef MPT_RB_M
+#define MPT_RB_M 1
+#endif
+#ifndef MPT_RB_N
+#define MPT_RB_N 1
+#endif
+#define MPT_REGBLOCK ((MPT_RB_M > 1) || (MPT_RB_N > 1))
 // The counts' buffer, after the variant's (no block GEMM is counted).
 #if MPT_COUNTING && MPT_GATHERED
 #define MPT_COUNTS_BUFFER 6
@@ -285,6 +292,115 @@ struct DenseLoad
         mptorch_mps::stage(b, Bs, k0, K);
     }
 };
+
+#if MPT_REGBLOCK
+// 2D register-blocked dense loader: RM sub-tiles of A along M and RN sub-tiles
+// of B along N, reusing stager()/stage() so trans_a and trans_b remain coalesced.
+struct DenseLoadRb
+{
+    Staged a[MPT_RB_M];
+    Staged b[MPT_RB_N];
+
+    void stage(threadgroup float *As, threadgroup float *Bs, uint32_t k0, uint32_t K)
+    {
+        for (int r = 0; r < MPT_RB_M; ++r)
+            mptorch_mps::stage(a[r], As + r * (GEMM_TILE * GEMM_TILE), k0, K);
+        for (int c = 0; c < MPT_RB_N; ++c)
+            mptorch_mps::stage(b[c], Bs + c * (GEMM_TILE * GEMM_TILE), k0, K);
+    }
+};
+
+// 2D register-blocked GEMM tile for dense deterministic NAIVE ops: holds ONE
+// Mac policy per thread and RM x RN scalar accumulators to expose ILP and
+// cut threadgroup loads and barriers while avoiding per-element Mac duplication.
+template <class Acc>
+inline void gemm_tile_rb(Acc proto, constant GemmLaunch &g, thread DenseLoadRb &load,
+                         device mpt_storage_t *C, threadgroup float *As, threadgroup float *Bs,
+                         uint3 group, uint2 l)
+{
+    const auto mac = proto.mac;
+    PhiloxEngine dummy_rng{};
+    float sum[MPT_RB_M][MPT_RB_N];
+    for (int r = 0; r < MPT_RB_M; ++r)
+        for (int c = 0; c < MPT_RB_N; ++c)
+            sum[r][c] = 0.0f;
+
+    const uint32_t row0 = group.y * (GEMM_TILE * MPT_RB_M);
+    const uint32_t col0 = group.x * (GEMM_TILE * MPT_RB_N);
+    const uint32_t bt = group.z;
+
+    for (uint32_t k0 = 0; k0 < g.K; k0 += GEMM_TILE)
+    {
+        load.stage(As, Bs, k0, g.K);
+        metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        if (k0 + GEMM_TILE <= g.K)
+        {
+#pragma clang loop unroll_count(4)
+            for (uint32_t k = 0; k < GEMM_TILE; ++k)
+            {
+                float av[MPT_RB_M];
+                float bv[MPT_RB_N];
+                for (int r = 0; r < MPT_RB_M; ++r)
+                    av[r] = As[r * (GEMM_TILE * GEMM_TILE) + l.y * GEMM_TILE + k];
+                for (int c = 0; c < MPT_RB_N; ++c)
+                    bv[c] = Bs[c * (GEMM_TILE * GEMM_TILE) + k * GEMM_TILE + l.x];
+                for (int r = 0; r < MPT_RB_M; ++r)
+                    for (int c = 0; c < MPT_RB_N; ++c)
+                        sum[r][c] = mac.step(av[r], bv[c], sum[r][c], dummy_rng);
+            }
+        }
+        else
+        {
+            const uint32_t n = g.K - k0;
+            for (uint32_t k = 0; k < n; ++k)
+            {
+                float av[MPT_RB_M];
+                float bv[MPT_RB_N];
+                for (int r = 0; r < MPT_RB_M; ++r)
+                    av[r] = As[r * (GEMM_TILE * GEMM_TILE) + l.y * GEMM_TILE + k];
+                for (int c = 0; c < MPT_RB_N; ++c)
+                    bv[c] = Bs[c * (GEMM_TILE * GEMM_TILE) + k * GEMM_TILE + l.x];
+                for (int r = 0; r < MPT_RB_M; ++r)
+                    for (int c = 0; c < MPT_RB_N; ++c)
+                        sum[r][c] = mac.step(av[r], bv[c], sum[r][c], dummy_rng);
+            }
+        }
+        metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    }
+
+    for (int r = 0; r < MPT_RB_M; ++r)
+    {
+        const uint32_t gr = row0 + r * GEMM_TILE + l.y;
+        if (gr < g.M)
+        {
+            const uint64_t row_off = ((uint64_t)bt * g.M + gr) * g.N;
+            for (int c = 0; c < MPT_RB_N; ++c)
+            {
+                const uint32_t gc = col0 + c * GEMM_TILE + l.x;
+                if (gc < g.N)
+                    store_carrier(C, row_off + gc, sum[r][c]);
+            }
+        }
+    }
+}
+
+struct TileRunnerRb
+{
+    constant GemmLaunch *g;
+    thread DenseLoadRb *load;
+    device mpt_storage_t *C;
+    threadgroup float *As;
+    threadgroup float *Bs;
+    uint3 group;
+    uint2 l;
+
+    template <class Acc>
+    void operator()(Acc acc) const
+    {
+        gemm_tile_rb(acc, *g, *load, C, As, Bs, group, l);
+    }
+};
+#endif
 
 #if MPT_GATHERED
 // The operand tiles of a conv pass (common/gemm_gather.h): this thread's
@@ -565,9 +681,26 @@ kernel void mpt_gemm(device const MPT_OPERAND_T *A [[buffer(0)]],
                      uint3 local [[thread_position_in_threadgroup]])
 {
     using mptorch_mps::GEMM_TILE;
+    const uint2 l = local.xy;
+#if MPT_REGBLOCK
+    threadgroup float As[MPT_RB_M * GEMM_TILE * GEMM_TILE];
+    threadgroup float Bs[MPT_RB_N * GEMM_TILE * GEMM_TILE];
+    const uint32_t bt = group.z;
+    const uint32_t row0 = group.y * (GEMM_TILE * MPT_RB_M);
+    const uint32_t col0 = group.x * (GEMM_TILE * MPT_RB_N);
+    mptorch_mps::DenseLoadRb load;
+    for (int r = 0; r < MPT_RB_M; ++r)
+        load.a[r] = mptorch_mps::stager(A, (uint64_t)bt * g.stride_a, g.trans_a, g.M, g.K,
+                                        row0 + r * GEMM_TILE, 0, true, l);
+    for (int c = 0; c < MPT_RB_N; ++c)
+        load.b[c] = mptorch_mps::stager(B, (uint64_t)bt * g.stride_b, g.trans_b, g.K, g.N,
+                                        0, col0 + c * GEMM_TILE, false, l);
+    mptorch_mps::TileRunnerRb run{&g, &load, C, As, Bs, group, l};
+    mpt_args().template with_accumulator<float, MPT_ROUND_MODE>(run);
+    return;
+#else
     threadgroup float As[GEMM_TILE * GEMM_TILE];
     threadgroup float Bs[GEMM_TILE * GEMM_TILE];
-    const uint2 l = local.xy;
     mptorch_mps::Element e;
     e.i = group.y * GEMM_TILE + l.y;
     e.j = group.x * GEMM_TILE + l.x;
@@ -647,4 +780,5 @@ kernel void mpt_gemm(device const MPT_OPERAND_T *A [[buffer(0)]],
 #else
     mptorch_mps::gemm(mpt_args(), g, load, e, store_at, map_at, C, prec_idx, As, Bs, l);
 #endif
+#endif // !MPT_REGBLOCK
 }
