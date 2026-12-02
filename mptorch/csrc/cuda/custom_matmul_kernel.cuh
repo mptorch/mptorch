@@ -919,7 +919,7 @@ namespace mptorch::gemm_cuda
     template <class T, class Args>
     void CudaBackend::launch_as(const GemmShape &s, const Args &args, const LaunchContext &ctx)
     {
-        constexpr bool RUNTIME_SRC = std::is_same_v<T, double>;
+        constexpr bool RUNTIME_SRC = std::is_same_v<T, double> || is_accumulated_counted_args<Args>();
         SrcArg<RUNTIME_SRC, T> src_arg{};
         if constexpr (RUNTIME_SRC)
             src_arg.src = make_tile_source<T>(ctx.tile_src);

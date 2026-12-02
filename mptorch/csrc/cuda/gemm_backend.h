@@ -64,6 +64,19 @@ namespace mptorch::gemm_cuda
     }
   };
 
+  // True for CountingArgs<Base, ALG> with ALG != NAIVE (KAHAN, BLOCK, TREE):
+  // their algorithm is a template parameter (`counted_alg`), not a runtime
+  // `alg` field, and both dense and conv calls share launch_as with
+  // RUNTIME_SRC = true.
+  template <class Args>
+  constexpr bool is_accumulated_counted_args()
+  {
+    if constexpr (requires { Args::counted_alg; })
+      return Args::counted_alg != AccumulateAlgorithm::NAIVE;
+    else
+      return false;
+  }
+
   struct CudaBackend
   {
     // What the kernel needs beyond the shape. The Philox state is there even
@@ -176,7 +189,7 @@ namespace mptorch::gemm_cuda
       {
         launch_accumulated<T>(cs, args.inner, cctx);
       }
-      else if constexpr (std::is_same_v<T, double>)
+      else if constexpr (std::is_same_v<T, double> || is_accumulated_counted_args<Inner>())
       {
         launch_as<T>(cs, args.inner, cctx);
       }
