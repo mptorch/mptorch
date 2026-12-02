@@ -93,11 +93,11 @@
 // 1.05-1.32x on supernormal operands in the superfp GEMMs (split, FMA,
 // KAHAN), at parity in the cross-family one, whose products are binaryK's,
 // and at 1.04-1.40x elementwise; on normal-region operands at 0.97x or
-// better, except bfloat16 elementwise on one thread, at 0.90-0.95x, a path
-// that is slow in every rounding mode for reasons of its own (see
-// The Apple GPU takes the word-compare host spelling (cast_superfp.h), whose
-// region tests compare 32-bit unsigned words rather than floats, so the GPU's
-// flush of binary32 subnormals cannot reach fast_super_half.
+// better, except bfloat16 elementwise on one thread (at 0.90-0.95x, due to
+// per-element bfloat16 conversion overhead). The Apple GPU takes the same
+// word-compare host spelling (cast_superfp.h), whose region tests compare
+// 32-bit unsigned words rather than floats, so the GPU's flush of binary32
+// subnormals cannot reach fast_super_half.
 #if defined(MPTORCH_FAST_CAST)
 #define MPTORCH_FAST_CAST_SUPERFP_RNE 1
 #endif

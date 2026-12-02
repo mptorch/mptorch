@@ -1,11 +1,15 @@
 #pragma once
 
-// The CUDA GEMM kernel, custom_matmul_kernel, and the four CudaBackend
-// templates that launch it, all declared in cuda/gemm_backend.h: launch_as
-// for the NAIVE GEMM ops, launch_accumulated_as for the GEMM ops under
-// KAHAN, BLOCK and TREE (common/gemm_accumulate.h), launch_conv_as for the
-// conv ops and launch_block_as for the block GEMM. Only the instantiation
-// units in cuda/inst/ include this header.
+// The CUDA GEMM kernel, custom_matmul_kernel, and the CudaBackend launch
+// templates declared in cuda/gemm_backend.h: launch_as for NAIVE and counted
+// GEMMs, launch_accumulated_as for KAHAN, BLOCK and TREE
+// (common/gemm_accumulate.h), launch_conv_as for NAIVE binary32 conv ops, and
+// launch_block_as for block GEMMs. Binary64, accumulated, and block conv/block
+// ops share the dense K-loop instantiations via TileSourceRef / TileSource<T>
+// and dynamic shared memory (RUNTIME_SRC), whereas the NAIVE binary32 conv ops
+// keep separate launch_conv_as units so dense NAIVE binary32 kernels stay
+// below sm_89's 40-register occupancy cliff. Only the instantiation units in
+// cuda/inst/ include this header.
 //
 // This header includes no ATen tensor header, on purpose. Under nvcc a
 // translation unit that includes <ATen/core/Tensor.h> pays about 25 s of
@@ -64,9 +68,10 @@ namespace mptorch::gemm_cuda
     // so that the format and the rounding are the policy's and not the
     // kernel's. For each BLOCKSIZE steps of K the block stages one tile of A
     // and one of B in shared memory; with two buffers, the next tiles' global
-    // loads overlap the current tiles' arithmetic. One element per thread
-    // measured slightly faster than a register-blocked variant that computes
-    // several outputs per thread.
+    // loads overlap the current tiles' arithmetic. One element per thread is
+    // kept on CUDA: 2x2 and 4x2 register blocking on sm_89 yielded <=0.3% on
+    // FP32-ALU-bound binaryK RNE at ~7.7x higher nvcc compile time (whereas
+    // Metal benefits from 2D register blocking in mps/gemm.metal).
     constexpr int BLOCKSIZE = 16;
 
     // The K-loop's unroll factor for every binary64 kernel (the K-loop's

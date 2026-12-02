@@ -35,9 +35,11 @@ kind to ``None`` leaves matching modules in standard PyTorch.
 - **GEMM kinds (``linear``, ``conv``, ``matmul``; shorthand ``gemm``):** Take a
   :class:`~mptorch.quant.GemmFormats`, which holds operand/gradient quantizers,
   an optional ``output_quant``, an optional ``rotation``
-  (:class:`~mptorch.quant.Hadamard`), and per-pass macs (``fwd_mac``,
-  ``igrad_mac``, ``wgrad_mac``; ``None`` uses PyTorch). Use
-  ``GemmFormats.uniform(mac, quant)`` to populate all slots at once.
+  (:class:`~mptorch.quant.Hadamard`), per-pass macs (``fwd_mac``,
+  ``igrad_mac``, ``wgrad_mac``; ``None`` uses PyTorch), and backward-memory
+  flags (``recompute_input``, ``recompute_weight``, and ``compact_saved``,
+  defaulting to ``True``). Use ``GemmFormats.uniform(mac, quant)`` to populate
+  all slots at once.
 - **Opt-in non-GEMM kinds:** Left completely untouched (and unreported) unless
   explicitly named in the recipe:
 

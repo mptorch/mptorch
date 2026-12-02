@@ -400,10 +400,13 @@ How fixed-point GEMMs execute
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 By definition, fixed-point accumulation runs in a **64-bit integer
-accumulator** (supporting exact intermediate sums up to 62 bits). When the
-formats guarantee that every step fits the floating-point carrier exactly,
-MPTorch automatically selects a faster **carrier path** that produces
-bit-identical results. That happens when:
+accumulator** (supporting exact intermediate sums up to 62 bits). On Apple GPUs
+(MPS), deterministic integer-accumulator GEMMs whose intermediate span fits in
+signed 32 bits automatically run in a native **32-bit integer accumulator**
+instead of software-emulated 64-bit integers, producing bit-identical results
+1.9–3.3× faster. When the formats guarantee that every step fits the
+floating-point carrier exactly, MPTorch automatically selects a faster
+**carrier path** that produces bit-identical results. That happens when:
 
 - the mac is ``SplitMac`` with ``Overflow.SATURATE``;
 - both formats pass the carrier check with zero warnings; and
@@ -506,9 +509,18 @@ vendor GEMM and returns bit-identical outputs:
    - Under ``RNE`` on CUDA, the carrier path is MPTorch's fastest mac (and a
      wide ``FixedPoint(40, 8)`` accumulator takes 8.6 ps/step). Other
      deterministic modes on CUDA take 8.3–12.0 ps/step (21–24 ps in
-     ``binary64``). On an M3 Pro GPU, the carrier path runs at 5.0 ps/step
-     under ``RNE``, while the 64-bit integer accumulator is 7–10× slower
-     because Metal emulates 64-bit integers.
+     ``binary64``). Branchless deterministic rounding and slab-amortized RNG
+     further accelerated CUDA deterministic integer-accumulator GEMMs by
+     **1.09–1.32×** and ``SR`` split by **1.07×**; on CPU, branchless shift
+     alignment accelerated fused integer-accumulator GEMMs by **2.5–3.65×**
+     (down to ~3.2 ns/step on 1 Ryzen thread and **2.0–2.3 ns/step** on 1
+     Apple M3 Pro thread).
+   - On an Apple M3 Pro GPU (:math:`1024^3`), 2D register blocking brings the
+     carrier path to **3.3 ps/step** under ``RNE`` (3.57 ms), and the 32-bit
+     Metal integer accumulator brings ``int_split`` ``RNE`` to **8.7 ps/step**
+     (9.38 ms, **3.3×** faster than 64-bit emulation; **2.0–2.1×** faster on
+     other deterministic modes) and ``int_fused`` to ~20 ps/step (**1.9–2.0×**
+     faster).
    - When the **exact integer GEMM** route triggers (``FixedPoint(8, 7)`` into
      ``FixedPoint(25, 14)`` at :math:`512^3`), step time drops from 1,000 ps to
      6.7 ps on 1 Ryzen thread (136 ps → 2.9 ps on 16 threads), from 9.8 ps to

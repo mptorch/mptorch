@@ -1,7 +1,8 @@
 // binaryK_pointwise and binaryK_pwl on the CPU (cpu/pointwise_kernel.h holds
-// the loops): the step, then binaryK_quant's cast of the format, and for the
-// arithmetic ops under RNE, where the cast is cast_binaryK_rne_fast, the
-// vector blocks of cpu/pointwise_rne.h.
+// the loops): the step, then binaryK_quant's cast of the format—using the
+// fused RNE vector blocks of cpu/pointwise_rne.h for flat nearest-stepped RNE
+// calls, and cpu/binaryK_quant_vector.h's SIMD vector loops across all six
+// deterministic modes for eligible binary32 formats.
 
 #include "../common/format_host.h"
 #include "../quant_ops.h"

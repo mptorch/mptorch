@@ -5,8 +5,9 @@
 //
 // Every op runs as Metal kernels whose results are the CPU backend's bit for
 // bit, stochastic rounding included, except for what gemm.metal documents
-// about the GPU's flush of binary32 subnormals: the quantizers and their
-// in-place twins (quantize.cpp), the NAIVE GEMMs (custom_matmul_entry.cpp),
+// about the GPU's flush of binary32 subnormals: the quantizers, their
+// in-place twins, and _compute_scale (quantize.cpp, compute_scale.metal), the
+// NAIVE GEMMs (custom_matmul_entry.cpp),
 // their KAHAN, BLOCK and TREE twins (custom_matmul_accumulated_entry.cpp),
 // the cross-family ops (custom_matmul_cross_entry.cpp), the conv ops
 // (custom_conv_entry.cpp), the block GEMM (custom_matmul_block_entry.cpp),

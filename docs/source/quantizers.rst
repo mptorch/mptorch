@@ -273,24 +273,32 @@ quantizer usable in any ``*_quant`` slot. Its main options are:
 .. note::
 
    **Fused path and performance:** On CPU, CUDA, and MPS, ``ScaledQuant`` uses
-   a two-pass fused path whenever ``granularity="tensor"`` or ``axis`` is the
-   last dimension: one pass finds the maximum magnitudes, and one fused kernel
+   a fused scale kernel (``_compute_scale``) to compute scale factors in one
+   on-device pass (replacing ~18 eager PyTorch ops without host sync or
+   subnormal flushing on MPS), followed by a fused scaled-quantize kernel
    (``binaryK_quant_scaled`` and its ``superfp`` / ``fixedpoint`` siblings)
-   multiplies, rounds, divides, and stores. Other axes fall back to separate
-   PyTorch passes (4 passes, or 6 for narrower dtypes on CPU/MPS) with
-   bit-identical outputs (except on MPS, where the fused kernel preserves
-   ``binary32`` subnormals that PyTorch's separate ops flush).
+   whenever ``granularity="tensor"`` or ``axis`` is the last dimension—multiplying,
+   rounding, dividing, and storing in one pass. Other axes fall back to separate
+   PyTorch passes with bit-identical outputs (except on MPS, where both fused
+   kernels preserve ``binary32`` subnormals that PyTorch's separate MPS ops
+   flush). On CPU, the fused scaled-quantize kernel also dispatches eligible
+   ``BinaryK`` (all deterministic modes) and ``FixedPoint`` (``RNE``) formats
+   to SIMD vector loops.
 
-   On :math:`2^{24}` elements under E4M3 (RTX 4060 laptop GPU; Ryzen at
-   4.6 GHz), the fused path compares with separate passes as follows:
+   Measured speedups:
 
-   - **CUDA:** 1.9–2.2× faster in ``float32`` and 2.0–3.1× faster in
-     ``bfloat16`` (roughly 2× the runtime of an unscaled ``Quant``).
-   - **CPU (16 threads):** 1.09–1.24× faster in ``float32`` and 1.24–2.4×
-     faster in ``bfloat16``.
-   - **CPU (1 thread):** 1.45–1.84× faster in ``bfloat16``, and 3–12% slower in
-     ``float32`` (where vectorized separate passes outpace the fused scalar
-     loop).
+   - **CUDA (RTX 4060):** Fusing scale calculation speeds up eager
+     ``ScaledQuant`` by **4.0–4.6×** (and an 8-layer FP8 ``QLinear`` forward +
+     backward pass by **3.1×**); the fused scaled-quantize kernel itself is
+     1.9–2.2× faster than separate passes in ``float32`` and 2.0–3.1× in
+     ``bfloat16`` on :math:`2^{24}` elements.
+   - **Apple GPU (M3 Pro):** The native 1-pass Metal scale kernel speeds up
+     scale computation by **7.6–17.4×** (cutting total ``4096²`` ``bfloat16``
+     block-32 ``pow2=True`` ``ScaledQuant`` time from 1.79 ms to 1.37 ms,
+     **1.31×** end-to-end).
+   - **CPU (Ryzen, 16 threads):** 1.09–1.24× faster in ``float32`` and
+     1.24–2.4× faster in ``bfloat16`` on :math:`2^{24}` elements (and
+     1.45–1.84× faster in ``bfloat16`` on 1 thread).
 
 Block quantization and packed storage
 -------------------------------------

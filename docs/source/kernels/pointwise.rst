@@ -164,8 +164,9 @@ Each backend computes the odd carrier step in its native fast path:
   in both ``binary32`` and ``binary64``.
 - **CUDA (fused):** Hardware directed-rounding pairs (round-down and round-up,
   keeping the odd result) for all five ops in both carriers.
-- **MPS (two-pass fallback):** Computes in ``float64``-equivalent steps and
-  rounds to odd at 24 bits (``float64`` tensors are unsupported on MPS).
+- **MPS (fused):** Subnormal-safe ``binary32`` error-free transforms and exact
+  remainder arithmetic for all five ops (matching CPU bit for bit; ``float64``
+  tensors are unsupported on MPS).
 
 Gradients
 ---------
@@ -194,7 +195,7 @@ from ``TorchFunctionMode`` interception and compiles cleanly with
 One pass
 --------
 
-On CPU and CUDA, ``qadd``, ``qsub``, ``qmul``, ``qdiv``, ``qsqrt``, and
+On CPU, CUDA, and MPS, ``qadd``, ``qsub``, ``qmul``, ``qdiv``, ``qsqrt``, and
 ``PWLTable`` evaluations (``qpwl``, activation ``table``, norm ``inverse``) run
 through dedicated **fused one-pass kernels** whenever the slot is a
 :class:`~mptorch.quant.Quant` of ``BinaryK``, ``SuperFP``, or ``FixedPoint``
@@ -204,10 +205,11 @@ The fused kernel reads strided/broadcast operands directly, runs the carrier
 step and format cast together, and writes a contiguous result in one memory
 pass. Outputs match the two-pass path bit for bit—including stochastic rounding
 and RNG generator state (except CPU ``binary64`` ``qsqrt``, which the fused op
-computes correctly rounded rather than within 1 ulp). On CPU, ``RNE``
-fast-path formats run vectorized (AVX-512, AVX2, NEON; disable with
-``MPTORCH_CPU_SIMD=0``). Other slots (``BlockFormat``, ``ScaledQuant``, custom
-callables) and MPS use the two-pass fallback.
+computes correctly rounded rather than within 1 ulp). On CPU, eligible
+``BinaryK`` formats (every deterministic mode) and ``FixedPoint`` (``RNE``)
+run vectorized (AVX-512, AVX2, NEON; disable with ``MPTORCH_CPU_SIMD=0``).
+Other slots (``BlockFormat``, ``ScaledQuant``, custom callables) use the
+two-pass fallback.
 
 What it costs
 -------------

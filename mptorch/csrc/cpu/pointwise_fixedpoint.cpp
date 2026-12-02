@@ -1,5 +1,7 @@
 // fixedpoint_pointwise and fixedpoint_pwl on the CPU (cpu/pointwise_kernel.h
-// holds the loops): the step, then fixedpoint_quant's cast of the format.
+// holds the loops): the step, then fixedpoint_quant's cast of the format
+// (using cpu/fixedpoint_quant_vector.h's SIMD vector loop for eligible
+// float32 RNE formats).
 
 #include "../common/format_host.h"
 #include "../quant_ops.h"

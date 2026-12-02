@@ -55,11 +55,14 @@ class ScaledQuant:
     E5M2's 57344) and avoids double rounding. ``x`` is never modified in
     place.
 
-    On CPU, CUDA, and MPS, tensor-wide scaling and last-axis row/block scaling
-    use a two-pass fused kernel (one pass for max-abs, one pass to scale,
-    round, unscale, and store). Other axes run unfused passes producing
-    identical results, except on MPS where PyTorch's unfused ops flush
-    binary32 subnormals while the fused kernel does not.
+    On CPU, CUDA, and MPS, scale calculation runs in a single fused kernel
+    (``mptorch::_compute_scale``—including a native Metal kernel on MPS that
+    checks positive-finiteness on the bits, immune to subnormal flush-to-zero),
+    and tensor-wide scaling or last-axis row/block scaling runs in a fused
+    scaled-quantize kernel (scale, round, unscale, and store in one pass).
+    Other axes run unfused passes producing identical results, except on MPS
+    where PyTorch's unfused ops flush binary32 subnormals while the fused
+    kernels do not.
 
     Slices whose max magnitude is zero, infinite, or NaN—or whose computed
     scale would overflow or underflow the carrier—fall back to a scale of 1.

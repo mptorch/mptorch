@@ -58,9 +58,9 @@ syncs automatically). Both commands trigger a rebuild whenever
 Build times and incremental rebuilds
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-A clean default build compiles **285** source files with CUDA enabled, **151**
-for CPU-only builds, and **170** on macOS with Apple GPU (MPS) support. Expect
-a clean build to take several minutes.
+A clean default build compiles a large set of C++ and (when enabled) CUDA
+kernel instantiation units, so expect a clean build to take a few minutes
+(CPU-only and macOS/MPS builds are substantially faster than full CUDA builds).
 
 Compiled object files are cached under ``build/``, so incremental rebuilds
 recompile only affected files and finish in seconds when nothing has changed.
@@ -93,8 +93,8 @@ You can customize the build with environment variables:
        variable (see :doc:`kernels/arithmetic`, "What the carrier rounds").
    * - ``MPTORCH_ODD_ACCUMULATED=1``
      - Include round-to-odd carrier kernels for the ``KAHAN``, ``BLOCK``, and
-       ``TREE`` accumulation algorithms. Disabled by default because they add
-       about 44% to clean compile time; overridden by ``MPTORCH_NO_ODD=1``.
+       ``TREE`` accumulation algorithms. Disabled by default to keep clean
+       compile times shorter; overridden by ``MPTORCH_NO_ODD=1``.
    * - ``MPTORCH_COUNTING=1``
      - Include the counted GEMM kernels required to record numeric overflow,
        underflow, and inexactness events via ``simulate(..., events=True)`` or

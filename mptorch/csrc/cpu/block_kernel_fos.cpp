@@ -20,9 +20,10 @@
 //
 // This is a file of its own, and the loops it shares with pack_tiles are
 // written twice, because the rule inside pack_tiles changed every other
-// rule's instantiation (block_kernel.cpp). The kernel is a template in
-// cpu/block_pack_tiles_fos.h, which block_kernel_f64.cpp instantiates for
-// float64.
+// rule's instantiation (block_kernel.cpp). The kernel is a template on the
+// carrier type in cpu/block_pack_tiles_fos.h (converting storage dtypes at
+// tile boundaries via cpu/block_tile_io.h), which block_kernel_f64.cpp
+// instantiates for float64.
 
 #include "block_kernel_fos.h"
 #include "block_pack_tiles_fos.h"

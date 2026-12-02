@@ -18,7 +18,11 @@
 // The definition is the integer accumulator's (FixedPointIntMac below): the
 // running sum is an int64 code, each step is formed exactly on the finer of
 // the two grids and rounded to the accumulate format's grid once, by integer
-// shifts. Where the carrier computes every step exactly, the shipped float
+// shifts (using host-only branchless 3-shift alignment on CPU and bitwise
+// deterministic rounding across all targets). On Metal, deterministic formats
+// whose intermediate span fits in signed 32 bits automatically dispatch to
+// FixedPointIntMac32 (int32_t sums) to avoid Apple GPU software 64-bit integer
+// emulation. Where the carrier computes every step exactly, the shipped float
 // policies (FixedPointMultiplierT, FixedPointAdderT, in SplitMac) compute it
 // instead, faster, with the same bits, stochastic rounding included: the
 // integer accumulator reads each random word as cast_fixedpoint_stochastic
@@ -1121,6 +1125,13 @@ namespace mptorch::gemm
     return static_cast<int32_t>(u) - static_cast<int32_t>(uint32_t(1) << wl);
   }
 
+  // Metal-only 32-bit integer accumulator path (avoids Apple GPU software
+  // emulation of int64_t). Selected automatically by FixedPointIntArgs::
+  // with_accumulator for deterministic modes (RM != RoundMode::SR) whenever
+  // all aligned intermediate sums fit in signed 31 bits (FUSED: acc_mag <= 24;
+  // split: acc_mag <= 24, mul_mag <= 24, sh_s/sh_p in [0, 29],
+  // acc_mag + sh_s <= 29, and mul_mag + sh_p <= 29), using
+  // FIXEDPOINT_NAN_SUM32 (INT32_MIN) as the NaN sentinel.
   template <class T, RoundMode RM, bool FUSED, bool WRAP>
   struct FixedPointIntMac32
   {

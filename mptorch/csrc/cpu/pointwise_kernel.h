@@ -8,14 +8,18 @@
 // supply the casts. They are files of their own, so that the elementwise
 // quantizers' objects are what they were.
 //
-// A chunk runs in blocks: the steps into a buffer (the operands read through
-// the geometry), then the casts over it in the loop of cpu/utils.h's
-// quant_kernel or quant_kernel_sr: the sign a template parameter, the cast's
-// constants built once per call, and under SR element j's random word word
-// j & 3 of Philox block j >> 2 (in binary64 the 64-bit word 2 * (j & 1) of
-// block j >> 1), generated again at the start of every chunk. One loop doing
-// both, with the op chosen per element, measured 1.23x the two passes' time
-// on one thread for a binaryK RU add (7.83 ms against 6.38, 2048 x 2048).
+// A chunk runs in blocks via BlockDriver<T>: operand loads and result stores
+// convert storage dtypes at chunk boundaries so rounding modes are
+// instantiated once per carrier (float or double) rather than per storage
+// dtype. Steps write into an aligned carrier buffer, then the casts run over
+// it (via SIMD vector loops where eligible, or scalar/SR loops matching
+// cpu/utils.h's quant_kernel and quant_kernel_sr): the sign a template
+// parameter, the cast's constants built once per call, and under SR element
+// j's random word is word j & 3 of Philox block j >> 2 (in binary64 the
+// 64-bit word 2 * (j & 1) of block j >> 1), generated again at the start of
+// every chunk. One loop doing both, with the op chosen per element, measured
+// 1.23x the two passes' time on one thread for a binaryK RU add (7.83 ms
+// against 6.38, 2048 x 2048).
 
 #include "../common/dispatch.h"
 #include "../common/modes.h"

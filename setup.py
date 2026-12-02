@@ -707,11 +707,9 @@ def get_extensions():
     odd_units = {"gemm_odd_tile.cpp", "gemm_word_odd_tile.cpp", "carrier_odd_kernel.cu"}
 
     # The odd step under KAHAN, BLOCK and TREE (common/carrier_odd_accumulate.h)
-    # is opt-in at build time: its 72 instantiation files, whose stems end in
+    # is opt-in at build time: its instantiation files, whose stems end in
     # _{kahan,block,tree}_odd or _odd_f64, hold as many kernels as the default
-    # accumulated ones, and add 44% to the build's compile work (a clean build
-    # without ccache, 2026-11-14: 1,938 s against 4,420 s for the other 228
-    # units; 6m12s on 16 jobs). Without
+    # accumulated ones and add substantial compile work. Without
     # MPTORCH_ODD_ACCUMULATED=1 they are left out, and the entry points and
     # Meta kernels of those calls raise, naming this flag, before they
     # instantiate a driver. MPTORCH_NO_ODD=1 leaves them out either way.
@@ -817,13 +815,14 @@ def get_extensions():
     sources += glob(csrc / "cpu" / "inst", "*.cpp")
     sources += glob(csrc / "meta", "*.cpp")
     if use_cuda:
-        # csrc/cuda holds .cpp files as well as .cu files. The CUDA GEMM's entry
-        # points and RNG-state draws are host code that handles at::Tensor, and
-        # putting ATen's headers through nvcc costs about 25 s per file against
-        # about 3 s for a .cu that sees only raw pointers. Keeping the tensors
-        # in .cpp files next to the kernels they drive saves that per kernel
-        # file. Both patterns stay under use_cuda, so a CPU-only build skips
-        # the directory whole.
+        # csrc/cuda holds .cpp files as well as .cu files. The CUDA GEMM,
+        # elementwise, and scaled quantizer entry points (custom_*_entry.cpp,
+        # quant_entry.cpp) and RNG-state draws are host code that handles
+        # at::Tensor, and putting ATen's headers through nvcc costs about 25 s
+        # per file against about 3 s for a .cu that sees only raw pointers.
+        # Keeping the tensors in .cpp files next to the kernels they drive
+        # saves that per kernel file. Both patterns stay under use_cuda, so a
+        # CPU-only build skips the directory whole.
         sources += glob(csrc / "cuda", "*.cu")
         sources += glob(csrc / "cuda", "*.cpp")
         sources += glob(csrc / "cuda" / "inst", "*.cu")

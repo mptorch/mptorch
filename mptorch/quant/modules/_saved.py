@@ -3,10 +3,16 @@
 ``CustomArithLinear``, ``CustomArithConvNd`` and ``CustomArithMatmul`` need
 each quantized operand again in backward, one per gradient: the quantized
 input (or ``a``) for the weight's (``b``'s) gradient, and the quantized
-weight for the input's. For each operand there are two choices:
+weight for the input's. For each operand there are three outcomes:
 
 * *keep the copy*: save the quantized tensor, a new tensor the size of the
   operand, from the forward pass;
+* *keep a compact copy* (``compact=True``, the default): when a saved
+  ``float32`` quantized copy comes from a known out-of-place :class:`Quant`
+  slot whose format fits losslessly in ``float16`` or ``bfloat16`` (confirmed
+  by ``_QuantSpec.result_stored[0]``), narrow it to that 16-bit dtype for
+  saving and widen it back in :func:`restore`, halving saved activation memory
+  with bit-identical gradients;
 * *recompute*: save the raw operand, and quantize it again in backward.
 
 Recomputing costs one more quantize pass and saves the copy's memory. The

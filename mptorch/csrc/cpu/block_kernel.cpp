@@ -25,12 +25,14 @@
 // index (common/block_kernels.h), so the results do not depend on the thread
 // count.
 //
-// The kernels are templates on the storage dtype, in cpu/block_pack_tiles.h
-// and cpu/block_pack_tiles_fos.h, and round in its carrier: this file
-// instantiates the binary32 ones (float32, float16 and bfloat16), and
-// block_kernel_f64.cpp the binary64 ones (float64), so that MPTORCH_NO_FP64
-// can leave those out with that file. The entry points pick the carrier from
-// the dtype and check the format against it.
+// The kernels are templates on the carrier type (float or double) in
+// cpu/block_pack_tiles.h and cpu/block_pack_tiles_fos.h, converting storage
+// dtypes (float32, float16, bfloat16) at the tile boundary via
+// cpu/block_tile_io.h: this file instantiates the binary32 kernels (and
+// block_kernel_fos.cpp their Four Over Six twins), and block_kernel_f64.cpp
+// the binary64 ones, so that MPTORCH_NO_FP64 can leave those out with that
+// file. The entry points pick the carrier from the dtype and check the format
+// against it.
 
 #include "../common/stochastic_host.h"
 #include "../common/block_host.h"

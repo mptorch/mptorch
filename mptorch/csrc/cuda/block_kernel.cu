@@ -41,9 +41,11 @@
 // mptorch::vector_loadable. block_unpack is a grid-stride kernel over the
 // result's elements: SIMDTraits does not apply to a packed input.
 //
-// The kernels are templates on the carrier, in cuda/block_kernel.cuh; this
-// file instantiates the binary32 ones, and block_kernel_f64.cu the binary64
-// ones.
+// The kernels are templates on the carrier (converting storage dtypes via a
+// runtime GemmDtype tag) in cuda/block_kernel.cuh: this file instantiates the
+// non-FOS binary32 kernels, cuda/block_kernel_fos.cu instantiates the binary32
+// Four Over Six kernels in parallel, and block_kernel_f64.cu instantiates the
+// binary64 kernels.
 
 #include "block_kernel.cuh"
 

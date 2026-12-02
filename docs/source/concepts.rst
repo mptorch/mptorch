@@ -1483,15 +1483,17 @@ themselves:
 
   Three operations are unaffected by Metal FTZ:
 
-  1. **Quantizers and block pack/decode:** Elementwise and block casts operate
-     on raw bits and handle subnormals (such as E8M0's :math:`2^{-127}` scale)
+  1. **Quantizers, fused ``ScaledQuant`` scales, and block pack/decode:**
+     Elementwise casts, ``_compute_scale``, and block pack/decode operate on
+     raw bits and handle subnormals (such as E8M0's :math:`2^{-127}` scale)
      identically to the CPU.
   2. **Round-to-odd carrier steps (``carrier_rounding=RoundMode.RO``):** Metal
      kernels emulate exact subnormal-safe carrier arithmetic on integer bits,
      matching the CPU bit for bit in every rounding mode.
-  3. **Fixed-point GEMM sums:** Integer accumulation is exact on MPS (though
-     subnormal products before rounding still flush, and wide ``float64``
-     results are refused).
+  3. **Fixed-point GEMM sums:** Integer accumulation is exact on MPS (using a
+     native 32-bit integer accumulator automatically when the format span fits
+     in signed 32 bits, though subnormal products before rounding still flush,
+     and wide ``float64`` results are refused).
 
 - **NaN payloads:** Metal's float unit canonicalizes NaN payloads inside
   products and sums, whereas elementwise casts preserve incoming payloads.

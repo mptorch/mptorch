@@ -68,9 +68,9 @@ Each quantizer slot accepts any callable ``Tensor -> Tensor``—a
 :class:`~mptorch.quant.Quant`, :class:`~mptorch.quant.ScaledQuant`,
 :class:`~mptorch.quant.Quantizer`, or custom QAT observer. Because
 ``QAffineFormats`` is an ``nn.Module``, stateful module quantizers are
-automatically registered in the parent model's ``state_dict``. Two additional
-flags, ``recompute_input`` and ``recompute_weight``, control backward memory
-usage (`What a layer keeps for backward`_).
+automatically registered in the parent model's ``state_dict``. Three additional
+flags—``recompute_input``, ``recompute_weight``, and ``compact_saved``—control
+backward memory usage (`What a layer keeps for backward`_).
 
 The snippet below quantizes all forward signals to ``Binary8p4`` and all
 gradients to ``Binary8p3``, then verifies all four outputs bit for bit against
@@ -334,6 +334,26 @@ for attention's ``softmax @ V``.
 - **Explicit ``False``:** Also protects against user code modifying the raw
   input in place between forward and backward (which raises an autograd version
   error when kept raw).
+
+**Compact saved copies (``compact_saved``):** When a ``float32`` quantized
+operand *is* saved rather than recomputed—such as ``QLinear`` inputs by
+default—MPTorch can store that saved tensor in a lossless 16-bit dtype
+(``float16`` or ``bfloat16``) and widen it back to ``float32`` in backward.
+Controlled by ``compact_saved`` on :class:`~mptorch.quant.QAffineFormats`,
+:class:`~mptorch.quant.QMatmulFormats`, and :class:`~mptorch.quant.GemmFormats`
+(default ``True``):
+
+- **Lossless and bit-identical:** Compaction activates only for known stateless
+  out-of-place :class:`~mptorch.quant.Quant` slots (including ones wrapped in
+  ``Quantizer``, rotation, or event counting) whose target format fits
+  completely inside ``float16`` or ``bfloat16`` with zero storage findings
+  (such as ``BinaryK(8, 4)``, ``E4M3``, ``E5M2``, ``BinaryK(16, 11)``, or
+  ``FixedPoint(8, 4)``). Narrowing and widening therefore preserve every bit of
+  every gradient while halving saved activation memory.
+- **When it does not apply:** ``ScaledQuant``, ``BlockQuant``, non-``float32``
+  tensors, formats that do not fit losslessly in ``float16`` or ``bfloat16``,
+  and custom callables keep their original dtype. Pass ``compact_saved=False``
+  to disable compaction and save full ``float32`` tensors.
 
 .. note::
 

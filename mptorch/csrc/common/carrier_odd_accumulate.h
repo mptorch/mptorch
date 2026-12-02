@@ -40,7 +40,7 @@
 // The bounds that make each cast exact (mptorch/quant/ops/_odd.py's
 // _odd_findings) cover the outer format as well as the mac's formats.
 //
-// Only the 72 instantiation units of these ops, the odd ops' entry and Meta
+// Only the instantiation units of these ops, the odd ops' entry and Meta
 // files and the MPS backend include this header; everything here is a
 // template that only those kernel units instantiate. The MPS backend
 // compiles it as Metal too (mps/odd.metal). There, the plain nearest
@@ -54,8 +54,8 @@
 // AccumulateArgs<OddArgs<B>> does not compile. So no unit can instantiate an
 // odd accumulator without also seeing the specializations here; without
 // them, the algorithms would silently use the odd mac's plain carrier
-// operations. tests/test_accumulators.py checks that each of the 72 units
-// includes this header.
+// operations. tests/test_accumulators.py checks that each odd-accumulated
+// instantiation unit includes this header.
 
 #include "carrier_odd.h"
 #include "gemm_accumulate.h"

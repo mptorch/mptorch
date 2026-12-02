@@ -6,9 +6,10 @@
 //
 // Each shared-scale run stages chunks of up to SCALED_BLOCK elements into an
 // aligned carrier buffer, quantizes in place in carrier T (using SIMD vector
-// loops for eligible binaryK float32 formats), divides by the scale, and
-// converts back to the storage dtype. This instantiates every rounding mode
-// once per carrier (float or double) rather than once per storage dtype.
+// loops for eligible binaryK and fixed-point RNE float32 formats), divides by
+// the scale, and converts back to the storage dtype. This instantiates every
+// rounding mode once per carrier (float or double) rather than once per
+// storage dtype.
 
 #include "../common/cast_binaryK.h"
 #include "../common/cast_fixedpoint.h"

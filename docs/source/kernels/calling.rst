@@ -124,10 +124,11 @@ Slot                 Role
 
 There is intentionally no ``output_quant`` slot: apply a
 :class:`~mptorch.quant.Quantizer` after the call when you want to round the
-result. Two optional flags, ``recompute_a`` and ``recompute_b``, choose whether
-to save quantized copies for backward (default ``False``) or recompute
-quantization from the raw operands (:doc:`/layers`, "What a layer keeps for
-backward").
+result. Three optional flags—``recompute_a``, ``recompute_b``, and
+``compact_saved`` (default ``True``)—control whether saved operands are kept as
+quantized copies (losslessly narrowed to ``float16``/``bfloat16`` when
+possible) or recomputed from the raw operands (:doc:`/layers`, "What a layer
+keeps for backward").
 
 :func:`~mptorch.quant.matmul_formats` constructs a ``QMatmulFormats`` with all
 three math hooks populated from a ``SplitMac`` or ``FusedMac``; assign operand
@@ -318,6 +319,15 @@ Performance notes
   fused macs (and runs 0.40–0.55× *faster* than dense split macs because it
   skips multiply-format casts). Implicit-GEMM convolutions add only a few
   percent of address-calculation overhead.
+- **GPU GEMM fast paths:** Normal-range fast paths accelerate ``BinaryK``
+  deterministic modes across CUDA and MPS (**1.39–3.61×** on CUDA;
+  **2.27–2.61×** on Apple GPU split ``RU``/``RD``/``RZ``/``RO`` with out-of-line
+  cold slow paths). On CUDA, ``BinaryK`` ``RNE`` uses a 3-op in-range Veltkamp
+  fast path (**+10%**), and ``NAIVE`` stochastic GEMMs amortize Philox state
+  across each 16-step slab (**1.07–1.21×**). On Apple GPUs, dense deterministic
+  ``NAIVE`` GEMMs use 2D register blocking (``4×2`` / ``2×2`` outputs per
+  thread, **1.07–1.44×**), and ``SuperFP`` ``RNE`` runs a subnormal-safe
+  word-compare fast path (**1.25–1.34×**).
 - **Simulator expectations:** MPTorch kernels prioritize exactness and
   flexibility over peak throughput and are orders of magnitude slower than
   cuBLAS. Linear layers fold leading batch dimensions into one GEMM, which is
@@ -327,8 +337,9 @@ CPU SIMD vector tiles
 ~~~~~~~~~~~~~~~~~~~~~
 
 On x86-64 (AVX-512 / AVX2) and arm64 (NEON), MPTorch accelerates ``binary32``
-``BinaryK`` GEMMs, convolutions, and elementwise quantizers using SIMD vector
-tiles that match the scalar loop bit for bit:
+``BinaryK`` GEMMs, convolutions, and elementwise quantizers—as well as
+``FixedPoint`` ``RNE`` quantizers—using SIMD vector code that matches the
+scalar loop bit for bit:
 
 - **``RNE`` vector tiles:** Used for single-format (and palette) ``SplitMac`` /
   ``FusedMac`` in ``binary32`` with ``NAIVE`` accumulation, signed formats with
@@ -340,14 +351,21 @@ tiles that match the scalar loop bit for bit:
   1.04–1.2× (AVX-512), 1.1–1.25× (AVX2), or 1.3–1.4× (NEON) of the default
   tile time.
 - **Other deterministic modes (``RNA``, ``RU``, ``RD``, ``RZ``, ``RO``):**
-  Branchless vector tiles accelerate single-format ``BinaryK`` macs with
-  :math:`2 \le P \le 23` (default or odd carrier). At :math:`512^3` on 1 Ryzen
-  thread, split-step times drop from 11.6 → 1.5 ns (``RZ``), 10.0 → 2.1 ns
-  (``RU``/``RD``), and 3.4–3.8 → 1.0 ns (``RNA``/``RO``)—3.4–9.3× faster on 16
-  threads.
-- **Elementwise ``binaryK_quantize``:** Vectorized in every deterministic mode
-  for ``float32`` tensors (0.22–1.0 ns/element on 1 Ryzen thread; memory-copy
-  speed on 16 threads).
+  Branchless vector tiles with a 16-element strip normal-or-zero fast path
+  accelerate single-format ``BinaryK`` macs with :math:`2 \le P \le 23`
+  (default or odd carrier), delivering a further **2.5–4.9×** speedup on
+  directed-mode GEMMs (e.g., fused ``BinaryK(16, 11)`` ``RU`` at :math:`256^3`
+  drops from 14.8 → 3.1 ms on AVX-512 and 16.8 → 3.9 ms on AVX2; **5.4–13.3×**
+  over scalar on Apple M3 Pro NEON).
+- **Elementwise ``binaryK_quantize`` and ``fixedpoint_quantize``:**
+  ``binaryK_quantize`` is vectorized in every deterministic mode for ``float32``
+  tensors (including Clang/NEON strip staging for **1.65–1.90×** faster
+  ``RNA``/``RU``/``RZ``/``RO`` on Apple Silicon), and ``fixedpoint_quantize``
+  (plus ``ScaledQuant`` and fused pointwise ops) is vectorized under ``RNE``
+  while preserving exact NaN payloads (**8.3–28.4×** on 1 AVX-512 thread,
+  **9.1×** on 1 Apple M3 Pro NEON thread). SIMD quantizer loops use a tuned
+  parallel grain of 8,192 elements (versus 2,048 for scalar/SR loops) to avoid
+  thread-pool wake-up overhead on small tensors.
 - **Small outputs and override:** Tiles with very few outputs (<4 under ``RNE``
   or <8 under other modes; 4 / 40 on arm64) skip vectorization to avoid lane
   waste. Stochastic rounding, ``SuperFP``, and non-``NAIVE`` algorithms use the

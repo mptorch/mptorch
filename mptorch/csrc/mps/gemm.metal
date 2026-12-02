@@ -4,13 +4,18 @@
 // a file of its own headers (metal_runtime.h), the odd ops (odd.metal), the
 // fixed-point GEMM and conv ops (fixedpoint.metal) and the counted ops
 // (counted.metal, fixedpoint_counted.metal). Each thread computes one
-// element of C: it runs
-// that element's whole sum over K through the same Accumulator policy the
+// element of C (or MPT_RB_M x MPT_RB_N elements when MPT_REGBLOCK is enabled
+// for dense deterministic NAIVE GEMMs): it runs
+// each element's whole sum over K through the same Accumulator policy the
 // CPU and CUDA kernels use (common/gemm_policy.h, common/gemm_accumulate.h),
 // in the same order and with the same casts. Under RoundMode::SR it also
 // draws from the same Philox stream, keyed on the element's linear index
 // into [batch, M, N] and seeded from the CPU generator
 // (MpsBackend::make_context), so the result is bit-identical to the CPU op's.
+// metal_runtime.mm compiles GEMM kernels with MPT_METAL_OUTLINE_SLOW defined
+// so cold binaryK subnormal/overflow slow helpers stay out of line
+// (MPTORCH_METAL_NOINLINE in common/bit_helper.h) and avoid Apple GPU
+// register-occupancy cliffs.
 //
 // The kernel is compiled once per instantiation. Its source is prelude.metal,
 // then a few lines the backend writes (the "tail": gemm_backend.cpp's
@@ -47,6 +52,12 @@
 //                     casts' events, and the call's int64 [3, 6] counts are
 //                     bound after the variant's buffers (at 5, or at 6 for a
 //                     conv pass); see "The counted ops" below
+//   MPT_REGBLOCK 1    2D register-blocked dense deterministic NAIVE GEMM
+//                     (MPT_RB_M x MPT_RB_N outputs per thread: 4x2 for fused
+//                     and RNE split, 2x2 for other deterministic split): holds
+//                     one shared Mac policy per thread and float
+//                     sum[MPT_RB_M][MPT_RB_N] across a (GEMM_TILE * MPT_RB_M)
+//                     x (GEMM_TILE * MPT_RB_N) threadgroup output tile
 //
 // The formats are literals, while the geometry and the block layouts are
 // buffers: a layer's formats are fixed, but its geometry changes with every

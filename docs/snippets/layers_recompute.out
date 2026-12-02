@@ -1,9 +1,11 @@
 nn.Conv2d             holds 4.00 activations for backward
 QConv2d, copies kept  holds 8.05 activations for backward
+QConv2d, compact      holds 6.03 activations for backward
 QConv2d               holds 4.00 activations for backward
-the two QConv2d stacks' gradients, under SR, are identical: True
+the QConv2d stacks' gradients, under SR, are identical: True
 
 QLinear keeps its input raw: False
+QLinear saved input dtype (compact_saved=True): torch.float16
 QLinear keeps its weight raw: True
 
 with a callable of its own, the weight raw: False
