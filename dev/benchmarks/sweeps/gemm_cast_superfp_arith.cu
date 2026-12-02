@@ -66,7 +66,7 @@ CUDA_HOST_DEVICE_INLINE uint32_t bits_of(float f) { return FLOAT_TO_BITS(&f); }
 constexpr int PER_THREAD = 64;
 
 __global__ void exhaustive(int man, int expb, int nb, int bias, bool is_signed,
-                           SaturationMode sat,
+                           RefSaturation sat,
                            SuperfpParams pfast, SuperfpParams pslow, Counts *c)
 {
     uint64_t base = ((uint64_t)blockIdx.x * blockDim.x + threadIdx.x) * PER_THREAD;
@@ -88,7 +88,7 @@ __global__ void exhaustive(int man, int expb, int nb, int bias, bool is_signed,
     if (nio) atomicAdd(&c->int_vs_orig, nio);
 }
 
-static void run_exhaustive(int man, int expb, int nb, int bias, bool is_signed, SaturationMode sat,
+static void run_exhaustive(int man, int expb, int nb, int bias, bool is_signed, RefSaturation sat,
                            const SuperfpParams &pfast, const SuperfpParams &pslow, Counts *h)
 {
     static Counts *dc = nullptr;
@@ -104,7 +104,7 @@ static void run_exhaustive(int man, int expb, int nb, int bias, bool is_signed, 
 // pattern rather than an arbitrary one (a reduction has no "first"). The fast
 // arm is cast_superfp_rne_fast itself, preceded by the unsigned early return
 // its caller would have done -- see the header comment.
-static void run_exhaustive(int man, int expb, int nb, int bias, bool is_signed, SaturationMode sat,
+static void run_exhaustive(int man, int expb, int nb, int bias, bool is_signed, RefSaturation sat,
                            const SuperfpParams &pfast, const SuperfpParams &pslow, Counts *h)
 {
     unsigned long long nfi = 0, nfo = 0, nio = 0;
@@ -129,16 +129,17 @@ static void run_exhaustive(int man, int expb, int nb, int bias, bool is_signed, 
 }
 #endif
 
-static const char *satname(SaturationMode s)
+static const char *satname(RefSaturation s)
 {
-    return s == SaturationMode::SAT_NONE ? "SAT_NONE"
-         : (s == SaturationMode::SAT_FINITE ? "SAT_FINITE" : "SAT_PROPAGATE");
+    return s.mode == SaturationMode::SAT_NONE
+               ? (s.domain == Domain::FINITE ? "SAT_NONE,fin" : "SAT_NONE")
+               : (s.mode == SaturationMode::SAT_FINITE ? "SAT_FINITE" : "SAT_PROPAGATE");
 }
 
-static int run_case(int man, int expb, int nb, int bias, bool is_signed, SaturationMode sat,
+static int run_case(int man, int expb, int nb, int bias, bool is_signed, RefSaturation sat,
                     bool verbose)
 {
-    SuperfpParams pfast = make_superfp_params(man, expb, nb, bias, is_signed, sat, default_domain(sat));
+    SuperfpParams pfast = make_superfp_params(man, expb, nb, bias, is_signed, sat.mode, sat.domain);
     SuperfpParams pslow = pfast;
     pslow.fast_rne = false;
     if (!pfast.fast_rne)
@@ -190,7 +191,7 @@ static std::vector<int> nb_wide() { return {1, 2, 3, 4, 5, 8, 12, 16}; }
 static void spot()
 {
     int checked = 0, gated = 0, failed = 0;
-    auto one = [&](int man, int expb, int nb, int bias, bool sgn, SaturationMode sat) {
+    auto one = [&](int man, int expb, int nb, int bias, bool sgn, RefSaturation sat) {
         int r = run_case(man, expb, nb, bias, sgn, sat, false);
         if (r < 0) ++gated;
         else { ++checked; if (r == 0) ++failed; }
@@ -198,10 +199,11 @@ static void spot()
     printf("spot set -- 2^32 inputs per configuration, three-way\n");
     // normal_binades 1 and 2 are what the library uses; 8 is wide enough to
     // squeeze the supernormal region, so between them every region is entered.
+    const RefSaturation Z{SaturationMode::SAT_NONE, Domain::FINITE};
     for (int man : {0, 1, 3, 10})
         for (const EB &eb : {EB{4, 7}, EB{5, 15}, EB{8, 127}})
             for (int nb : {1, 2, 8})
-                for (SaturationMode sat : {SaturationMode::SAT_NONE, SaturationMode::SAT_FINITE})
+                for (RefSaturation sat : {RefSaturation(SaturationMode::SAT_NONE), RefSaturation(SaturationMode::SAT_FINITE), Z})
                     one(man, eb.exp_bits, nb, eb.bias, true, sat);
     // the axes that steer past the fast path rather than through it
     one(3, 4, 1, 7, false, SaturationMode::SAT_NONE);

@@ -67,8 +67,7 @@ def _resolve_domain(
     the mode's default (finite for ``SAT_FINITE``, extended otherwise), and
     ``SAT_PROPAGATE`` in the finite domain, which has no infinity to
     propagate, is stored as ``SAT_FINITE``, which P3109 makes it there.
-    Raises ``ValueError`` for ``SAT_NONE`` in the finite domain, which MPTorch
-    does not implement, and ``TypeError`` for an argument of the wrong type.
+    Raises ``TypeError`` for an argument of the wrong type.
     """
     if not isinstance(saturation, SaturationMode):
         raise TypeError(f"{label}: saturation must be a SaturationMode, got {saturation!r}")
@@ -76,12 +75,7 @@ def _resolve_domain(
         return saturation, _default_domain(saturation)
     if not isinstance(domain, Domain):
         raise TypeError(f"{label}: domain must be a Domain or None, got {domain!r}")
-    if domain is Domain.FINITE:
-        if saturation is SaturationMode.SAT_NONE:
-            raise ValueError(
-                f"{label}: SaturationMode.SAT_NONE in the finite domain, where IEEE P3109 "
-                "rounds an overflow to NaN, is not implemented yet"
-            )
+    if domain is Domain.FINITE and saturation is SaturationMode.SAT_PROPAGATE:
         return SaturationMode.SAT_FINITE, domain
     return saturation, domain
 

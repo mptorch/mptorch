@@ -82,16 +82,15 @@ class BinaryK(FloatFormat):
             ``SaturationMode.SAT_NONE``.
         domain: Whether the format has infinities. In the finite domain
             ``SAT_PROPAGATE`` is stored as ``SAT_FINITE``, which P3109 makes
-            it there, and ``SAT_NONE`` raises (not implemented). Defaults to
-            ``None`` (inferred from ``saturation``: finite for ``SAT_FINITE``,
-            extended otherwise).
+            it there, and ``SAT_NONE`` rounds overflows away from zero and
+            infinities to NaN. Defaults to ``None`` (inferred from
+            ``saturation``: finite for ``SAT_FINITE``, extended otherwise).
         subnormals: Subnormal handling below the smallest normal number. Modes
             other than ``SUBNORMALS`` produce non-P3109 formats. Defaults to
             ``SubnormalsMode.SUBNORMALS``.
 
     Raises:
-        ValueError: If ``P`` is outside ``1 .. K``, if ``Domain.FINITE`` is
-            paired with ``SAT_NONE``, or if
+        ValueError: If ``P`` is outside ``1 .. K``, or if
             neither carrier can simulate the format. Unsimulable cases include
             ``P > 53``, ``P - 1 + prng_bits > 52``, an exponent field wider
             than 30 bits, exponent bounds outside ``[-2**30, 2**30]``,

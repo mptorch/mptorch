@@ -59,12 +59,13 @@ entry points decode it as SAT_FINITE.
 SAT_NONE:
 P3109 SatNone, as its interim report v4.1 states it (section 4.7.5). Rounding
 comes before saturation, so a value overflows when its rounding is past the
-largest finite value. It then becomes an infinity of its sign, unless it was
-rounded toward zero: RZ, RD on a positive value and RU on a negative one
-give the largest finite value of its sign instead, as in IEEE 754. An
-infinite input stays infinite in every rounding mode. In the finite domain
-P3109 gives a NaN where the extended domain gives an infinity, which the
-kernels do not implement: format_checks.cpp refuses SatNone there.
+largest finite value. In the extended domain it becomes an infinity of its
+sign, unless it was rounded toward zero: RZ, RD on a positive value and RU on
+a negative one give the largest finite value of its sign instead, as in IEEE
+754. An infinite input stays infinite in every rounding mode. In the finite
+domain, which has no infinities, both an overflow (other than toward zero) and
+an infinite input become the carrier's quiet NaN with the sign of the infinity
+they replace.
  */
 
 enum class SaturationMode
@@ -86,9 +87,8 @@ saturation code: the mode, plus SATURATION_DOMAIN_FLIP when the domain is not
 the mode's default (saturation_code). So 0, 1 and 2 are the three modes in
 their default domains; 4 is SatFinite in the extended domain; 5 is
 SatPropagate in the finite domain, which decodes as SAT_FINITE (see
-SAT_PROPAGATE above); 6 is SatNone in the finite domain, which
-format_checks.cpp refuses. mptorch.number.modes' _saturation_code is the
-Python twin.
+SAT_PROPAGATE above); 6 is SatNone in the finite domain. mptorch.number.modes'
+_saturation_code is the Python twin.
 */
 
 enum class Domain

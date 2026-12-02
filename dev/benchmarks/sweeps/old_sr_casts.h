@@ -39,7 +39,7 @@ namespace old_sr
     // The old clip_normal_range_exponent, under its UnderflowMode::STOCHASTIC
     // floor (the floor asked of the input, one draw u * min_val; the member
     // is no longer in bit_helper.h) and under NONE
-    inline uint32_t clip(uint32_t old_num, uint32_t quantized, SaturationMode sat, uint32_t min_num,
+    inline uint32_t clip(uint32_t old_num, uint32_t quantized, SaturationRule sat, uint32_t min_num,
                          uint32_t max_num, uint32_t rand_prob, bool floor)
     {
         const uint32_t ax = old_num & 0x7FFFFFFFu;
@@ -47,7 +47,9 @@ namespace old_sr
             return 0;
         quantized &= 0x7FFFFFFFu;
         if (quantized > max_num)
-            quantized = sat == SaturationMode::SAT_NONE ? 0x7F800000u : max_num;
+            quantized = (sat == SaturationRule::SAT_NONE_EXTENDED) ? 0x7F800000u
+                      : (sat == SaturationRule::SAT_NONE_FINITE)   ? quiet_nan_bits<uint32_t>()
+                                                                   : max_num;
         else if (floor && ax < min_num)
         {
             const float u = (float)(rand_prob & 0x007FFFFFu) * (1.0f / 8388608.0f);
@@ -73,9 +75,9 @@ namespace old_sr
             return f_of(round_bitwise_stochastic(w_of(val), rand_prob, p.man_bits)) - shift;
         }
         if (target_exp == 128)
-            return f_of(saturate_nonfinite(target, p.saturation_mode, p.max_num));
+            return f_of(saturate_nonfinite(target, p.saturation_rule, p.max_num));
         const uint32_t q = round_bitwise_stochastic(target, rand_prob, p.man_bits);
-        return f_of(clip(target, q, p.saturation_mode, p.min_num, p.max_num, rand_prob, true));
+        return f_of(clip(target, q, p.saturation_rule, p.min_num, p.max_num, rand_prob, true));
     }
 
     inline float cast_superfp(float x, uint32_t rand_prob, int rand_bits, bool is_signed, const SuperfpParams &p)
@@ -86,7 +88,7 @@ namespace old_sr
         const int target_exp = (int)((target >> 23) & 0xFFu) - 127;
         const uint32_t raw = rand_prob & 0x007FFFFFu;
         if (target_exp == 128)
-            return f_of(saturate_nonfinite(target, p.saturation_mode, p.max_num));
+            return f_of(saturate_nonfinite(target, p.saturation_rule, p.max_num));
         if (target_exp < p.normal_cutoff && target_exp >= p.supernormal_cutoff)
             return f_of(round_bitwise_stochastic(target, raw, 0));
         if (target_exp < p.supernormal_cutoff)
@@ -97,6 +99,6 @@ namespace old_sr
         }
         const uint32_t man = raw & ~((1u << (23 - p.man_bits - rand_bits)) - 1u);
         const uint32_t q = round_bitwise_stochastic(target, man, p.man_bits);
-        return f_of(clip(target, q, p.saturation_mode, 0u, p.max_num, man, false));
+        return f_of(clip(target, q, p.saturation_rule, 0u, p.max_num, man, false));
     }
 } // namespace old_sr

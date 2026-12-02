@@ -144,14 +144,16 @@ def _round_to_precision(x: torch.Tensor, P: int, B: int, mode: RoundMode) -> tor
 
 
 def _saturate(
-    z: torch.Tensor, mode: str, rounding: RoundMode, hi: float, signed: bool
+    z: torch.Tensor, mode: str, rounding: RoundMode, hi: float, signed: bool, finite: bool = False
 ) -> torch.Tensor:
-    """omega-Saturate (section IV-B) into [M_lo, M_hi], by the paper's mode name,
-    for a value ``rounding`` rounded.
+    """omega-Saturate (interim report v4.1, section 4.7.5) into [M_lo, M_hi], by
+    the paper's mode name, for a value ``rounding`` rounded.
 
     An unsigned format sends every negative value to 0 first. Under SatNone a
     finite value rounded toward zero (RZ; RD above M_hi, RU below M_lo) gets the
-    extremal finite value (the interim report v4.1, section 4.7.5).
+    extremal finite value; anything else outside [M_lo, M_hi] (infinities
+    included) becomes signed infinity in the extended domain, or signed quiet
+    NaN in the finite domain.
     """
     lo = -hi if signed else 0.0
     if not signed:
@@ -160,14 +162,15 @@ def _saturate(
     if mode == "SatFinite":
         return clamped
     if mode == "SatPropagate":
-        return torch.where(torch.isinf(z), z, clamped)
+        return clamped if finite else torch.where(torch.isinf(z), z, clamped)
     assert mode == "SatNone", mode
-    out = torch.where((z > hi) | (z < lo), torch.copysign(torch.full_like(z, math.inf), z), z)
-    finite = torch.isfinite(z)
+    ovf_val = math.nan if finite else math.inf
+    out = torch.where((z > hi) | (z < lo), torch.copysign(torch.full_like(z, ovf_val), z), z)
+    is_fin = torch.isfinite(z)
     if rounding in (RoundMode.RZ, RoundMode.RD):
-        out = torch.where((z > hi) & finite, torch.full_like(z, hi), out)
+        out = torch.where((z > hi) & is_fin, torch.full_like(z, hi), out)
     if rounding in (RoundMode.RZ, RoundMode.RU):
-        out = torch.where((z < lo) & finite, torch.full_like(z, lo), out)
+        out = torch.where((z < lo) & is_fin, torch.full_like(z, lo), out)
     return out
 
 
@@ -204,7 +207,7 @@ def _project(
     rounded = _round_to_precision(x, P, B, rounding)
     beyond = torch.copysign(torch.full_like(rounded, torch.finfo(torch.float64).max), rounded)
     rounded = torch.where(torch.isinf(rounded) & torch.isfinite(x), beyond, rounded)
-    projected = _saturate(rounded, mode, saturate_as or rounding, hi, signed)
+    projected = _saturate(rounded, mode, saturate_as or rounding, hi, signed, finite=finite)
     # Code point 0 decodes to a zero with no sign.
     return torch.where(projected == 0, torch.zeros_like(projected), projected)
 
@@ -317,6 +320,8 @@ def test_reference_largest_finite_matches_table_i(P, extended, finite):
         (8, 3, True, SaturationMode.SAT_PROPAGATE, None, 49152.0),  # Binary8p3se
         (8, 4, False, SaturationMode.SAT_NONE, None, 53248.0),  # Binary8p4ue: NaN and +inf on top
         (8, 4, False, SaturationMode.SAT_FINITE, None, 57344.0),  # Binary8p4uf: NaN on top
+        (8, 4, True, SaturationMode.SAT_NONE, Domain.FINITE, 240.0),  # Binary8p4sf, SatNone
+        (8, 4, False, SaturationMode.SAT_NONE, Domain.FINITE, 57344.0),  # Binary8p4uf, SatNone
         (4, 2, True, SaturationMode.SAT_NONE, None, 2.0),  # Binary4p2se, Table I
         (4, 1, True, SaturationMode.SAT_FINITE, None, 8.0),  # Binary4p1sf, Table I
     ],
@@ -328,8 +333,9 @@ def test_largest_finite_value(device, K, P, signed, saturation_mode, domain, lar
     The literals are hand-decoded from the top code points, so they catch a range
     counted the IEEE 754 way, which reserves a whole exponent code for infinity
     and NaN where P3109 reserves one or two code points. Under SatNone the far
-    input overflows to infinity, except where it was rounded toward zero (RZ
-    and RD), which gives the largest finite value.
+    input overflows to infinity in the extended domain, or NaN in the finite
+    domain, except where it was rounded toward zero (RZ and RD), which gives
+    the largest finite value.
     """
     x = torch.tensor([largest, 3.0e38], device=device)
     for mode in DETERMINISTIC:
@@ -347,7 +353,10 @@ def test_largest_finite_value(device, K, P, signed, saturation_mode, domain, lar
             RoundMode.RZ,
             RoundMode.RD,
         )
-        assert q[1].item() == (math.inf if overflows else largest), mode
+        if overflows and domain is Domain.FINITE:
+            assert math.isnan(q[1].item()) and not torch.signbit(q[1]).item(), mode
+        else:
+            assert q[1].item() == (math.inf if overflows else largest), mode
 
 
 @pytest.mark.parametrize("device", available_devices)
@@ -601,27 +610,35 @@ def test_the_domain_is_its_own_argument(device, signed):
 @pytest.mark.parametrize("device", available_devices)
 def test_the_finite_domain(device):
     """In the finite domain P3109's SatPropagate is SatFinite, which a format
-    stores, so the two spellings are one format; SatNone there (NaN on
-    overflow) is not implemented, and the format, the flat quantizer and the
-    raw op refuse it."""
+    stores, so the two spellings are one format; SatNone in the finite domain
+    keeps the finite domain's max_finite and turns overflows away from zero and
+    infinite inputs into signed quiet NaN."""
     sat, fin = SaturationMode, Domain.FINITE
     propagate = BinaryK(8, 4, saturation=sat.SAT_PROPAGATE, domain=fin)
     assert propagate == BinaryK(8, 4, saturation=sat.SAT_FINITE)
     assert propagate.saturation is sat.SAT_FINITE and propagate.domain is fin
-    x = torch.tensor([1.0, 239.0, 3.0e38, -math.inf, math.inf], device=device)
+    x = torch.tensor([1.0, 239.0, 240.0, 3.0e38, -3.0e38, -math.inf, math.inf], device=device)
     for rounding in DETERMINISTIC:
         flat = binaryK_quantize(
             x, 8, 4, rounding_mode=rounding, saturation_mode=sat.SAT_PROPAGATE, domain=fin
         )
         same = binaryK_quantize(x, 8, 4, rounding_mode=rounding, saturation_mode=sat.SAT_FINITE)
         assert torch.equal(flat.view(torch.int32), same.view(torch.int32)), rounding
-    with pytest.raises(ValueError, match="SAT_NONE in the finite domain"):
-        BinaryK(8, 4, saturation=sat.SAT_NONE, domain=fin)
-    with pytest.raises(ValueError, match="SAT_NONE in the finite domain"):
-        binaryK_quantize(x, 8, 4, saturation_mode=sat.SAT_NONE, domain=fin)
-    # the raw op, past the Python checks: saturation code 6 is SatNone, finite
-    with pytest.raises(RuntimeError, match="SAT_NONE in the finite domain"):
-        torch.ops.mptorch.binaryK_quant.default(x, 8, 4, 8, 0, True, 0, 6, 0)
+    none_fin = BinaryK(8, 4, saturation=sat.SAT_NONE, domain=fin)
+    assert none_fin.saturation is sat.SAT_NONE and none_fin.domain is fin
+    assert none_fin.max_finite == 240.0
+    for rounding in DETERMINISTIC:
+        want = _project(x.cpu().double(), 8, 4, True, rounding, sat.SAT_NONE, fin)
+        got = binaryK_quantize(
+            x, 8, 4, rounding_mode=rounding, saturation_mode=sat.SAT_NONE, domain=fin
+        )
+        got_d = got.cpu().double()
+        made = want.isnan() & ~x.cpu().double().isnan()
+        bad = _mismatches(got_d, want) | (made & (torch.signbit(got_d) != torch.signbit(want)))
+        assert not bad.any(), rounding
+        # raw op with saturation code 6 matches the Python entry point word for word
+        raw = torch.ops.mptorch.binaryK_quant.default(x, 8, 4, 8, 0, True, rounding.value, 6, 0)
+        assert torch.equal(raw.view(torch.int32), got.view(torch.int32)), rounding
     with pytest.raises(TypeError, match="domain must be a Domain"):
         BinaryK(8, 4, domain="finite")  # type: ignore
 

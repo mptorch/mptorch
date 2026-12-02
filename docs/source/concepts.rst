@@ -323,15 +323,15 @@ on overflow). A format given no domain takes its mode's default: finite for
    ``SAT_FINITE`` exactly: such a format is stored as ``SAT_FINITE``.
 ``SAT_NONE``
    P3109 ``SatNone`` (the default, in the extended domain). A value that rounds
-   past ``max_finite`` becomes :math:`\pm\infty`, unless it was rounded
-   toward zero: ``RZ``, ``RD`` on a positive value and ``RU`` on a negative one
-   give :math:`\pm` ``max_finite`` instead, as in IEEE 754 (P3109's interim
-   report v4.1, section 4.7.5). P3109 rounds *before* testing overflow, so under
-   round-to-nearest a value just past ``max_finite`` that rounds back onto it
-   stays finite. Infinite inputs stay infinite in every rounding mode. In the
-   finite domain P3109 gives NaN where the extended domain gives an infinity;
-   MPTorch does not implement that yet, and ``domain=Domain.FINITE`` with
-   ``SAT_NONE`` raises ``ValueError``.
+   past ``max_finite`` becomes :math:`\pm\infty` in the extended domain, or the
+   carrier's default quiet NaN (carrying the sign of the infinity it replaces) in
+   the finite domain, unless it was rounded toward zero: ``RZ``, ``RD`` on a
+   positive value and ``RU`` on a negative one give :math:`\pm` ``max_finite``
+   instead, as in IEEE 754 (P3109's interim report v4.1, section 4.7.5). P3109
+   rounds *before* testing overflow, so under round-to-nearest a value just
+   past ``max_finite`` that rounds back onto it stays finite. Infinite inputs
+   stay infinite in the extended domain and become quiet NaN of the same sign
+   in the finite domain, in every rounding mode.
 
 ``BinaryK`` and ``SuperFP`` take the pair as ``saturation=`` and ``domain=``;
 ``BinaryK(8, 4, saturation=SAT_FINITE, domain=Domain.EXTENDED)`` is

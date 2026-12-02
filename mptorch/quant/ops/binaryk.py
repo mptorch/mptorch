@@ -102,7 +102,9 @@ def binaryK_quantize(
 
     NaN inputs pass through unchanged. Infinities pass through as well, except
     under ``SaturationMode.SAT_FINITE`` (P3109's ``SatFinite``, in either
-    domain), which clamps them to the largest finite value.
+    domain), which clamps them to the largest finite value, and under
+    ``SaturationMode.SAT_NONE`` with ``Domain.FINITE`` (which has no
+    infinities), which makes them NaN.
 
     This function is not differentiable because rounding to a coarse grid has
     zero derivative almost everywhere. On a tensor requiring grad under grad

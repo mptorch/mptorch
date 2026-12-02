@@ -69,14 +69,15 @@ class SaturationMode(Enum, metaclass=_SaturationModeType):
     SAT_PROPAGATE = 1
     #: P3109 ``SatNone``, the default, as P3109's interim report v4.1 states
     #: it (section 4.7.5): a result that rounds beyond the largest finite
-    #: value becomes :math:`\pm\infty`, unless it was rounded toward zero
-    #: (``RZ``, ``RD`` above zero, ``RU`` below it), which gives the largest
-    #: finite value of its sign, as in IEEE 754. Overflow is tested after
-    #: rounding, so a value just past the largest finite value that rounds to
-    #: nearest back onto it stays finite. An infinite input stays infinite in
-    #: every rounding mode. In the finite domain P3109 gives a NaN instead of
-    #: an infinity, which MPTorch does not implement yet: that pair raises
-    #: ``ValueError``.
+    #: value becomes :math:`\pm\infty` in the extended domain, or the carrier's
+    #: default quiet NaN of the same sign in the finite domain (which has no
+    #: infinities), unless it was rounded toward zero (``RZ``, ``RD`` above
+    #: zero, ``RU`` below it), which gives the largest finite value of its
+    #: sign, as in IEEE 754. Overflow is tested after rounding, so a value just
+    #: past the largest finite value that rounds to nearest back onto it stays
+    #: finite. An infinite input stays infinite in the extended domain and
+    #: becomes a quiet NaN of the same sign in the finite domain, in every
+    #: rounding mode.
     SAT_NONE = 2
 
 

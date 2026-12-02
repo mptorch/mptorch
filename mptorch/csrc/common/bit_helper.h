@@ -680,13 +680,42 @@ CUDA_HOST_DEVICE_INLINE W clip_subnormal_range_exponent_up(W old_num, W quantize
     return quantized_num;
 }
 
+// The word of the NaN a cast makes where P3109's SatNone in the finite domain
+// would give an infinity the format does not have: the carrier's default quiet
+// NaN, its exponent field all ones and its quiet bit (TIE) set. A cast puts
+// the sign of the infinity it replaces on it, as it would on the infinity.
+template <class W>
+CUDA_HOST_DEVICE_INLINE W quiet_nan_bits()
+{
+    using F = WordTraits<W>;
+    return W(F::INF_BITS | F::TIE);
+}
+
+// The four saturation-and-domain outcomes the casts distinguish, resolved once
+// from (SaturationMode, Domain) when a format's params struct is built:
+//   SAT_FINITE        SatFinite in either domain: overflow and +-inf -> +-max_num
+//   SAT_PROPAGATE     SatPropagate (extended):    overflow -> +-max_num, +-inf -> +-inf
+//   SAT_NONE_EXTENDED SatNone (extended):         overflow away -> +-inf, +-inf -> +-inf
+//   SAT_NONE_FINITE   SatNone (finite):           overflow away -> +-qNaN, +-inf -> +-qNaN
+//
+// Packed into the same 4-byte field SaturationMode occupied so the params
+// structs keep their layout and size, and the casts need no extra word in
+// registers or constant memory.
+enum class SaturationRule : int
+{
+    SAT_FINITE = 0,
+    SAT_PROPAGATE = 1,
+    SAT_NONE_EXTENDED = 2,
+    SAT_NONE_FINITE = 3,
+};
+
 // The constants of the normal-range clip below, the form every cast in
 // cast_binaryK.h and cast_superfp.h calls.
 template <class T>
 struct NormalRangeParamsT
 {
     using word_t = typename FloatTraits<T>::word_t;
-    SaturationMode saturation_mode; // kept as is: selects what an overflow becomes
+    SaturationRule saturation_rule; // selects what an overflow or infinite input becomes
     word_t min_num;                 // the bottom of the normal range (the floor)
     word_t half_num;                // half of it: the round-to-nearest boundary
     word_t max_num;                 // the largest finite magnitude, as a word
@@ -720,13 +749,19 @@ struct NormalRangeParamsT
 template <class T>
 CUDA_HOST_DEVICE_INLINE NormalRangeParamsT<T> make_normal_range_params(int exp_bits, int man_bits, int bias,
                                                                         SaturationMode saturation_mode,
+                                                                        Domain domain,
                                                                         int reserved_codes,
                                                                         bool extended_normals = false)
 {
     using F = FloatTraits<T>;
     using word_t = typename F::word_t;
     NormalRangeParamsT<T> p;
-    p.saturation_mode = saturation_mode;
+    p.saturation_rule = (saturation_mode == SaturationMode::SAT_FINITE)
+                            ? SaturationRule::SAT_FINITE
+                        : (saturation_mode == SaturationMode::SAT_PROPAGATE)
+                            ? SaturationRule::SAT_PROPAGATE
+                        : (domain == Domain::FINITE) ? SaturationRule::SAT_NONE_FINITE
+                                                     : SaturationRule::SAT_NONE_EXTENDED;
 
     const int man = (man_bits < F::MAN_BITS) ? man_bits : F::MAN_BITS; // clamp
 
@@ -1075,20 +1110,21 @@ enum class UnderflowMode
 // which makes overflow a magnitude test: anything above max_num (a rounding
 // that landed on a reserved code, carried into the next binade, or carried a
 // finite input all the way into the all-ones field) is out of range, and
-// becomes infinity under SAT_NONE (SatNone) and max_num under the other
-// three modes (SatFinite in either domain, and SatPropagate, since the value
-// was finite and there is nothing to propagate). Non-finite inputs never get
-// here: every cast sends them to saturate_nonfinite before it rounds.
+// becomes infinity under SatNone in the extended domain, quiet NaN under
+// SatNone in the finite domain, and max_num under SatFinite (either domain)
+// and SatPropagate (since the value was finite and there is nothing to
+// propagate). Non-finite inputs never get here: every cast sends them to
+// saturate_nonfinite before it rounds.
 //
 // This is the clip of a magnitude rounded to nearest, away from zero, to odd
 // or stochastically. A magnitude rounded toward zero takes
 // clip_normal_range_magnitude_toward_zero below, because SatNone gives it
-// the largest finite value instead of infinity.
+// the largest finite value instead of infinity or NaN.
 //
 // clip_normal_range_exponent below is this function plus the sign, and its
 // note says which callers want which.
 template <UnderflowMode U, class W>
-CUDA_HOST_DEVICE_INLINE W clip_normal_range_magnitude(W old_num, W quantized_num, SaturationMode saturation_mode,
+CUDA_HOST_DEVICE_INLINE W clip_normal_range_magnitude(W old_num, W quantized_num, SaturationRule saturation_rule,
                                                       W min_num, W half_num, W max_num)
 {
     using F = WordTraits<W>;
@@ -1098,9 +1134,26 @@ CUDA_HOST_DEVICE_INLINE W clip_normal_range_magnitude(W old_num, W quantized_num
 
     quantized_num &= F::ABS_MASK;
 
-    // handle overflow
+    // handle overflow. Both spellings below select the same value; each
+    // compiler was measured on dev/benchmarks/timing/gemm_sr_ab.cu and
+    // cpu_gemm_ab.cpp: on CUDA, testing SAT_NONE_EXTENDED then SAT_NONE_FINITE
+    // keeps every SR GEMM kernel free of register spills at the 64-register
+    // cap; on the host, grouping the two clamping rules first keeps GCC from
+    // slowing the fused SR GEMM.
     if (quantized_num > max_num)
-        quantized_num = (saturation_mode == SaturationMode::SAT_NONE) ? W(F::INF_BITS) : max_num;
+    {
+#if defined(__CUDA_ARCH__)
+        quantized_num = (saturation_rule == SaturationRule::SAT_NONE_EXTENDED) ? W(F::INF_BITS)
+                      : (saturation_rule == SaturationRule::SAT_NONE_FINITE)   ? quiet_nan_bits<W>()
+                                                                               : max_num;
+#else
+        quantized_num = (saturation_rule == SaturationRule::SAT_FINITE ||
+                         saturation_rule == SaturationRule::SAT_PROPAGATE)
+                            ? max_num
+                            : ((saturation_rule == SaturationRule::SAT_NONE_FINITE) ? quiet_nan_bits<W>()
+                                                                                    : W(F::INF_BITS));
+#endif
+    }
     // handle underflow
     else if constexpr (U == UnderflowMode::NONE)
     {
@@ -1137,11 +1190,11 @@ CUDA_HOST_DEVICE_INLINE W clip_normal_range_magnitude(W old_num, W quantized_num
 // was introduced, and the FMA one to 0.87x, since the sign work the directed
 // modes had been doing for nothing went with it.
 template <UnderflowMode U, class W>
-CUDA_HOST_DEVICE_INLINE W clip_normal_range_exponent(W old_num, W quantized_num, SaturationMode saturation_mode,
+CUDA_HOST_DEVICE_INLINE W clip_normal_range_exponent(W old_num, W quantized_num, SaturationRule saturation_rule,
                                                      W min_num, W half_num, W max_num)
 {
     using F = WordTraits<W>;
-    W magnitude = clip_normal_range_magnitude<U>(old_num, quantized_num, saturation_mode,
+    W magnitude = clip_normal_range_magnitude<U>(old_num, quantized_num, saturation_rule,
                                                  min_num, half_num, max_num);
     W sign = old_num & F::SIGN_MASK;
     return magnitude | (sign & -(W)(magnitude != 0));
@@ -1190,29 +1243,23 @@ CUDA_HOST_DEVICE_INLINE W clip_normal_range_magnitude_toward_zero(W quantized_nu
 
 // What an input whose exponent field is all ones (an infinity or a NaN)
 // becomes. A NaN passes through unchanged under every mode, payload
-// included. So does an infinity, except under P3109's SatFinite (SAT_FINITE,
-// in either domain), which promises that every result is finite:
-// there it becomes the format's largest finite magnitude, max_num, with the
-// input's sign, the same value an overflowing finite input saturates to
-// under those modes. Every integer-path cast's NaN/inf arm calls this; the
+// included. An infinity passes through under SatPropagate and under SatNone
+// in the extended domain; under SatFinite (either domain) it clamps to
+// max_num with the input's sign, and under SatNone in the finite domain
+// (which has no infinity) it becomes the carrier's default quiet NaN with the
+// input's sign. Every integer-path cast's NaN/inf arm calls this; the
 // float-arithmetic fast paths reproduce it with their final select instead
 // (see cast_binaryK_rne_fast). It is on the arm only non-finite inputs take,
 // so it costs the finite ones nothing.
 template <class W>
-CUDA_HOST_DEVICE_INLINE W saturate_nonfinite(W target, SaturationMode saturation_mode, W max_num)
+CUDA_HOST_DEVICE_INLINE W saturate_nonfinite(W target, SaturationRule saturation_rule, W max_num)
 {
     using F = WordTraits<W>;
     bool is_inf = (target & F::MAN_MASK) == 0;
-    // The second test never holds: no SaturationMode is 3. It stays because
-    // this shape of the test is what the compilers were measured to handle
-    // best on this cold arm. With any single compare (five spellings tried),
-    // ptxas spilled the CUDA SR binaryK split GEMM at its 64-register cap
-    // (1.5% slower) and GCC unrolled and jammed one scalar CPU K-loop (the
-    // fused RNE GEMM 17% slower, the split one into the carrier 13%), which no
-    // loop pragma stops (dev/benchmarks/timing/gemm_sr_ab.cu, cpu_gemm_ab.cpp).
-    bool clamps_inf =
-        saturation_mode == SaturationMode::SAT_FINITE || static_cast<int>(saturation_mode) == 3;
-    return (is_inf && clamps_inf) ? ((target & F::SIGN_MASK) | max_num) : target;
+    bool replaces_inf =
+        saturation_rule == SaturationRule::SAT_FINITE || saturation_rule == SaturationRule::SAT_NONE_FINITE;
+    W rep = (saturation_rule == SaturationRule::SAT_NONE_FINITE) ? quiet_nan_bits<W>() : max_num;
+    return (is_inf && replaces_inf) ? ((target & F::SIGN_MASK) | rep) : target;
 }
 
 // The two negations the directed modes need, both done on the word rather

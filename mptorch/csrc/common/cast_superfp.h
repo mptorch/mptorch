@@ -87,7 +87,7 @@ struct SuperfpParamsT
     // the clip gets the overflow bound and zeros, and the two words a binaryK
     // format carries for its floor stay out of this struct, and so out of the
     // register-bound superfp split-mac kernel.
-    SaturationMode saturation_mode;
+    SaturationRule saturation_rule;
     word_t max_num;
     // no fast path for this carrier; see BinaryKParamsT's
     static constexpr MPTORCH_CONSTANT bool fast_rne = false;
@@ -106,7 +106,7 @@ struct SuperfpParamsT<float>
     word_t round_mask;
     word_t round_tie;
     int round_shift;
-    SaturationMode saturation_mode;
+    SaturationRule saturation_rule;
     word_t max_num;
     // The float-arithmetic RNE fast path, see cast_superfp_rne_fast below.
     // Unlike BinaryKParams::fast_rne there is no second half to the gate:
@@ -118,7 +118,7 @@ struct SuperfpParamsT<float>
     float fast_super_half; // 2^(supernormal_cutoff - 1): midway between zero and the smallest supernormal
     float fast_max_finite; // the largest finite magnitude (max_num as a float)
     float fast_clamp_hi;   // 2 * max_finite: the clamp before the split
-    float fast_ovf;        // inf under SAT_NONE, else max_finite
+    float fast_ovf;        // inf under extended SatNone, qNaN under finite SatNone, else max_finite
 };
 
 using SuperfpParams = SuperfpParamsT<float>;
@@ -153,8 +153,8 @@ CUDA_HOST_DEVICE_INLINE SuperfpParamsT<T> make_superfp_params(int man_bits, int 
     // sign bit alone), which costs no magnitude code.
     const int reserved_codes = (domain == Domain::EXTENDED) + (is_signed ? 0 : 1);
     NormalRangeParamsT<T> normal_p =
-        make_normal_range_params<T>(exp_bits, man_bits, bias, saturation_mode, reserved_codes);
-    p.saturation_mode = normal_p.saturation_mode;
+        make_normal_range_params<T>(exp_bits, man_bits, bias, saturation_mode, domain, reserved_codes);
+    p.saturation_rule = normal_p.saturation_rule;
     p.max_num = normal_p.max_num;
 
     if constexpr (F::HAS_FAST_CAST)
@@ -241,8 +241,8 @@ CUDA_HOST_DEVICE_INLINE SuperfpParamsT<T> make_superfp_params(int man_bits, int 
         p.fast_super_half = no_underflow ? reinterpret_cast<const MPTORCH_THREAD T &>(below_tie) : F::pow2(p.supernormal_cutoff - 1);
         p.fast_max_finite = reinterpret_cast<const MPTORCH_THREAD T &>(p.max_num);
         p.fast_clamp_hi = 2.0f * p.fast_max_finite;
-        const uint32_t inf_bits = F::INF_BITS;
-        p.fast_ovf = (saturation_mode == SaturationMode::SAT_NONE) ? reinterpret_cast<const MPTORCH_THREAD T &>(inf_bits) : p.fast_max_finite;
+        const uint32_t ovf_bits = (p.saturation_rule == SaturationRule::SAT_NONE_FINITE) ? quiet_nan_bits<uint32_t>() : uint32_t(F::INF_BITS);
+        p.fast_ovf = (saturation_mode == SaturationMode::SAT_NONE) ? reinterpret_cast<const MPTORCH_THREAD T &>(ovf_bits) : p.fast_max_finite;
         if (!p.fast_rne)
         {
             // With the gate closed, set the unused constants to harmless
@@ -479,7 +479,7 @@ CUDA_HOST_DEVICE_INLINE T cast_superfp_nearest_even(T origin_float, bool is_sign
     {
         // NaN and infinity inputs: a NaN passes through, and an infinity
         // saturates under both SatFinite modes
-        quantize_bits = saturate_nonfinite(target, p.saturation_mode, p.max_num);
+        quantize_bits = saturate_nonfinite(target, p.saturation_rule, p.max_num);
         quantized = reinterpret_cast<const MPTORCH_THREAD T &>(quantize_bits);
     }
     else if (supernormal)
@@ -516,7 +516,7 @@ CUDA_HOST_DEVICE_INLINE T cast_superfp_nearest_even(T origin_float, bool is_sign
                             ? round_bitwise_nearest_even(target, p.round_bypass, p.round_mask, p.round_tie, p.round_shift)
                             : round_bitwise_nearest_even(target);
         quantize_bits = clip_normal_range_exponent<UnderflowMode::NONE>(
-            target, quantize_bits, p.saturation_mode, word_t(0), word_t(0), p.max_num);
+            target, quantize_bits, p.saturation_rule, word_t(0), word_t(0), p.max_num);
         quantized = reinterpret_cast<const MPTORCH_THREAD T &>(quantize_bits);
     }
 
@@ -543,7 +543,7 @@ CUDA_HOST_DEVICE_INLINE T cast_superfp_nearest_away(T origin_float, bool is_sign
 
     if (target_exp == F::INF_EXP)
     {
-        quantize_bits = saturate_nonfinite(target, p.saturation_mode, p.max_num);
+        quantize_bits = saturate_nonfinite(target, p.saturation_rule, p.max_num);
         quantized = reinterpret_cast<const MPTORCH_THREAD T &>(quantize_bits);
     }
     else if (supernormal)
@@ -569,7 +569,7 @@ CUDA_HOST_DEVICE_INLINE T cast_superfp_nearest_away(T origin_float, bool is_sign
     {
         quantize_bits = round_bitwise_nearest_away(target, p.round_bypass, p.round_mask, p.round_tie);
         quantize_bits = clip_normal_range_exponent<UnderflowMode::NONE>(
-            target, quantize_bits, p.saturation_mode, word_t(0), word_t(0), p.max_num);
+            target, quantize_bits, p.saturation_rule, word_t(0), word_t(0), p.max_num);
         quantized = reinterpret_cast<const MPTORCH_THREAD T &>(quantize_bits);
     }
 
@@ -599,7 +599,7 @@ CUDA_HOST_DEVICE_INLINE T cast_superfp_odd(T origin_float, bool is_signed, const
 
     if (target_exp == F::INF_EXP)
     {
-        quantize_bits = saturate_nonfinite(target, p.saturation_mode, p.max_num);
+        quantize_bits = saturate_nonfinite(target, p.saturation_rule, p.max_num);
         quantized = reinterpret_cast<const MPTORCH_THREAD T &>(quantize_bits);
     }
     else if (supernormal)
@@ -647,7 +647,7 @@ CUDA_HOST_DEVICE_INLINE T cast_superfp_odd(T origin_float, bool is_signed, const
                 quantize_bits += (word_t(1) << F::MAN_BITS);
         }
         quantize_bits = clip_normal_range_exponent<UnderflowMode::NONE>(
-            target, quantize_bits, p.saturation_mode, word_t(0), word_t(0), p.max_num);
+            target, quantize_bits, p.saturation_rule, word_t(0), word_t(0), p.max_num);
         quantized = reinterpret_cast<const MPTORCH_THREAD T &>(quantize_bits);
     }
 
@@ -672,7 +672,7 @@ CUDA_HOST_DEVICE_INLINE T cast_superfp_absolute_up(T origin_float, const MPTORCH
 
     if (target_exp == F::INF_EXP)
     {
-        quantize_bits = saturate_nonfinite(target, p.saturation_mode, p.max_num);
+        quantize_bits = saturate_nonfinite(target, p.saturation_rule, p.max_num);
         quantized = reinterpret_cast<const MPTORCH_THREAD T &>(quantize_bits);
     }
     else if (supernormal)
@@ -701,7 +701,7 @@ CUDA_HOST_DEVICE_INLINE T cast_superfp_absolute_up(T origin_float, const MPTORCH
         // signed form would only put back a sign bit that is always clear
         // (see clip_normal_range_exponent)
         quantize_bits = clip_normal_range_magnitude<UnderflowMode::NONE>(
-            target, quantize_bits, p.saturation_mode, word_t(0), word_t(0), p.max_num);
+            target, quantize_bits, p.saturation_rule, word_t(0), word_t(0), p.max_num);
         quantized = reinterpret_cast<const MPTORCH_THREAD T &>(quantize_bits);
     }
 
@@ -726,7 +726,7 @@ CUDA_HOST_DEVICE_INLINE T cast_superfp_absolute_down(T origin_float, const MPTOR
 
     if (target_exp == F::INF_EXP)
     {
-        quantize_bits = saturate_nonfinite(target, p.saturation_mode, p.max_num);
+        quantize_bits = saturate_nonfinite(target, p.saturation_rule, p.max_num);
         quantized = reinterpret_cast<const MPTORCH_THREAD T &>(quantize_bits);
     }
     else if (supernormal)
@@ -859,7 +859,7 @@ CUDA_HOST_DEVICE_INLINE T sr_superfp_normal(T origin_float, typename FloatTraits
         }
     }
 #endif
-    quantize_bits = clip_normal_range_exponent<UnderflowMode::NONE>(target, quantize_bits, p.saturation_mode,
+    quantize_bits = clip_normal_range_exponent<UnderflowMode::NONE>(target, quantize_bits, p.saturation_rule,
                                                                     word_t(0), word_t(0), p.max_num);
     return reinterpret_cast<const MPTORCH_THREAD T &>(quantize_bits);
 }
@@ -881,7 +881,7 @@ CUDA_HOST_DEVICE_INLINE T sr_superfp_outside(T origin_float, typename FloatTrait
 
     if (target_exp == F::INF_EXP)
     {
-        const word_t quantize_bits = saturate_nonfinite(target, p.saturation_mode, p.max_num);
+        const word_t quantize_bits = saturate_nonfinite(target, p.saturation_rule, p.max_num);
         return reinterpret_cast<const MPTORCH_THREAD T &>(quantize_bits);
     }
     if (target_exp < p.normal_cutoff && target_exp >= p.supernormal_cutoff && field != 0)

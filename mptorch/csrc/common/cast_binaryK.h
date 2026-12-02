@@ -54,7 +54,7 @@ struct BinaryKParamsT
     word_t round_tie;
     int round_shift;
     // for clip_normal_range_exponent
-    SaturationMode saturation_mode;
+    SaturationRule saturation_rule;
     word_t min_num;  // the bottom of the normal range: the smallest normal, or
                      // the EXTENDED_NORMALS floor
     word_t half_num; // half of min_num, the round-to-nearest boundary below it
@@ -77,7 +77,7 @@ struct BinaryKParamsT<float>
     word_t round_mask;
     word_t round_tie;
     int round_shift;
-    SaturationMode saturation_mode;
+    SaturationRule saturation_rule;
     word_t min_num;
     word_t half_num;
     word_t max_num;
@@ -91,7 +91,7 @@ struct BinaryKParamsT<float>
     float fast_min_normal; // 2^min_exp: below this the subnormal grid applies
     float fast_max_finite; // the largest finite magnitude (max_num as a float)
     float fast_clamp_hi;   // 2 * max_finite: the clamp before the split
-    float fast_ovf;        // inf under SAT_NONE, else max_finite
+    float fast_ovf;        // inf under extended SatNone, qNaN under finite SatNone, else max_finite
 };
 
 using BinaryKParams = BinaryKParamsT<float>;
@@ -121,8 +121,8 @@ CUDA_HOST_DEVICE_INLINE BinaryKParamsT<T> make_binaryK_params(int man_bits, int 
     // extended domain and, in an unsigned format, the NaN above it.
     const int reserved_codes = (domain == Domain::EXTENDED) + (is_signed ? 0 : 1);
     NormalRangeParamsT<T> normal_p =
-        make_normal_range_params<T>(exp_bits, man_bits, bias, saturation_mode, reserved_codes, extended_normals);
-    p.saturation_mode = normal_p.saturation_mode;
+        make_normal_range_params<T>(exp_bits, man_bits, bias, saturation_mode, domain, reserved_codes, extended_normals);
+    p.saturation_rule = normal_p.saturation_rule;
     p.min_num = normal_p.min_num;
     p.half_num = normal_p.half_num;
     p.max_num = normal_p.max_num;
@@ -190,8 +190,8 @@ CUDA_HOST_DEVICE_INLINE BinaryKParamsT<T> make_binaryK_params(int man_bits, int 
         p.fast_min_normal = F::pow2(p.min_exp);
         p.fast_max_finite = reinterpret_cast<const MPTORCH_THREAD T &>(p.max_num);
         p.fast_clamp_hi = 2.0f * p.fast_max_finite;
-        const uint32_t inf_bits = F::INF_BITS;
-        p.fast_ovf = (saturation_mode == SaturationMode::SAT_NONE) ? reinterpret_cast<const MPTORCH_THREAD T &>(inf_bits) : p.fast_max_finite;
+        const uint32_t ovf_bits = (p.saturation_rule == SaturationRule::SAT_NONE_FINITE) ? quiet_nan_bits<uint32_t>() : uint32_t(F::INF_BITS);
+        p.fast_ovf = (saturation_mode == SaturationMode::SAT_NONE) ? reinterpret_cast<const MPTORCH_THREAD T &>(ovf_bits) : p.fast_max_finite;
         if (!p.fast_rne)
         {
             // With the gate closed, set the unused constants to harmless
@@ -342,7 +342,7 @@ CUDA_HOST_DEVICE_INLINE T cast_binaryK_nearest_even(T origin_float, bool is_sign
     // saturates under both SatFinite modes
     else if (target_exp == F::INF_EXP)
     {
-        quantize_bits = saturate_nonfinite(target, p.saturation_mode, p.max_num);
+        quantize_bits = saturate_nonfinite(target, p.saturation_rule, p.max_num);
         quantized = reinterpret_cast<const MPTORCH_THREAD T &>(quantize_bits);
     }
     // the normal range, and overflow
@@ -352,7 +352,7 @@ CUDA_HOST_DEVICE_INLINE T cast_binaryK_nearest_even(T origin_float, bool is_sign
                             ? round_bitwise_nearest_even(target, p.round_bypass, p.round_mask, p.round_tie, p.round_shift)
                             : round_bitwise_nearest_even(target);
         quantize_bits = clip_normal_range_exponent<UnderflowMode::NEAREST_EVEN>(
-            target, quantize_bits, p.saturation_mode, p.min_num, p.half_num, p.max_num);
+            target, quantize_bits, p.saturation_rule, p.min_num, p.half_num, p.max_num);
         quantized = reinterpret_cast<const MPTORCH_THREAD T &>(quantize_bits);
     }
 
@@ -389,14 +389,14 @@ CUDA_HOST_DEVICE_INLINE T cast_binaryK_nearest_away(T origin_float, bool is_sign
     }
     else if (target_exp == F::INF_EXP)
     {
-        quantize_bits = saturate_nonfinite(target, p.saturation_mode, p.max_num);
+        quantize_bits = saturate_nonfinite(target, p.saturation_rule, p.max_num);
         quantized = reinterpret_cast<const MPTORCH_THREAD T &>(quantize_bits);
     }
     else
     {
         quantize_bits = round_bitwise_nearest_away(target, p.round_bypass, p.round_mask, p.round_tie);
         quantize_bits = clip_normal_range_exponent<UnderflowMode::NEAREST_AWAY>(
-            target, quantize_bits, p.saturation_mode, p.min_num, p.half_num, p.max_num);
+            target, quantize_bits, p.saturation_rule, p.min_num, p.half_num, p.max_num);
         quantized = reinterpret_cast<const MPTORCH_THREAD T &>(quantize_bits);
     }
 
@@ -439,7 +439,7 @@ CUDA_HOST_DEVICE_INLINE T cast_binaryK_odd(T origin_float, bool is_signed, Subno
     }
     else if (target_exp == F::INF_EXP)
     {
-        quantize_bits = saturate_nonfinite(target, p.saturation_mode, p.max_num);
+        quantize_bits = saturate_nonfinite(target, p.saturation_rule, p.max_num);
         quantized = reinterpret_cast<const MPTORCH_THREAD T &>(quantize_bits);
     }
     else
@@ -459,7 +459,7 @@ CUDA_HOST_DEVICE_INLINE T cast_binaryK_odd(T origin_float, bool is_signed, Subno
                 quantize_bits += (word_t(1) << F::MAN_BITS);
         }
         quantize_bits = clip_normal_range_exponent<UnderflowMode::AWAY>(
-            target, quantize_bits, p.saturation_mode, p.min_num, p.half_num, p.max_num);
+            target, quantize_bits, p.saturation_rule, p.min_num, p.half_num, p.max_num);
         quantized = reinterpret_cast<const MPTORCH_THREAD T &>(quantize_bits);
     }
 
@@ -492,7 +492,7 @@ CUDA_HOST_DEVICE_INLINE T cast_absolute_up(T origin_float, SubnormalsMode subnor
     }
     else if (target_exp == F::INF_EXP)
     {
-        quantize_bits = saturate_nonfinite(target, p.saturation_mode, p.max_num);
+        quantize_bits = saturate_nonfinite(target, p.saturation_rule, p.max_num);
         quantized = reinterpret_cast<const MPTORCH_THREAD T &>(quantize_bits);
     }
     else
@@ -502,7 +502,7 @@ CUDA_HOST_DEVICE_INLINE T cast_absolute_up(T origin_float, SubnormalsMode subnor
         // signed form would only put back a sign bit that is always clear
         // (see clip_normal_range_exponent)
         quantize_bits = clip_normal_range_magnitude<UnderflowMode::AWAY>(
-            target, quantize_bits, p.saturation_mode, p.min_num, p.half_num, p.max_num);
+            target, quantize_bits, p.saturation_rule, p.min_num, p.half_num, p.max_num);
         quantized = reinterpret_cast<const MPTORCH_THREAD T &>(quantize_bits);
     }
 
@@ -532,7 +532,7 @@ CUDA_HOST_DEVICE_INLINE T cast_absolute_down(T origin_float, SubnormalsMode subn
     }
     else if (target_exp == F::INF_EXP)
     {
-        quantize_bits = saturate_nonfinite(target, p.saturation_mode, p.max_num);
+        quantize_bits = saturate_nonfinite(target, p.saturation_rule, p.max_num);
         quantized = reinterpret_cast<const MPTORCH_THREAD T &>(quantize_bits);
     }
     else
@@ -702,7 +702,7 @@ CUDA_HOST_DEVICE_INLINE T sr_binaryK_outside(T origin_float, typename FloatTrait
     }
     if (target_exp == F::INF_EXP)
     {
-        const word_t quantize_bits = saturate_nonfinite(target, p.saturation_mode, p.max_num);
+        const word_t quantize_bits = saturate_nonfinite(target, p.saturation_rule, p.max_num);
         return reinterpret_cast<const MPTORCH_THREAD T &>(quantize_bits);
     }
     // below the floor min_num (the only input left outside the normal
@@ -759,7 +759,7 @@ CUDA_HOST_DEVICE_INLINE T cast_binaryK_stochastic(T origin_float, typename Float
         }
     }
 #endif
-    quantize_bits = clip_normal_range_exponent<UnderflowMode::NONE>(target, quantize_bits, p.saturation_mode,
+    quantize_bits = clip_normal_range_exponent<UnderflowMode::NONE>(target, quantize_bits, p.saturation_rule,
                                                                     word_t(0), word_t(0), p.max_num);
     return reinterpret_cast<const MPTORCH_THREAD T &>(quantize_bits);
 }

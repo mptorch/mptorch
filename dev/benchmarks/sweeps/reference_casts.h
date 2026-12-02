@@ -133,6 +133,17 @@ CUDA_HOST_DEVICE_INLINE T reference_zero(T value)
     return (value == T(0)) ? T(0) : value;
 }
 
+// -value, on the word. A float negation of a NaN may rewrite its bits on a GPU
+// (PTX's neg.f32 / neg.f64 promise nothing about them), and a cast now makes
+// NaNs of its own (SatNone in the finite domain), with the sign of the value
+// they stand for.
+template <class T>
+CUDA_HOST_DEVICE_INLINE T ref_negate(T value)
+{
+    using R = Ref<T>;
+    return R::value(R::bits(value) ^ R::SIGN);
+}
+
 // ---------------------------------------------------------------------------
 // Bitwise rounding to man_bits significand bits, on the carrier's word.
 //
@@ -452,6 +463,15 @@ CUDA_HOST_DEVICE_INLINE bool ref_sat_finite(RefSaturation saturation_mode)
     return saturation_mode.mode == SaturationMode::SAT_FINITE;
 }
 
+// The modes that do not return an infinite input unchanged: SatFinite clamps
+// it, and SatNone in the finite domain makes it NaN (interim report v4.1's
+// omega-Saturate).
+CUDA_HOST_DEVICE_INLINE bool ref_replaces_inf(RefSaturation saturation_mode)
+{
+    return saturation_mode.mode == SaturationMode::SAT_FINITE ||
+           (saturation_mode.mode == SaturationMode::SAT_NONE && saturation_mode.domain == Domain::FINITE);
+}
+
 // clips the exponent of a floating point format without subnormal values (binaryK version)
 //
 // The top of the range is IEEE P3109's (arXiv:2606.04028), derived from its
@@ -482,8 +502,14 @@ CUDA_HOST_DEVICE_INLINE typename Ref<T>::word_t ref_clip_normal(typename Ref<T>:
     bool nonfinite_input = R::field(old_num) == R::ALL_ONES;
     if (nonfinite_input && quantized_num > R::INF)
         return sign | quantized_num; // NaN
-    if (nonfinite_input && !ref_sat_finite(saturation_mode))
-        return sign | quantized_num; // an infinite input stays infinite outside SatFinite
+    if (nonfinite_input && !ref_replaces_inf(saturation_mode))
+        return sign | quantized_num; // an infinite input stays infinite (extended SatNone, SatPropagate)
+    // the default quiet NaN, which the finite domain's SatNone gives in place of
+    // an infinity, with the infinity's sign
+    const word_t quiet_nan = R::INF | (R::ONE << (R::MAN - 1));
+    if (nonfinite_input && saturation_mode.mode == SaturationMode::SAT_NONE &&
+        saturation_mode.domain == Domain::FINITE)
+        return sign | quiet_nan;
 
     uint64_t reserved = (saturation_mode.domain == Domain::EXTENDED ? 1 : 0) + (nan_code ? 1 : 0);
     uint64_t code = ((uint64_t)1 << (exp_bits + man_bits)) - 1 - reserved;
@@ -534,10 +560,11 @@ CUDA_HOST_DEVICE_INLINE typename Ref<T>::word_t ref_clip_normal(typename Ref<T>:
     // and ZERO is toward zero (RZ, RD above zero, RU below it): such a value
     // takes the largest finite value in every mode, SatNone included, as the
     // interim report v4.1's omega-Saturate says (section 4.7.5). Every other
-    // rounding overflows to infinity under SatNone.
+    // rounding overflows to infinity in the extended domain, or quiet NaN in
+    // the finite domain, under SatNone.
     if (quantized_num > max_num)
         quantized_num = (saturation_mode.mode == SaturationMode::SAT_NONE && U != UnderflowMode::ZERO)
-                            ? word_t(R::INF)
+                            ? (saturation_mode.domain == Domain::FINITE ? quiet_nan : word_t(R::INF))
                             : max_num;
     // handle underflow: the two candidates are zero and the format's smallest
     // value, and the mode picks between them as it does one region lower,
@@ -603,7 +630,7 @@ CUDA_HOST_DEVICE_INLINE T cast_binaryK_nearest_even(T origin_float, int man_bits
     {
         // an infinity is an overflow under SAT_FINITE: the clip's overflow arm
         // saturates it to max_num like any other out-of-range exponent
-        if (ref_sat_finite(saturation_mode) && (target & R::MAN_MASK) == 0)
+        if (ref_replaces_inf(saturation_mode) && (target & R::MAN_MASK) == 0)
         {
             quantize_bits = ref_clip_normal<UnderflowMode::NEAREST_EVEN, T>(target, target, exp_bits, man_bits, bias,
                                                                            saturation_mode, !is_signed);
@@ -657,7 +684,7 @@ CUDA_HOST_DEVICE_INLINE T cast_binaryK_nearest_away(T origin_float, int man_bits
     {
         // an infinity is an overflow under SAT_FINITE: the clip's overflow arm
         // saturates it to max_num like any other out-of-range exponent
-        if (ref_sat_finite(saturation_mode) && (target & R::MAN_MASK) == 0)
+        if (ref_replaces_inf(saturation_mode) && (target & R::MAN_MASK) == 0)
         {
             quantize_bits = ref_clip_normal<UnderflowMode::NEAREST_AWAY, T>(target, target, exp_bits, man_bits, bias,
                                                                            saturation_mode, !is_signed);
@@ -724,7 +751,7 @@ CUDA_HOST_DEVICE_INLINE T cast_binaryK_odd(T origin_float, int man_bits, int exp
     {
         // an infinity is an overflow under SAT_FINITE: the clip's overflow arm
         // saturates it to max_num like any other out-of-range exponent
-        if (ref_sat_finite(saturation_mode) && (target & R::MAN_MASK) == 0)
+        if (ref_replaces_inf(saturation_mode) && (target & R::MAN_MASK) == 0)
         {
             quantize_bits = ref_clip_normal<UnderflowMode::AWAY, T>(target, target, exp_bits, man_bits, bias,
                                                                    saturation_mode, !is_signed);
@@ -788,7 +815,7 @@ CUDA_HOST_DEVICE_INLINE T cast_absolute_up(T origin_float, int man_bits, int exp
     {
         // an infinity is an overflow under SAT_FINITE: the clip's overflow arm
         // saturates it to max_num like any other out-of-range exponent
-        if (ref_sat_finite(saturation_mode) && (target & R::MAN_MASK) == 0)
+        if (ref_replaces_inf(saturation_mode) && (target & R::MAN_MASK) == 0)
         {
             quantize_bits = ref_clip_normal<UnderflowMode::AWAY, T>(target, target, exp_bits, man_bits, bias,
                                                                    saturation_mode, !is_signed);
@@ -838,7 +865,7 @@ CUDA_HOST_DEVICE_INLINE T cast_absolute_down(T origin_float, int man_bits, int e
     {
         // an infinity is an overflow under SAT_FINITE: the clip's overflow arm
         // saturates it to max_num like any other out-of-range exponent
-        if (ref_sat_finite(saturation_mode) && (target & R::MAN_MASK) == 0)
+        if (ref_replaces_inf(saturation_mode) && (target & R::MAN_MASK) == 0)
         {
             quantize_bits = ref_clip_normal<UnderflowMode::ZERO, T>(target, target, exp_bits, man_bits, bias,
                                                                    saturation_mode, !is_signed);
@@ -886,7 +913,7 @@ CUDA_HOST_DEVICE_INLINE T cast_binaryK_up(T origin_float, int man_bits, int exp_
             cast_absolute_up(origin_float, man_bits, exp_bits, bias, is_signed, saturation_mode, subnormals));
     else
         return reference_zero(
-            -cast_absolute_down(-origin_float, man_bits, exp_bits, bias, is_signed, saturation_mode, subnormals));
+            ref_negate(cast_absolute_down(-origin_float, man_bits, exp_bits, bias, is_signed, saturation_mode, subnormals)));
 }
 
 template <class T>
@@ -906,7 +933,7 @@ CUDA_HOST_DEVICE_INLINE T cast_binaryK_down(T origin_float, int man_bits, int ex
             cast_absolute_down(origin_float, man_bits, exp_bits, bias, is_signed, saturation_mode, subnormals));
     else
         return reference_zero(
-            -cast_absolute_up(-origin_float, man_bits, exp_bits, bias, is_signed, saturation_mode, subnormals));
+            ref_negate(cast_absolute_up(-origin_float, man_bits, exp_bits, bias, is_signed, saturation_mode, subnormals)));
 }
 
 template <class T>
@@ -961,7 +988,7 @@ CUDA_HOST_DEVICE_INLINE T cast_binaryK_stochastic(T origin_float, typename Ref<T
     {
         // an infinity is an overflow under SAT_FINITE: the clip's overflow arm
         // saturates it to max_num like any other out-of-range exponent
-        if (ref_sat_finite(saturation_mode) && (target & R::MAN_MASK) == 0)
+        if (ref_replaces_inf(saturation_mode) && (target & R::MAN_MASK) == 0)
             return R::value(ref_clip_normal<UnderflowMode::NONE, T>(target, target, exp_bits, man_bits, bias,
                                                                     saturation_mode, !is_signed));
         return origin_float;
@@ -1048,7 +1075,7 @@ CUDA_HOST_DEVICE_INLINE T cast_superfp_nearest_even(T origin_float, int man_bits
     {
         // an infinity is an overflow under SAT_FINITE: the clip's overflow arm
         // saturates it to max_num like any other out-of-range exponent
-        if (ref_sat_finite(saturation_mode) && (target & R::MAN_MASK) == 0)
+        if (ref_replaces_inf(saturation_mode) && (target & R::MAN_MASK) == 0)
         {
             quantize_bits = ref_clip_normal<UnderflowMode::NEAREST_EVEN, T>(target, target, exp_bits, man_bits, bias,
                                                                            saturation_mode, !is_signed);
@@ -1114,7 +1141,7 @@ CUDA_HOST_DEVICE_INLINE T cast_superfp_nearest_away(T origin_float, int man_bits
     {
         // an infinity is an overflow under SAT_FINITE: the clip's overflow arm
         // saturates it to max_num like any other out-of-range exponent
-        if (ref_sat_finite(saturation_mode) && (target & R::MAN_MASK) == 0)
+        if (ref_replaces_inf(saturation_mode) && (target & R::MAN_MASK) == 0)
         {
             quantize_bits = ref_clip_normal<UnderflowMode::NEAREST_AWAY, T>(target, target, exp_bits, man_bits, bias,
                                                                            saturation_mode, !is_signed);
@@ -1176,7 +1203,7 @@ CUDA_HOST_DEVICE_INLINE T cast_superfp_odd(T origin_float, int man_bits, int exp
     {
         // an infinity is an overflow under SAT_FINITE: the clip's overflow arm
         // saturates it to max_num like any other out-of-range exponent
-        if (ref_sat_finite(saturation_mode) && (target & R::MAN_MASK) == 0)
+        if (ref_replaces_inf(saturation_mode) && (target & R::MAN_MASK) == 0)
         {
             quantize_bits = ref_clip_normal<UnderflowMode::AWAY, T>(target, target, exp_bits, man_bits, bias,
                                                                    saturation_mode, !is_signed);
@@ -1277,7 +1304,7 @@ CUDA_HOST_DEVICE_INLINE T cast_superfp_absolute_up(T origin_float, int man_bits,
     {
         // an infinity is an overflow under SAT_FINITE: the clip's overflow arm
         // saturates it to max_num like any other out-of-range exponent
-        if (ref_sat_finite(saturation_mode) && (target & R::MAN_MASK) == 0)
+        if (ref_replaces_inf(saturation_mode) && (target & R::MAN_MASK) == 0)
         {
             quantize_bits = ref_clip_normal<UnderflowMode::AWAY, T>(target, target, exp_bits, man_bits, bias,
                                                                    saturation_mode, nan_code);
@@ -1338,7 +1365,7 @@ CUDA_HOST_DEVICE_INLINE T cast_superfp_absolute_down(T origin_float, int man_bit
     {
         // an infinity is an overflow under SAT_FINITE: the clip's overflow arm
         // saturates it to max_num like any other out-of-range exponent
-        if (ref_sat_finite(saturation_mode) && (target & R::MAN_MASK) == 0)
+        if (ref_replaces_inf(saturation_mode) && (target & R::MAN_MASK) == 0)
         {
             quantize_bits = ref_clip_normal<UnderflowMode::ZERO, T>(target, target, exp_bits, man_bits, bias,
                                                                    saturation_mode, nan_code);
@@ -1389,7 +1416,7 @@ CUDA_HOST_DEVICE_INLINE T cast_superfp_up(T origin_float, int man_bits, int exp_
     typename R::word_t target = R::bits(origin_float);
     if (R::field(target) == R::ALL_ONES)
     {
-        if (ref_sat_finite(saturation_mode) && (target & R::MAN_MASK) == 0)
+        if (ref_replaces_inf(saturation_mode) && (target & R::MAN_MASK) == 0)
             return R::value(ref_clip_normal<UnderflowMode::ZERO, T>(target, target, exp_bits, man_bits, bias,
                                                                    saturation_mode, !is_signed));
         return origin_float;
@@ -1401,8 +1428,8 @@ CUDA_HOST_DEVICE_INLINE T cast_superfp_up(T origin_float, int man_bits, int exp_
                                      !is_signed));
     else
         return reference_zero(
-            -cast_superfp_absolute_down(-origin_float, man_bits, exp_bits, normal_binades, bias, saturation_mode,
-                                        !is_signed));
+            ref_negate(cast_superfp_absolute_down(-origin_float, man_bits, exp_bits, normal_binades, bias, saturation_mode,
+                                        !is_signed)));
 }
 
 template <class T>
@@ -1418,7 +1445,7 @@ CUDA_HOST_DEVICE_INLINE T cast_superfp_down(T origin_float, int man_bits, int ex
     typename R::word_t target = R::bits(origin_float);
     if (R::field(target) == R::ALL_ONES)
     {
-        if (ref_sat_finite(saturation_mode) && (target & R::MAN_MASK) == 0)
+        if (ref_replaces_inf(saturation_mode) && (target & R::MAN_MASK) == 0)
             return R::value(ref_clip_normal<UnderflowMode::ZERO, T>(target, target, exp_bits, man_bits, bias,
                                                                    saturation_mode, !is_signed));
         return origin_float;
@@ -1430,8 +1457,8 @@ CUDA_HOST_DEVICE_INLINE T cast_superfp_down(T origin_float, int man_bits, int ex
                                        !is_signed));
     else
         return reference_zero(
-            -cast_superfp_absolute_up(-origin_float, man_bits, exp_bits, normal_binades, bias, saturation_mode,
-                                      !is_signed));
+            ref_negate(cast_superfp_absolute_up(-origin_float, man_bits, exp_bits, normal_binades, bias, saturation_mode,
+                                      !is_signed)));
 }
 
 template <class T>
@@ -1474,7 +1501,7 @@ CUDA_HOST_DEVICE_INLINE T cast_superfp_stochastic(T origin_float, typename Ref<T
     {
         // an infinity is an overflow under SAT_FINITE: the clip's overflow arm
         // saturates it to max_num like any other out-of-range exponent
-        if (ref_sat_finite(saturation_mode) && (target & R::MAN_MASK) == 0)
+        if (ref_replaces_inf(saturation_mode) && (target & R::MAN_MASK) == 0)
             return R::value(ref_clip_normal<UnderflowMode::NONE, T>(target, target, exp_bits, man_bits, bias,
                                                                     saturation_mode, !is_signed));
         return origin_float;

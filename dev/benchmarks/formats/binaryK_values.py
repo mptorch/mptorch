@@ -66,12 +66,10 @@ def resolve_saturation(saturation: str, domain: str | None) -> tuple[str, str]:
     """The (saturation mode, domain) pair a format stores, by name: a ``None``
     domain is the mode's default (finite for SAT_FINITE, extended otherwise),
     and SAT_PROPAGATE in the finite domain is SAT_FINITE, which P3109 makes it
-    there. SAT_NONE in the finite domain is not implemented."""
+    there."""
     if domain is None:
         return saturation, "finite" if saturation == "SAT_FINITE" else "extended"
-    if domain == "finite":
-        if saturation == "SAT_NONE":
-            raise ValueError("SAT_NONE in the finite domain is not implemented")
+    if domain == "finite" and saturation == "SAT_PROPAGATE":
         return "SAT_FINITE", domain
     return saturation, domain
 

@@ -295,6 +295,7 @@ int main(int argc, char **argv)
       {3, 4, 7, SaturationMode::SAT_NONE, "e4m3-like, SAT_NONE"},
       {3, 4, 8, SaturationMode::SAT_FINITE, "binary8p4, SAT_FINITE"},
       {10, 5, 16, SaturationMode::SAT_FINITE, "binary16p11, SAT_FINITE, extended domain", Domain::EXTENDED},
+      {3, 4, 8, SaturationMode::SAT_NONE, "binary8p4, SAT_NONE, finite domain", Domain::FINITE},
       {2, 5, 16, SaturationMode::SAT_NONE, "binary8p3 (e5m2-like)"},
       {7, 8, 127, SaturationMode::SAT_NONE, "bf16-like, bias 127"},
       {22, 7, 63, SaturationMode::SAT_FINITE, "P = 23, 7 exponent bits"},

@@ -65,7 +65,7 @@ CUDA_HOST_DEVICE_INLINE uint32_t mix(uint32_t v)
 constexpr int PER_THREAD = 16;
 
 __global__ void exhaustive_bk(int man, int expb, int bias, int rbits, bool is_signed,
-                              SaturationMode sat, SubnormalsMode subm,
+                              RefSaturation sat, SubnormalsMode subm,
                               BinaryKParams pfast, BinaryKParams pslow, Counts *c)
 {
     uint64_t base = ((uint64_t)blockIdx.x * blockDim.x + threadIdx.x) * PER_THREAD;
@@ -94,7 +94,7 @@ __global__ void exhaustive_bk(int man, int expb, int bias, int rbits, bool is_si
 }
 
 __global__ void exhaustive_sfp(int man, int expb, int nb, int bias, int rbits, bool is_signed,
-                               SaturationMode sat, SuperfpParams pfast, SuperfpParams pslow, Counts *c)
+                               RefSaturation sat, SuperfpParams pfast, SuperfpParams pslow, Counts *c)
 {
     uint64_t base = ((uint64_t)blockIdx.x * blockDim.x + threadIdx.x) * PER_THREAD;
     unsigned long long nfi = 0, nfo = 0, nio = 0;
@@ -119,7 +119,7 @@ __global__ void exhaustive_sfp(int man, int expb, int nb, int bias, int rbits, b
     if (nio) atomicAdd(&c->int_vs_orig, nio);
 }
 
-static void run_exhaustive_bk(int man, int expb, int bias, int rbits, bool sgn, SaturationMode sat,
+static void run_exhaustive_bk(int man, int expb, int bias, int rbits, bool sgn, RefSaturation sat,
                               SubnormalsMode subm, const BinaryKParams &pfast, const BinaryKParams &pslow,
                               Counts *h)
 {
@@ -131,7 +131,7 @@ static void run_exhaustive_bk(int man, int expb, int bias, int rbits, bool sgn, 
     CHECK(cudaMemcpy(h, dc, sizeof(Counts), cudaMemcpyDeviceToHost));
 }
 
-static void run_exhaustive_sfp(int man, int expb, int nb, int bias, int rbits, bool sgn, SaturationMode sat,
+static void run_exhaustive_sfp(int man, int expb, int nb, int bias, int rbits, bool sgn, RefSaturation sat,
                                const SuperfpParams &pfast, const SuperfpParams &pslow, Counts *h)
 {
     static Counts *dc = nullptr;
@@ -146,7 +146,7 @@ static void run_exhaustive_sfp(int man, int expb, int nb, int bias, int rbits, b
 // input, across OpenMP threads instead of CUDA blocks. `first_bad` is the
 // smallest mismatching pattern rather than an arbitrary one, since a reduction
 // has no "first"; `first_r` is the draw that goes with it.
-static void run_exhaustive_bk(int man, int expb, int bias, int rbits, bool sgn, SaturationMode sat,
+static void run_exhaustive_bk(int man, int expb, int bias, int rbits, bool sgn, RefSaturation sat,
                               SubnormalsMode subm, const BinaryKParams &pfast, const BinaryKParams &pslow,
                               Counts *h)
 {
@@ -174,7 +174,7 @@ static void run_exhaustive_bk(int man, int expb, int bias, int rbits, bool sgn, 
     h->first_r = nfi ? (uint32_t)(first & 0x00FFFFFFu) : 0;
 }
 
-static void run_exhaustive_sfp(int man, int expb, int nb, int bias, int rbits, bool sgn, SaturationMode sat,
+static void run_exhaustive_sfp(int man, int expb, int nb, int bias, int rbits, bool sgn, RefSaturation sat,
                                const SuperfpParams &pfast, const SuperfpParams &pslow, Counts *h)
 {
     unsigned long long nfi = 0, nfo = 0, nio = 0;
@@ -202,10 +202,11 @@ static void run_exhaustive_sfp(int man, int expb, int nb, int bias, int rbits, b
 }
 #endif
 
-static const char *satname(SaturationMode s)
+static const char *satname(RefSaturation s)
 {
-    return s == SaturationMode::SAT_NONE ? "SAT_NONE"
-         : (s == SaturationMode::SAT_FINITE ? "SAT_FINITE" : "SAT_PROPAGATE");
+    return s.mode == SaturationMode::SAT_NONE
+               ? (s.domain == Domain::FINITE ? "SAT_NONE,fin" : "SAT_NONE")
+               : (s.mode == SaturationMode::SAT_FINITE ? "SAT_FINITE" : "SAT_PROPAGATE");
 }
 
 static bool report(const char *tag, Counts &h, bool verbose)
@@ -221,11 +222,11 @@ static bool report(const char *tag, Counts &h, bool verbose)
     return ok;
 }
 
-static int run_bk(int man, int expb, int bias, int rbits, bool sgn, SaturationMode sat,
+static int run_bk(int man, int expb, int bias, int rbits, bool sgn, RefSaturation sat,
                   SubnormalsMode subm, bool verbose)
 {
     bool ext = (subm == SubnormalsMode::EXTENDED_NORMALS);
-    BinaryKParams pfast = make_binaryK_params(man, expb, bias, sgn, sat, default_domain(sat), ext);
+    BinaryKParams pfast = make_binaryK_params(man, expb, bias, sgn, sat.mode, sat.domain, ext);
     BinaryKParams pslow = pfast; pslow.fast_rne = false;
     if (!pfast.fast_rne || subm != SubnormalsMode::SUBNORMALS)
         return -1; // same gate the RNE fast path uses
@@ -237,10 +238,10 @@ static int run_bk(int man, int expb, int bias, int rbits, bool sgn, SaturationMo
     return report(tag, h, verbose) ? 1 : 0;
 }
 
-static int run_sfp(int man, int expb, int nb, int bias, int rbits, bool sgn, SaturationMode sat,
+static int run_sfp(int man, int expb, int nb, int bias, int rbits, bool sgn, RefSaturation sat,
                    bool verbose)
 {
-    SuperfpParams pfast = make_superfp_params(man, expb, nb, bias, sgn, sat, default_domain(sat));
+    SuperfpParams pfast = make_superfp_params(man, expb, nb, bias, sgn, sat.mode, sat.domain);
     SuperfpParams pslow = pfast; pslow.fast_rne = false;
     if (!pfast.fast_rne)
         return -1;
@@ -273,15 +274,17 @@ static void spot()
     int checked = 0, gated = 0, failed = 0;
     auto keep = [&](int r) { if (r < 0) ++gated; else { ++checked; if (!r) ++failed; } };
     printf("spot set -- 2^32 inputs x 4 draws per configuration, three-way\n");
+    const RefSaturation Z{SaturationMode::SAT_NONE, Domain::FINITE};
     for (int man : {1, 3, 10})
         for (const EB &eb : {EB{4, 7}, EB{8, 127}})
         {
-            for (SaturationMode sat : {SaturationMode::SAT_NONE, SaturationMode::SAT_FINITE})
+            for (RefSaturation sat : {RefSaturation(SaturationMode::SAT_NONE), RefSaturation(SaturationMode::SAT_FINITE), Z})
                 keep(run_bk(man, eb.exp_bits, eb.bias, 23, true, sat, SubnormalsMode::SUBNORMALS, false));
             // nb=1 leaves ordinary operands supernormal, nb=8 makes them normal
             // -- the normal arm is the only one this change touches.
             for (int nb : {1, 8})
-                keep(run_sfp(man, eb.exp_bits, nb, eb.bias, 23, true, SaturationMode::SAT_NONE, false));
+                for (RefSaturation sat : {RefSaturation(SaturationMode::SAT_NONE), Z})
+                    keep(run_sfp(man, eb.exp_bits, nb, eb.bias, 23, true, sat, false));
         }
     // the narrow end of rand_bits, and the unsigned early return
     keep(run_bk(3, 4, 7, 1, true, SaturationMode::SAT_NONE, SubnormalsMode::SUBNORMALS, false));

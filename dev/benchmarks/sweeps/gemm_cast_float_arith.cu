@@ -66,7 +66,7 @@ CUDA_HOST_DEVICE_INLINE uint32_t bits_of(float f) { return FLOAT_TO_BITS(&f); }
 constexpr int PER_THREAD = 64;
 
 __global__ void exhaustive(int man, int expb, int bias, bool is_signed,
-                           SaturationMode sat, SubnormalsMode subm,
+                           RefSaturation sat, SubnormalsMode subm,
                            BinaryKParams pfast, BinaryKParams pslow, Counts *c)
 {
     uint64_t base = ((uint64_t)blockIdx.x * blockDim.x + threadIdx.x) * PER_THREAD;
@@ -88,7 +88,7 @@ __global__ void exhaustive(int man, int expb, int bias, bool is_signed,
     if (nio) atomicAdd(&c->int_vs_orig, nio);
 }
 
-static void run_exhaustive(int man, int expb, int bias, bool is_signed, SaturationMode sat,
+static void run_exhaustive(int man, int expb, int bias, bool is_signed, RefSaturation sat,
                            SubnormalsMode subm, const BinaryKParams &pfast, const BinaryKParams &pslow,
                            Counts *h)
 {
@@ -104,7 +104,7 @@ static void run_exhaustive(int man, int expb, int bias, bool is_signed, Saturati
 // OpenMP threads by their high half-word. `first_bad` is the numerically
 // smallest mismatching pattern rather than an arbitrary one -- a reduction has
 // no "first" -- which is if anything the more useful of the two to be handed.
-static void run_exhaustive(int man, int expb, int bias, bool is_signed, SaturationMode sat,
+static void run_exhaustive(int man, int expb, int bias, bool is_signed, RefSaturation sat,
                            SubnormalsMode subm, const BinaryKParams &pfast, const BinaryKParams &pslow,
                            Counts *h)
 {
@@ -130,11 +130,11 @@ static void run_exhaustive(int man, int expb, int bias, bool is_signed, Saturati
 }
 #endif
 
-static int run_case(int man, int expb, int bias, bool is_signed, SaturationMode sat, SubnormalsMode subm,
+static int run_case(int man, int expb, int bias, bool is_signed, RefSaturation sat, SubnormalsMode subm,
                     bool verbose)
 {
     bool ext = (subm == SubnormalsMode::EXTENDED_NORMALS);
-    BinaryKParams pfast = make_binaryK_params(man, expb, bias, is_signed, sat, default_domain(sat), ext);
+    BinaryKParams pfast = make_binaryK_params(man, expb, bias, is_signed, sat.mode, sat.domain, ext);
     BinaryKParams pslow = pfast;
     pslow.fast_rne = false;
     if (!pfast.fast_rne)
@@ -146,9 +146,12 @@ static int run_case(int man, int expb, int bias, bool is_signed, SaturationMode 
     if (!ok || verbose)
     {
         float xv = *reinterpret_cast<float *>(&h.first_bad);
+        const char *sname = sat.mode == SaturationMode::SAT_NONE
+                                ? (sat.domain == Domain::FINITE ? "SAT_NONE,fin" : "SAT_NONE")
+                                : (sat.mode == SaturationMode::SAT_FINITE ? "SAT_FINITE" : "SAT_PROPAGATE");
         printf("  man=%2d exp=%d bias=%4d %s %-13s %-16s  fast!=int %llu  fast!=orig %llu  int!=orig %llu",
                man, expb, bias, is_signed ? "signed  " : "unsigned",
-               sat == SaturationMode::SAT_NONE ? "SAT_NONE" : (sat == SaturationMode::SAT_FINITE ? "SAT_FINITE" : "SAT_PROPAGATE"),
+               sname,
                subm == SubnormalsMode::SUBNORMALS ? "SUBNORMALS" : (subm == SubnormalsMode::NORMALS ? "NORMALS" : "EXTENDED_NORMALS"),
                h.fast_vs_int, h.fast_vs_orig, h.int_vs_orig);
         if (!ok) printf("   e.g. 0x%08x = %g", h.first_bad, xv);
@@ -179,18 +182,19 @@ static std::vector<EB> eb_grid()
 static void spot()
 {
     int checked = 0, gated = 0, failed = 0;
-    auto one = [&](int man, int expb, int bias, bool sgn, SaturationMode sat, SubnormalsMode sm) {
+    auto one = [&](int man, int expb, int bias, bool sgn, RefSaturation sat, SubnormalsMode sm) {
         int r = run_case(man, expb, bias, sgn, sat, sm, false);
         if (r < 0) ++gated;
         else { ++checked; if (r == 0) ++failed; }
     };
     printf("spot set -- 2^32 inputs per configuration, three-way\n");
     // man_bits 0 (no mantissa: the round-up-always formula) through 22, over
-    // the three conventional widths and both saturation modes the gate admits.
+    // the three conventional widths and every saturation mode the gate admits.
+    const RefSaturation Z{SaturationMode::SAT_NONE, Domain::FINITE};
     for (int man : {0, 1, 3, 10, 22})
         for (const EB &eb : {EB{4, 7}, EB{5, 15}, EB{8, 127}})
-            for (SaturationMode sat : {SaturationMode::SAT_NONE, SaturationMode::SAT_FINITE,
-                                       SaturationMode::SAT_PROPAGATE})
+            for (RefSaturation sat : {RefSaturation(SaturationMode::SAT_NONE), RefSaturation(SaturationMode::SAT_FINITE),
+                                      Z, RefSaturation(SaturationMode::SAT_PROPAGATE)})
                 one(man, eb.exp_bits, eb.bias, true, sat, SubnormalsMode::SUBNORMALS);
     // the two axes that steer past the fast path rather than through it: an
     // unsigned format's early return, and the subnormals modes the gate excludes

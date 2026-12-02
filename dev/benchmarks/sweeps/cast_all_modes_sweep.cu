@@ -661,6 +661,7 @@ static void host_list()
     const SaturationMode O = SaturationMode::SAT_NONE, F = SaturationMode::SAT_FINITE,
                          P = SaturationMode::SAT_PROPAGATE;
     const RefSaturation X{SaturationMode::SAT_FINITE, Domain::EXTENDED}; // SatFinite, extended domain
+    const RefSaturation Z{SaturationMode::SAT_NONE, Domain::FINITE};     // SatNone, finite domain
     const SubnormalsMode S = SubnormalsMode::SUBNORMALS, N = SubnormalsMode::NORMALS,
                          E = SubnormalsMode::EXTENDED_NORMALS;
     printf("binaryK -- 2^32 inputs x 9 rounding modes per configuration\n");
@@ -678,6 +679,11 @@ static void host_list()
     run_case(Cfg{true, 3, 4, 7, 1, true, X, S, 8});
     run_case(Cfg{true, 3, 4, 7, 1, true, X, N, 8});
     run_case(Cfg{true, 3, 4, 7, 1, false, X, E, 8});
+    // SatNone in the finite domain, the same three arms: NaN where extended
+    // SatNone gives an infinity.
+    run_case(Cfg{true, 3, 4, 7, 1, true, Z, S, 8});
+    run_case(Cfg{true, 3, 4, 7, 1, true, Z, N, 8});
+    run_case(Cfg{true, 3, 4, 7, 1, false, Z, E, 8});
     printf("  %d configurations, %d with a mismatch or a -0.0\n", checked, failures);
     int before = checked, before_bad = failures;
     printf("superfp -- 2^32 inputs x 9 rounding modes per configuration\n");
@@ -687,6 +693,7 @@ static void host_list()
     run_case(Cfg{false, 0, 4, 7, 1, true, P, S, 8});
     run_case(Cfg{false, 2, 4, 7, 16, true, O, S, 8});
     run_case(Cfg{false, 3, 4, 7, 1, true, X, S, 8});
+    run_case(Cfg{false, 3, 4, 7, 1, true, Z, S, 8});
     printf("  %d configurations, %d with a mismatch or a -0.0\n", checked - before,
            failures - before_bad);
     fx_host_list();
@@ -1247,6 +1254,7 @@ static void short_list()
     const SaturationMode O = SaturationMode::SAT_NONE, F = SaturationMode::SAT_FINITE,
                          P = SaturationMode::SAT_PROPAGATE;
     const RefSaturation X{SaturationMode::SAT_FINITE, Domain::EXTENDED}; // SatFinite, extended domain
+    const RefSaturation Z{SaturationMode::SAT_NONE, Domain::FINITE};     // SatNone, finite domain
     const SubnormalsMode S = SubnormalsMode::SUBNORMALS, N = SubnormalsMode::NORMALS,
                          E = SubnormalsMode::EXTENDED_NORMALS;
     auto bk = [](int man, int e, int bias, bool sgn, RefSaturation sat, SubnormalsMode sub) {
@@ -1262,6 +1270,12 @@ static void short_list()
     bk(3, 4, 8, true, X, N);
     bk(2, 5, 16, false, X, E);
     sf(3, 4, 1, 7, true, X);
+    // SatNone in the finite domain: the same four arms (NaN on overflow away
+    // from zero and on infinite inputs).
+    bk(3, 4, 8, true, Z, S);
+    bk(3, 4, 8, true, Z, N);
+    bk(2, 5, 16, false, Z, E);
+    sf(3, 4, 1, 7, true, Z);
     // the middle: P3109's Binary8p4, OCP's E4M3 and E5M2 shapes, a 16-bit format
     bk(3, 4, 8, true, O, S);
     bk(3, 4, 7, true, F, S);
@@ -1351,9 +1365,12 @@ static void short_host_list()
     const SaturationMode O = SaturationMode::SAT_NONE, F = SaturationMode::SAT_FINITE,
                          P = SaturationMode::SAT_PROPAGATE;
     const RefSaturation X{SaturationMode::SAT_FINITE, Domain::EXTENDED}; // SatFinite, extended domain
+    const RefSaturation Z{SaturationMode::SAT_NONE, Domain::FINITE};     // SatNone, finite domain
     const SubnormalsMode S = SubnormalsMode::SUBNORMALS;
     printf("short host list -- 2^32 inputs x 9 rounding modes per configuration\n");
     run_case(image_cfg(true, 3, 4, 8, 1, true, X, S));
+    run_case(image_cfg(true, 3, 4, 8, 1, true, Z, S));
+    run_case(image_cfg(true, 3, 4, 8, 1, true, Z, SubnormalsMode::NORMALS));
     run_case(image_cfg(true, 3, 4, 8, 1, true, O, S));
     run_case(image_cfg(true, 0, 7, 127, 1, false, F, SubnormalsMode::EXTENDED_NORMALS));
     run_case(image_cfg(true, 23, 7, 125, 1, true, P, SubnormalsMode::EXTENDED_NORMALS));
@@ -1362,6 +1379,7 @@ static void short_host_list()
     run_case(image_cfg(false, 3, 4, 7, 1, true, O, S));  // an underflow region, floor 2^-111
     run_case(image_cfg(false, 3, 4, 21, 1, true, F, S));  // the floor at 2^-125
     run_case(image_cfg(false, 3, 4, 7, 1, true, X, S));  // SatFinite in the extended domain
+    run_case(image_cfg(false, 3, 4, 7, 1, true, Z, S));  // SatNone in the finite domain
     run_case(image_cfg(false, 3, 4, 7, 15, true, F, S)); // one supernormal binade
     printf("  %d configurations, %d with a mismatch or a -0.0\n", checked, failures);
     fx_host_list();

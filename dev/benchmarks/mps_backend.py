@@ -166,15 +166,20 @@ BINARYK = [
     (12, 8, SaturationMode.SAT_FINITE, SubnormalsMode.SUBNORMALS, True),
     (16, 12, SaturationMode.SAT_NONE, SubnormalsMode.SUBNORMALS, True),
     (8, 4, SaturationMode.SAT_FINITE, SubnormalsMode.SUBNORMALS, True, Domain.EXTENDED),
+    (8, 4, SaturationMode.SAT_NONE, SubnormalsMode.SUBNORMALS, True, Domain.FINITE),
+    (8, 4, SaturationMode.SAT_NONE, SubnormalsMode.SUBNORMALS, False),
+    (8, 4, SaturationMode.SAT_NONE, SubnormalsMode.NORMALS, False, Domain.FINITE),
 ]
 
-# (man_bits, exp_bits, normal_binades, bias, saturation, is_signed); the last
-# has no underflow region at all.
+# (man_bits, exp_bits, normal_binades, bias, saturation, is_signed[, domain]);
+# the last has no underflow region at all.
 SUPERFP = [
     (3, 4, 1, 7, SaturationMode.SAT_NONE, True),
     (2, 5, 2, 15, SaturationMode.SAT_FINITE, True),
     (0, 4, 2, 7, SaturationMode.SAT_NONE, True),
     (4, 3, 1, 3, SaturationMode.SAT_PROPAGATE, False),
+    (3, 4, 1, 7, SaturationMode.SAT_NONE, True, Domain.FINITE),
+    (3, 4, 2, 7, SaturationMode.SAT_NONE, False),
     (9, 3, 1, 3, SaturationMode.SAT_NONE, True),
 ]
 
@@ -209,14 +214,16 @@ def quantizers():
             )  # fmt: skip
             label = f"binaryK K={K} P={P} {sat.name}{dom} {subn.name}{sign} {rm.name}"
             out.append((label, lambda x, K=K, P=P, kw=kw: binaryK_quantize(x, K, P, **kw)))
-    for man, exp, nb, bias, sat, signed in SUPERFP:
+    for man, exp, nb, bias, sat, signed, *rest in SUPERFP:
         sign = "" if signed else " unsigned"
+        domain = rest[0] if rest else None
+        dom = "" if domain is None else f" {domain.name.lower()}"
         for rm in RoundMode:
             kw: dict[str, Any] = dict(
-                prng_bits=10, rounding_mode=rm, saturation_mode=sat, is_signed=signed
+                prng_bits=10, rounding_mode=rm, saturation_mode=sat, is_signed=signed, domain=domain
             )
             fmt = (man, exp, nb, bias)
-            label = f"superfp {man}/{exp}/{nb} bias={bias} {sat.name}{sign} {rm.name}"
+            label = f"superfp {man}/{exp}/{nb} bias={bias} {sat.name}{dom}{sign} {rm.name}"
             out.append((label, lambda x, fmt=fmt, kw=kw: superfp_quantize(x, *fmt, **kw)))
     for wl, fl, signed, symmetric, prng in FIXEDPOINT:
         kind = " unsigned" if not signed else " symmetric" if symmetric else ""

@@ -39,14 +39,12 @@ namespace mptorch
     // the saturation code (modes.h): a SaturationMode, plus 4 for the domain
     // that is not the mode's default
     const int64_t sat_none_finite = saturation_code(SaturationMode::SAT_NONE, Domain::FINITE);
-    TORCH_CHECK(f.saturation_mode != sat_none_finite, op, ": the format's saturation code is ", sat_none_finite,
-                ", SAT_NONE in the finite domain, which P3109 rounds to NaN on overflow and the kernels do not "
-                "implement yet");
     TORCH_CHECK(f.saturation_mode >= 0 && f.saturation_mode <= sat_none_finite &&
                     is_saturation_code(static_cast<int>(f.saturation_mode)),
                 op, ": the format's saturation code is ", shown(f.saturation_mode),
                 ", but a saturation code is 0, 1 or 2 (SAT_FINITE, SAT_PROPAGATE or SAT_NONE in its default "
-                "domain), 4 (SAT_FINITE in the extended domain) or 5 (SAT_PROPAGATE in the finite domain)");
+                "domain), 4 (SAT_FINITE in the extended domain), 5 (SAT_PROPAGATE in the finite domain) or "
+                "6 (SAT_NONE in the finite domain)");
     if (f.family == FormatFamily::BinaryK)
     {
       const int64_t last_subnormals = static_cast<int64_t>(SubnormalsMode::EXTENDED_NORMALS);

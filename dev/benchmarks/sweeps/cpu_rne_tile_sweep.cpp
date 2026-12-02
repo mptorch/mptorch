@@ -390,6 +390,7 @@ int main()
       {3, 4, 8, SaturationMode::SAT_FINITE, "binary8p4, SAT_FINITE"},
       {10, 5, 15, SaturationMode::SAT_NONE, "binary16"},
       {10, 5, 16, SaturationMode::SAT_FINITE, "binary16p11, SAT_FINITE, extended domain", Domain::EXTENDED},
+      {3, 4, 8, SaturationMode::SAT_NONE, "binary8p4, SAT_NONE, finite domain", Domain::FINITE},
       {7, 7, 63, SaturationMode::SAT_NONE, "P = 8, 7 exponent bits"},
       {1, 5, 15, SaturationMode::SAT_NONE, "P = 2"},
       {2, 3, 4, SaturationMode::SAT_NONE, "binary6p3 (overflows on N(0, 1) products)"},

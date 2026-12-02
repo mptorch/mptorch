@@ -45,14 +45,15 @@ TOP = {FIN: 240.0, EXT: 224.0}
 
 
 def test_the_saturation_code_both_ways():
-    """The four pairs the kernels implement are codes 0, 4, 1 and 2, and each
+    """The five pairs the kernels implement are codes 0, 4, 1, 2 and 6, and each
     code decodes to its pair. SatPropagate in the finite domain, which P3109
     makes SatFinite, is stored as SatFinite and so coded 0."""
     codes = [_saturation_code(s, d) for s, d in SATURATIONS]
-    assert codes == [0, 4, 1, 2]
+    assert codes == [0, 4, 1, 2, 6]
     for (s, d), code in zip(SATURATIONS, codes, strict=True):
         assert _saturation_from_code(code) == (s, d)
     assert _resolve_domain(SaturationMode.SAT_PROPAGATE, FIN, "test") == (SAT, FIN)
+    assert _resolve_domain(SaturationMode.SAT_NONE, FIN, "test") == (SaturationMode.SAT_NONE, FIN)
 
 
 @pytest.mark.parametrize("device", available_devices)
@@ -139,15 +140,79 @@ def test_a_palette_shares_one_domain():
         )
 
 
-def test_the_flat_functions_refuse_sat_none_in_the_finite_domain():
-    """SatNone in the finite domain (NaN on overflow) is not implemented, and
-    every flat function says so rather than running another mode."""
-    x = torch.ones(2, 2)
-    with pytest.raises(ValueError, match="SAT_NONE in the finite domain"):
-        binaryK_matmul(x, x, mul_K=8, mul_P=4, saturation_mode=SaturationMode.SAT_NONE, domain=FIN)
-    with pytest.raises(ValueError, match="SAT_NONE in the finite domain"):
-        binaryK_matmul(
-            x, x, mul_K=8, mul_P=4, acc_saturation_mode=SaturationMode.SAT_NONE, acc_domain=FIN
-        )
-    with pytest.raises(ValueError, match="SAT_NONE in the finite domain"):
-        BinaryK(8, 4, subnormals=SubnormalsMode.SUBNORMALS, domain=FIN)
+@pytest.mark.parametrize("device", available_devices)
+def test_sat_none_in_the_finite_domain_across_gemm_roles(device):
+    """SatNone in the finite domain (code 6) keeps the finite domain's largest
+    finite value (240 for Binary8p4, 480 for SuperFP(3, 4, 2, 7)) and turns an
+    overflow away from zero into a signed quiet NaN across every GEMM role."""
+    none = SaturationMode.SAT_NONE
+    one = torch.ones(1, 1, device=device)
+    big = torch.full((1, 1), 1000.0, device=device)
+    neg_big = torch.full((1, 1), -1000.0, device=device)
+    edge = torch.full((1, 1), TOP[FIN], device=device)
+    # 240 is exact in Binary8p4sf, whereas Binary8p4se overflows it to inf
+    out = binaryK_matmul(
+        edge, one, mul_K=8, mul_P=4, acc_K=16, acc_P=11, saturation_mode=none, domain=FIN,
+        acc_saturation_mode=none,
+    )  # fmt: skip
+    assert out.item() == TOP[FIN]
+    # Multiply role overflow -> NaN (subsequent additions in a GEMM tile may
+    # canonicalize a NaN's sign bit on a GPU, so GEMM roles check isnan;
+    # test_binaryk_p3109 and test_binaryk_quantize check the single-cast sign).
+    pos_out = binaryK_matmul(
+        big, one, mul_K=8, mul_P=4, acc_K=16, acc_P=11, saturation_mode=none, domain=FIN,
+        acc_saturation_mode=none,
+    )  # fmt: skip
+    neg_out = binaryK_matmul(
+        neg_big, one, mul_K=8, mul_P=4, acc_K=16, acc_P=11, saturation_mode=none, domain=FIN,
+        acc_saturation_mode=none,
+    )  # fmt: skip
+    assert math.isnan(pos_out.item()) and math.isnan(neg_out.item())
+    # RZ clamps finite overflow to max_finite even under SatNone in finite domain
+    rz_out = binaryK_matmul(
+        big, one, mul_K=8, mul_P=4, acc_K=16, acc_P=11, rounding_mode=RoundMode.RZ,
+        saturation_mode=none, domain=FIN, acc_saturation_mode=none,
+    )  # fmt: skip
+    assert rz_out.item() == TOP[FIN]
+    # Accumulate role
+    acc_out = binaryK_matmul(
+        big, one, mul_K=16, mul_P=11, acc_K=8, acc_P=4, saturation_mode=none,
+        acc_saturation_mode=none, acc_domain=FIN,
+    )  # fmt: skip
+    acc_neg = binaryK_matmul(
+        neg_big, one, mul_K=16, mul_P=11, acc_K=8, acc_P=4, saturation_mode=none,
+        acc_saturation_mode=none, acc_domain=FIN,
+    )  # fmt: skip
+    assert math.isnan(acc_out.item()) and math.isnan(acc_neg.item())
+    # Fused role
+    fma_out = binaryK_matmul_fma(big, one, fma_K=8, fma_P=4, saturation_mode=none, domain=FIN)
+    fma_neg = binaryK_matmul_fma(neg_big, one, fma_K=8, fma_P=4, saturation_mode=none, domain=FIN)
+    assert math.isnan(fma_out.item()) and math.isnan(fma_neg.item())
+    # Outer role (BLOCK)
+    a = torch.full((1, 32), 100.0, device=device)
+    b = torch.ones(32, 1, device=device)
+    outer_out = binaryK_matmul(
+        a, b, mul_K=16, mul_P=11, saturation_mode=none,
+        accumulate_algorithm=AccumulateAlgorithm.BLOCK, block_size=16,
+        outer_K=8, outer_P=4, outer_saturation_mode=none, outer_domain=FIN,
+    )  # fmt: skip
+    assert math.isnan(outer_out.item())
+    # SuperFP role
+    sfp_edge = torch.full((1, 1), 480.0, device=device)
+    assert (
+        superfp_matmul(
+            sfp_edge, one, mul_man_bits=3, mul_exp_bits=4, mul_normal_binades=2, mul_bias=7,
+            accumulate_quant=False, saturation_mode=none, domain=FIN,
+        ).item()
+        == 480.0
+    )  # fmt: skip
+    sfp_ovf = superfp_matmul(
+        big, one, mul_man_bits=3, mul_exp_bits=4, mul_normal_binades=2, mul_bias=7,
+        accumulate_quant=False, saturation_mode=none, domain=FIN,
+    )  # fmt: skip
+    assert math.isnan(sfp_ovf.item())
+    # Format object through SplitMac / qmm
+    fmt = BinaryK(8, 4, subnormals=SubnormalsMode.SUBNORMALS, saturation=none, domain=FIN)
+    assert fmt.max_finite == TOP[FIN]
+    qmm_out = qmm(neg_big, one, SplitMac(BinaryK(16, 11), fmt))
+    assert math.isnan(qmm_out.item())

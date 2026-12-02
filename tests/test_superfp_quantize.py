@@ -117,6 +117,9 @@ def test_inf_handling(device, mode, saturation_mode, domain):
             huge = _quantize(sign * 3.0e38, mode, device, **kw)
             assert math.isfinite(out)
             assert out == huge
+        elif saturation_mode is SaturationMode.SAT_NONE and domain is Domain.FINITE:
+            assert math.isnan(out)
+            assert math.copysign(1.0, out) == sign
         else:
             assert out == inf
 

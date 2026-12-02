@@ -20,7 +20,8 @@ for mode in SubnormalsMode:
 # Large values, same layout: the top code, 480, is a number in the finite
 # domain (SAT_FINITE's default) and infinity in the extended one (the other
 # two modes' default), whose largest finite value is 448. Each mode in its
-# default domain, then SatFinite in the extended domain.
+# default domain, then SatFinite in the extended domain and SatNone in the
+# finite domain.
 large = torch.tensor([448.0, 480.0, 500.0, 1e6, float("inf"), -float("inf"), float("nan")])
 print("\ninput               ", large.tolist())
 for mode in SaturationMode:
@@ -28,6 +29,8 @@ for mode in SaturationMode:
     print(f"{mode.name:<20}", q(large).tolist())
 q = Quant(BinaryK(8, 4, bias=7, saturation=SaturationMode.SAT_FINITE, domain=Domain.EXTENDED))
 print(f"{'SAT_FINITE, extended':<20}", q(large).tolist())
+q = Quant(BinaryK(8, 4, bias=7, saturation=SaturationMode.SAT_NONE, domain=Domain.FINITE))
+print(f"{'SAT_NONE, finite':<20}", q(large).tolist())
 
 # Under SAT_NONE a value rounded toward zero stops at the largest finite value, as
 # in IEEE 754 and P3109's interim report v4.1, while an infinite input stays one.

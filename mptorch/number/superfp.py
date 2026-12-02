@@ -83,8 +83,7 @@ class SuperFP(FloatFormat):
     Raises:
         ValueError: If ``man_bits < 0``, ``exp_bits < 1``, ``normal_binades``
             is outside ``1 .. 2**exp_bits - 1``, no finite value fits in the
-            normal binades, ``Domain.FINITE`` is paired with ``SAT_NONE``, or
-            neither carrier can simulate the format. Each
+            normal binades, or neither carrier can simulate the format. Each
             operation checks the format against its own carrier (see
             :class:`FormatRangeWarning`).
         TypeError: Under the same conditions as :class:`BinaryK`.

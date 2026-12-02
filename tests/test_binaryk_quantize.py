@@ -285,6 +285,12 @@ def test_binaryK_nonfinite_inputs(device, K, P, rounding_mode, saturation_mode, 
         assert torch.isfinite(q[[0, 1, 3, 4]]).all()
         assert q[0] == q[3] and q[1] == q[4]
         assert q[0] > 0
+    elif saturation_mode is sat.SAT_NONE and domain is mptorch.number.Domain.FINITE:
+        assert torch.isnan(q[0]) and not torch.signbit(q[0])
+        if is_signed:
+            assert torch.isnan(q[1]) and torch.signbit(q[1])
+        else:
+            assert q[1] == 0.0
     else:
         assert q[0] == float("inf")
         assert q[1] == (0.0 if not is_signed else -float("inf"))

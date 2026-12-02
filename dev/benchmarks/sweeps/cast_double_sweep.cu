@@ -84,7 +84,7 @@ struct Cfg
     int man_bits, exp_bits, bias;
     int normal_binades; // superfp only
     bool is_signed;
-    SaturationMode sat;
+    RefSaturation sat;
     SubnormalsMode subm; // binaryK only
     int rand_bits;       // SR
     int normal_cutoff;   // superfp only: superfp_region_cutoffs', filled in by run_case
@@ -347,9 +347,12 @@ static void run_sweep(const Cfg &c, const BinaryKParamsT<double> &bp, const Supe
 }
 #endif
 
-static const char *sat_name(SaturationMode s)
+static const char *sat_name(RefSaturation s)
 {
-    return s == SaturationMode::SAT_NONE ? "SAT_NONE" : s == SaturationMode::SAT_FINITE ? "SAT_FINITE" : "SAT_PROPAGATE";
+    const bool extended = s.domain == Domain::EXTENDED;
+    return s.mode == SaturationMode::SAT_NONE ? (extended ? "SAT_NONE" : "SAT_NONE, finite")
+         : s.mode == SaturationMode::SAT_FINITE ? (extended ? "SAT_FINITE, extended" : "SAT_FINITE")
+         : extended ? "SAT_PROPAGATE" : "SAT_PROPAGATE, finite";
 }
 static const char *sub_name(SubnormalsMode s)
 {
@@ -361,10 +364,10 @@ static int failures = 0, checked = 0;
 static void run_case(Cfg c)
 {
     c.normal_cutoff = superfp_region_cutoffs(c.man_bits, c.exp_bits, c.normal_binades, c.bias).normal_cutoff;
-    const BinaryKParamsT<double> bp = make_binaryK_params<double>(c.man_bits, c.exp_bits, c.bias, c.is_signed, c.sat, default_domain(c.sat),
+    const BinaryKParamsT<double> bp = make_binaryK_params<double>(c.man_bits, c.exp_bits, c.bias, c.is_signed, c.sat.mode, c.sat.domain,
                                                                   c.subm == SubnormalsMode::EXTENDED_NORMALS);
     const SuperfpParamsT<double> sp = make_superfp_params<double>(c.man_bits, c.exp_bits, c.normal_binades, c.bias,
-                                                                  c.is_signed, c.sat, default_domain(c.sat));
+                                                                  c.is_signed, c.sat.mode, c.sat.domain);
     Counts h;
     run_sweep(c, bp, sp, &h);
     ++checked;
@@ -593,12 +596,12 @@ static void fx_short_host_list()
     for (const FxCfg &c : rows) fx_run_case(c);
 }
 
-static Cfg bk(int man, int e, int bias, bool sgn, SaturationMode sat, SubnormalsMode sub)
+static Cfg bk(int man, int e, int bias, bool sgn, RefSaturation sat, SubnormalsMode sub)
 {
     return Cfg{true, man, e, bias, 1, sgn, sat, sub, man <= 22 ? 30 : 52 - man, 0};
 }
 
-static Cfg sf(int man, int e, int nb, int bias, bool sgn, SaturationMode sat)
+static Cfg sf(int man, int e, int nb, int bias, bool sgn, RefSaturation sat)
 {
     return Cfg{false, man, e, bias, nb, sgn, sat, SubnormalsMode::SUBNORMALS, man <= 22 ? 30 : 52 - man, 0};
 }
@@ -703,10 +706,15 @@ static void host_list()
 static void short_list()
 {
     const SaturationMode O = SaturationMode::SAT_NONE, F = SaturationMode::SAT_FINITE, P = SaturationMode::SAT_PROPAGATE;
+    const RefSaturation X{SaturationMode::SAT_FINITE, Domain::EXTENDED};
+    const RefSaturation Z{SaturationMode::SAT_NONE, Domain::FINITE};
     const SubnormalsMode S = SubnormalsMode::SUBNORMALS, N = SubnormalsMode::NORMALS,
                          E = SubnormalsMode::EXTENDED_NORMALS;
     printf("short, binaryK -- %.3g inputs x 9 rounding modes per configuration\n", (double)N_TOTAL);
     run_case(bk(3, 4, 8, true, O, S));        // the middle: Binary8p4, a 16-bit format,
+    run_case(bk(3, 4, 8, true, X, S));        // SatFinite in the extended domain,
+    run_case(bk(3, 4, 8, true, Z, S));        // SatNone in the finite domain (NaN on overflow),
+    run_case(bk(3, 4, 8, false, Z, N));       // unsigned, NORMALS, finite SatNone,
     run_case(bk(10, 5, 15, true, F, S));
     run_case(bk(23, 8, 127, false, P, S));    // binary32's shape, and binary64's own
     run_case(bk(52, 11, 1023, true, F, S));
@@ -735,6 +743,7 @@ static void short_list()
     const int before = checked, before_bad = failures;
     printf("short, superfp\n");
     run_case(sf(3, 4, 1, 7, true, O));                                            // the middle
+    run_case(sf(3, 4, 1, 7, true, Z));                                            // SatNone in the finite domain
     run_case(sf(3, 4, 1, superfp_bias_for_cutoff(3, 4, 1, -1021), true, F));      // the supernormal floor at 2^-1021,
     run_case(sf(0, 3, 7, superfp_bias_for_cutoff(0, 3, 7, -1022), false, F));     // below it, man_bits 0 and one
     run_case(sf(8, 4, 15, superfp_bias_for_cutoff(8, 4, 15, -1023), true, P));    // supernormal binade left,

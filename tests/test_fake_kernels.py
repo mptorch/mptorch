@@ -738,10 +738,8 @@ def _gemm_cases():
         ),
         # Integers that name no saturation code (0 to 2, 4 to 6: modes.h) or
         # SubnormalsMode (0 to 2), which the casts would run as one of them or
-        # as none, and code 6, SatNone in the finite domain, not implemented;
-        # the one past int used to wrap to 1, SAT_PROPAGATE.
+        # as none; the one past int used to wrap to 1, SAT_PROPAGATE.
         "mul saturation mode": _with("custom_matmul_binaryK", mul_saturation_mode=3),
-        "mul finite SatNone saturation mode": _with("custom_matmul_binaryK", mul_saturation_mode=6),
         "acc subnormals mode": _with("custom_matmul_binaryK", acc_subnormals_mode=-1),
         "acc saturation mode": _with("custom_matmul_superfp", acc_saturation_mode=7),
         "mul saturation mode past int": _with(
@@ -934,7 +932,6 @@ def _other_cases():
         "fixedpoint fl": _with("fixedpoint_quant", fl=2**31 - 1),
         "stochastic_cast bias": _with("_stochastic_cast", format=[8, 4, -(2**31 - 1), 3, 1, 2, 0]),
         "binaryK saturation mode": _with("binaryK_quant", saturation_mode=3),
-        "binaryK finite SatNone saturation mode": _with("binaryK_quant", saturation_mode=6),
         "binaryK subnormals mode": _with("binaryK_quant", subnormals_mode=3),
         "superfp saturation mode": _with("superfp_quant", saturation_mode=-1),
         "stochastic_cast saturation mode": _with("_stochastic_cast", format=[8, 4, 7, 3, 1, 7, 0]),
@@ -990,7 +987,6 @@ _GEMM_IDS = [
     "palette bias past int", "mul mantissa past int", "mul exp past int",
     "acc normal binades past int", "outer bias past int", "cross bias past int",
     "mul prng past int", "unused acc prng past int", "mul saturation mode",
-    "mul finite SatNone saturation mode",
     "acc subnormals mode", "acc saturation mode", "mul saturation mode past int",
     "fused palette saturation mode", "outer subnormals mode", "cross subnormals mode",
     "fixedpoint mul width", "fixedpoint mul fl", "fixedpoint mul prng",
@@ -1024,7 +1020,7 @@ _OTHER_IDS = [
     "fixedpoint prng", "stochastic_cast prng", "binaryK exp width", "superfp exp width",
     "fixedpoint magnitude width", "stochastic_cast exp width", "binaryK bias", "superfp bias",
     "superfp normal binades", "fixedpoint fl", "stochastic_cast bias", "binaryK saturation mode",
-    "binaryK finite SatNone saturation mode", "binaryK subnormals mode", "superfp saturation mode",
+    "binaryK subnormals mode", "superfp saturation mode",
     "stochastic_cast saturation mode", "stochastic_cast subnormals mode", "binaryK K past int64",
     "binaryK round mode int", "superfp round mode int", "fixedpoint round mode int", "pointwise op",
     "pointwise carrier rounding", "pointwise operands", "pointwise dtype", "pointwise broadcast",

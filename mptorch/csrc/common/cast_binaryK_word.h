@@ -69,8 +69,11 @@ namespace binaryk_word
   inline uint32_t nonfinite(uint32_t w, const BinaryKParams &p)
   {
     const bool is_inf = (w & MAN) == 0;
-    const bool clamps = p.saturation_mode == SaturationMode::SAT_FINITE;
-    return (is_inf && clamps) ? ((w & SIGN) | p.max_num) : w;
+    const bool replaces = p.saturation_rule == SaturationRule::SAT_FINITE ||
+                          p.saturation_rule == SaturationRule::SAT_NONE_FINITE;
+    const uint32_t rep =
+        (p.saturation_rule == SaturationRule::SAT_NONE_FINITE) ? quiet_nan_bits<uint32_t>() : p.max_num;
+    return (is_inf && replaces) ? ((w & SIGN) | rep) : w;
   }
 
   // clip_normal_range_magnitude<U> (bit_helper.h), U one of the three the
@@ -82,8 +85,10 @@ namespace binaryk_word
   {
     const uint32_t ax = old & ABS;
     q &= ABS;
-    const uint32_t ovf =
-        (U != UnderflowMode::ZERO && p.saturation_mode == SaturationMode::SAT_NONE) ? INF : p.max_num;
+    const uint32_t ovf_away = (p.saturation_rule == SaturationRule::SAT_NONE_EXTENDED) ? INF
+                            : (p.saturation_rule == SaturationRule::SAT_NONE_FINITE)   ? quiet_nan_bits<uint32_t>()
+                                                                                       : p.max_num;
+    const uint32_t ovf = (U != UnderflowMode::ZERO) ? ovf_away : p.max_num;
     uint32_t under;
     if constexpr (U == UnderflowMode::NEAREST_AWAY)
       under = (ax >= p.half_num) ? p.min_num : 0u;
@@ -159,7 +164,9 @@ namespace binaryk_word
     const uint32_t ax = m & ABS;
     const uint32_t q = qn_r & ABS;
     const uint32_t away_mask = -uint32_t(away);
-    const uint32_t ovf_away = (p.saturation_mode == SaturationMode::SAT_NONE) ? INF : p.max_num;
+    const uint32_t ovf_away = (p.saturation_rule == SaturationRule::SAT_NONE_EXTENDED) ? INF
+                            : (p.saturation_rule == SaturationRule::SAT_NONE_FINITE)   ? quiet_nan_bits<uint32_t>()
+                                                                                       : p.max_num;
     const uint32_t ovf = p.max_num ^ ((ovf_away ^ p.max_num) & away_mask);
     const uint32_t under = p.min_num & away_mask;
     const uint32_t clipped = (q > p.max_num) ? ovf : ((q < p.min_num) ? under : q);

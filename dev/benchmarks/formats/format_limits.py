@@ -594,12 +594,13 @@ def _bracket(ax, grid: Grid):
     return lo, hi, step
 
 
-def _saturate(mag, grid: Grid, saturation: str, toward_zero=None):
+def _saturate(mag, grid: Grid, saturation: str, toward_zero=None, finite: bool = False):
     """P3109's second step, on a magnitude the first step has already rounded.
 
     ``toward_zero`` marks the magnitudes rounded toward zero (RZ, RD above
     zero, RU below it), which SAT_NONE saturates to the largest finite value
-    rather than to infinity, as the interim report v4.1 says (section 4.7.5).
+    rather than to infinity (or NaN in the finite domain), as the interim
+    report v4.1 says (section 4.7.5).
     """
     import torch
 
@@ -607,25 +608,26 @@ def _saturate(mag, grid: Grid, saturation: str, toward_zero=None):
     over = mag > maxf
     if saturation == "SAT_NONE":
         to_inf = over if toward_zero is None else over & ~toward_zero
-        return torch.where(to_inf, torch.full_like(mag, math.inf), torch.where(over, maxf, mag))
+        ovf = math.nan if finite else math.inf
+        return torch.where(to_inf, torch.full_like(mag, ovf), torch.where(over, maxf, mag))
     return torch.where(over, maxf, mag)
 
 
-def _ends(mag, neg, grid: Grid, saturation: str, toward_zero=None):
+def _ends(mag, neg, grid: Grid, saturation: str, toward_zero=None, finite: bool = False):
     """`_saturate`, or fixed point's ends: it always saturates, and onto the end
     on the input's side, which in two's complement is a step further out below
     zero than above it."""
     import torch
 
     if grid.family != "fixedpoint":
-        return _saturate(mag, grid, saturation, toward_zero)
+        return _saturate(mag, grid, saturation, toward_zero, finite=finite)
     top = torch.where(
         neg, torch.full_like(mag, grid.max_negative), torch.full_like(mag, grid.max_finite)
     )
     return torch.minimum(mag, top)
 
 
-def expected(x, grid: Grid, saturation: str, is_signed: bool, mode: str):
+def expected(x, grid: Grid, saturation: str, is_signed: bool, mode: str, finite: bool = False):
     """What the format says the answer is, derived without the cast.
 
     Returns ``(want, mask)``: the value, and which inputs the answer is
@@ -671,8 +673,8 @@ def expected(x, grid: Grid, saturation: str, is_signed: bool, mode: str):
     else:
         raise ValueError(mode)
 
-    want = _ends(mag, neg, grid, saturation, toward_zero)
-    want = torch.where(neg, -want, want)
+    want = _ends(mag, neg, grid, saturation, toward_zero, finite=finite)
+    want = torch.where(neg, torch.copysign(want, torch.full_like(want, -1.0)), want)
     if not is_signed:
         want = torch.where(neg, torch.zeros_like(want), want)
     # P3109 has one zero and it is unsigned (no cast returns -0.0), so a
@@ -879,24 +881,33 @@ def _tally(xd, gd, grid: Grid, args, name: str, bad: dict, first: dict) -> None:
     """Count the kernel's answers ``gd`` to inputs ``xd`` that the format disagrees with."""
     import torch
 
+    finite = getattr(args, "domain", None) == "finite" or (
+        getattr(args, "domain", None) is None and args.saturation == "SAT_FINITE"
+    )
     if name == "RO":
         # no value-level rule: round-to-odd picks between the two neighbours
         # by the encoding's last bit, so all that is checked here is that it
         # picks one of them (and that the sign and the saturation are right),
         # which is what a grid one binade out breaks.
         lo, hi, _ = _bracket(torch.abs(xd), grid)
-        pos = _ends(hi, xd < 0, grid, args.saturation)
-        neg = _ends(lo, xd < 0, grid, args.saturation)
+        pos = _ends(hi, xd < 0, grid, args.saturation, finite=finite)
+        neg = _ends(lo, xd < 0, grid, args.saturation, finite=finite)
         s = torch.where(xd < 0, -1.0, 1.0)
         ok = ((gd == s * pos) | (gd == s * neg) | (gd.abs() == 0)) & ~torch.isnan(xd)
+        ok |= (
+            torch.isnan(gd)
+            & (torch.isnan(pos) | torch.isnan(neg))
+            & (torch.signbit(gd) == (xd < 0))
+        )
         ok |= gd == xd  # an exactly representable input is its own answer
         if not args.signed:
             ok |= (xd < 0) & (gd == 0)
         wrong = ~ok
         want = None  # nothing to quote: RO is checked by membership
     else:
-        want, mask = expected(xd, grid, args.saturation, args.signed, name)
-        wrong = mask & ((gd != want) | (torch.signbit(gd) != torch.signbit(want)))
+        want, mask = expected(xd, grid, args.saturation, args.signed, name, finite=finite)
+        both_nan = torch.isnan(gd) & torch.isnan(want)
+        wrong = mask & (((gd != want) & ~both_nan) | (torch.signbit(gd) != torch.signbit(want)))
     n = int(wrong.sum())
     if n:
         bad[name] += n
@@ -1257,11 +1268,8 @@ def main() -> int:
     )
 
     args = p.parse_args()
-    if getattr(args, "domain", None) == "finite":
-        # SatPropagate is SatFinite in the finite domain (a format stores it
-        # so); SatNone there, NaN on overflow, is not implemented
-        if args.saturation == "SAT_NONE":
-            p.error("SAT_NONE in the finite domain is not implemented")
+    if getattr(args, "domain", None) == "finite" and args.saturation == "SAT_PROPAGATE":
+        # SatPropagate is SatFinite in the finite domain (a format stores it so)
         args.saturation = "SAT_FINITE"
     # float32 is no storage question in binary32, and the storage audit
     # enumerates a 16-bit dtype, so a float32 result in binary64 is not asked
