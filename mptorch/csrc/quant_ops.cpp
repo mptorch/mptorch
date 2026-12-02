@@ -83,6 +83,8 @@ TORCH_LIBRARY(mptorch, m)
         "int prng_bits, bool is_signed, bool symmetric, "
         "int round_mode) -> ()", seeded);
   m.def("narrow_float64(Tensor a, ScalarType dtype) -> Tensor", plain);
+  m.def("_compute_scale(Tensor amax, float target, int margin, float eps, bool pow2, "
+        "ScalarType out_dtype) -> Tensor", plain);
   m.def("custom_matmul_binaryK(Tensor a, Tensor b, bool trans_a, bool trans_b, "
         "int mul_K, int mul_P, int mul_bias, bool mul_is_signed, "
         "bool accumulate_quant, int acc_K, int acc_P, int acc_bias, bool acc_is_signed, "

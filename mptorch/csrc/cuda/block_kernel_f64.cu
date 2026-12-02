@@ -12,12 +12,14 @@ namespace mptorch::block_cuda
     void launch_block_pack(const BlockPackJob &j, const BlockFormatParamsT<double> &p, const BlockCastT<double> &c,
                            at::PhiloxCudaState rng, cudaStream_t stream)
     {
-        launch_pack_dtype<double, double>(j, p, c, rng, stream);
+        if (is_four_over_six(c.scale_rounding))
+            return launch_pack_carrier<double, true>(j, p, c, rng, stream);
+        launch_pack_carrier<double, false>(j, p, c, rng, stream);
     }
 
     void launch_block_unpack(const BlockUnpackJob &j, const BlockFormatParamsT<double> &p, cudaStream_t stream)
     {
         const unsigned grid = grid_of((j.batch * j.rows * j.cols + THREADS - 1) / THREADS);
-        block_unpack_kernel<double, double><<<grid, THREADS, 0, stream>>>(j, p);
+        block_unpack_kernel<double><<<grid, THREADS, 0, stream>>>(j, p);
     }
 } // namespace mptorch::block_cuda

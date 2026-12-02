@@ -17,6 +17,11 @@ namespace mptorch::block_cuda
   void launch_block_pack(const mptorch::block::BlockPackJob &j, const mptorch::block::BlockFormatParams &p,
                          const mptorch::block::BlockCast &c, at::PhiloxCudaState rng, cudaStream_t stream);
 
+  // The binary32 Four Over Six pack/quantize launcher (cuda/block_kernel_fos.cu),
+  // compiled in its own translation unit in parallel with block_kernel.cu.
+  void launch_block_pack_fos(const mptorch::block::BlockPackJob &j, const mptorch::block::BlockFormatParams &p,
+                             const mptorch::block::BlockCast &c, at::PhiloxCudaState rng, cudaStream_t stream);
+
   void launch_block_unpack(const mptorch::block::BlockUnpackJob &j,
                            const mptorch::block::BlockFormatParams &p, cudaStream_t stream);
 

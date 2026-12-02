@@ -27,6 +27,43 @@
 namespace mptorch::gemm_cuda
 {
 
+  // Runtime tile source selector for unified CUDA GEMM/conv/block launches.
+  enum class TileKind : uint8_t
+  {
+    Dense = 0,
+    Conv = 1,
+    Block = 2,
+  };
+
+  // Host-side non-owning reference carried inside LaunchContext so the
+  // explicit instantiation signatures of launch_as and launch_accumulated_as
+  // remain unchanged. The launcher copies the active descriptor by value into
+  // a trivially-copyable TileSource<T> kernel argument.
+  struct TileSourceRef
+  {
+    TileKind kind = TileKind::Dense;
+    const mptorch::gemm::ConvGeom *conv = nullptr;
+    const void *block_a = nullptr;
+    const void *block_b = nullptr;
+
+    static TileSourceRef dense() { return {}; }
+    static TileSourceRef from_conv(const mptorch::gemm::ConvGeom &g)
+    {
+      TileSourceRef r;
+      r.kind = TileKind::Conv;
+      r.conv = &g;
+      return r;
+    }
+    static TileSourceRef from_block(const void *a, const void *b)
+    {
+      TileSourceRef r;
+      r.kind = TileKind::Block;
+      r.block_a = a;
+      r.block_b = b;
+      return r;
+    }
+  };
+
   struct CudaBackend
   {
     // What the kernel needs beyond the shape. The Philox state is there even
@@ -36,6 +73,7 @@ namespace mptorch::gemm_cuda
     {
       at::PhiloxCudaState rng{};
       cudaStream_t stream = nullptr;
+      TileSourceRef tile_src{};
     };
 
     // Defined in cuda/gemm_backend.cpp: takes the current stream and, under
@@ -115,12 +153,10 @@ namespace mptorch::gemm_cuda
       launch_accumulated<float>(s, args, ctx);
     }
 
-    // The conv ops (common/gemm_gather.h): the same kernel over a Gathered
-    // policy built from `Inner`, the Args of the GEMM op whose arithmetic the
-    // conv op runs (a single-format op's Args, its AccumulateArgs, or a
-    // palette op's Args). ALG is NAIVE unless Inner is an AccumulateArgs.
-    // Defined in the kernel header next to launch_as and instantiated by the
-    // cuda/inst/custom_conv_* units, the cross-family ones included.
+    // The conv ops (common/gemm_gather.h): unified into the dense GEMM
+    // instantiations via TileSource for binary64 and for all KAHAN/BLOCK/TREE
+    // ops. NAIVE binary32 convs keep dedicated instantiations via
+    // launch_conv_as to avoid adding registers to the tightest dense f32 loops.
     template <class T, AccumulateAlgorithm ALG, class Inner>
     static void launch_conv_as(const mptorch::gemm::GemmShape &s,
                                const mptorch::gemm::ConvArgs<Inner> &args, const LaunchContext &ctx);
@@ -129,21 +165,20 @@ namespace mptorch::gemm_cuda
     static void launch_conv(const mptorch::gemm::GemmShape &s, const mptorch::gemm::ConvArgs<Inner> &args,
                             const LaunchContext &ctx)
     {
+      mptorch::gemm::GemmShape cs = s;
+      cs.trans_a = false;
+      cs.trans_b = false;
+      cs.stride_a = 0;
+      cs.stride_b = 0;
+      LaunchContext cctx = ctx;
+      cctx.tile_src = TileSourceRef::from_conv(args.geom);
       if constexpr (requires { args.inner.alg; })
       {
-        switch (args.inner.alg)
-        {
-        case AccumulateAlgorithm::KAHAN:
-          return launch_conv_as<T, AccumulateAlgorithm::KAHAN>(s, args, ctx);
-        case AccumulateAlgorithm::BLOCK:
-          return launch_conv_as<T, AccumulateAlgorithm::BLOCK>(s, args, ctx);
-        case AccumulateAlgorithm::TREE:
-          if constexpr (Inner::has_product)
-            return launch_conv_as<T, AccumulateAlgorithm::TREE>(s, args, ctx);
-          return;
-        case AccumulateAlgorithm::NAIVE:
-          return; // a NAIVE conv call is launched with plain Args, not these
-        }
+        launch_accumulated<T>(cs, args.inner, cctx);
+      }
+      else if constexpr (std::is_same_v<T, double>)
+      {
+        launch_as<T>(cs, args.inner, cctx);
       }
       else
       {
@@ -162,10 +197,11 @@ namespace mptorch::gemm_cuda
       launch_conv<float>(s, args, ctx);
     }
 
-    // The block GEMM (common/gemm_block.h): the same kernel over a Blocked
-    // policy built from `Inner`, the Args of the mac it runs (BlockSplitArgs,
-    // BinaryKFusedArgs, or an AccumulateArgs of either). Defined in the kernel
-    // header and instantiated by the cuda/inst/custom_matmul_block* units.
+    // The block GEMM (common/gemm_block.h): unified into the dense GEMM
+    // instantiations via TileSource for binary64 and for all KAHAN/BLOCK/TREE
+    // ops. BinaryKFusedArgs reuses the dense binaryK FMA instantiations;
+    // BlockSplitArgs is instantiated in cuda/inst/custom_matmul_block*.cu.
+    // NAIVE binary32 block GEMM keeps launch_block_as in custom_matmul_block.cu.
     template <class T, AccumulateAlgorithm ALG, class Inner>
     static void launch_block_as(const mptorch::gemm::GemmShape &s,
                                 const mptorch::gemm::BlockGemmArgs<Inner> &args, const LaunchContext &ctx);
@@ -174,21 +210,17 @@ namespace mptorch::gemm_cuda
     static void launch_block(const mptorch::gemm::GemmShape &s,
                              const mptorch::gemm::BlockGemmArgs<Inner> &args, const LaunchContext &ctx)
     {
+      const auto ba = args.template operand_a<T>();
+      const auto bb = args.template operand_b<T>();
+      LaunchContext bctx = ctx;
+      bctx.tile_src = TileSourceRef::from_block(&ba, &bb);
       if constexpr (requires { args.inner.alg; })
       {
-        switch (args.inner.alg)
-        {
-        case AccumulateAlgorithm::KAHAN:
-          return launch_block_as<T, AccumulateAlgorithm::KAHAN>(s, args, ctx);
-        case AccumulateAlgorithm::BLOCK:
-          return launch_block_as<T, AccumulateAlgorithm::BLOCK>(s, args, ctx);
-        case AccumulateAlgorithm::TREE:
-          if constexpr (Inner::has_product)
-            return launch_block_as<T, AccumulateAlgorithm::TREE>(s, args, ctx);
-          return;
-        case AccumulateAlgorithm::NAIVE:
-          return; // a NAIVE call is launched with the mac's plain Args
-        }
+        launch_accumulated<T>(s, args.inner, bctx);
+      }
+      else if constexpr (std::is_same_v<T, double>)
+      {
+        launch_as<T>(s, args.inner, bctx);
       }
       else
       {

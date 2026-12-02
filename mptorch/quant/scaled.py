@@ -187,9 +187,20 @@ class ScaledQuant:
         assert spec is not None  # an elementwise format, checked above
         object.__setattr__(self, "_fused", (_FUSED[spec.name], spec))
 
-    def _scale(self, amax: torch.Tensor) -> torch.Tensor:
+    def _scale(self, amax: torch.Tensor, out_dtype: torch.dtype | None = None) -> torch.Tensor:
         """The scale of each slice whose largest magnitude is ``amax``."""
         assert self.target is not None  # resolved by __post_init__
+        dtype = amax.dtype if out_dtype is None else out_dtype
+        if (
+            amax.device.type in ("cpu", "cuda")
+            and dtype in (torch.float32, torch.float64)
+            and amax.dtype in (torch.float32, torch.float64, torch.float16, torch.bfloat16)
+        ):
+            return torch.ops.mptorch._compute_scale.default(
+                amax, self.target, self.margin, self.eps, self.pow2, dtype
+            )
+        if amax.dtype is not dtype:
+            amax = amax.to(dtype)
         s = self.target / amax.clamp_min(self.eps)
         if self.margin:
             s = s / 2.0**self.margin
@@ -263,17 +274,17 @@ class ScaledQuant:
         src = x.double() if widen else x
         if self.granularity == "tensor":
             rows = src.reshape(1, -1)
-            scale = self._scale(_amax(src).to(carrier)).reshape(1, 1)
+            scale = self._scale(_amax(src), carrier).reshape(1, 1)
             block_size = 0
         else:
             rows = src.reshape(-1, src.shape[-1])
             if self.granularity == "row":
-                scale = self._scale(_maxabs(rows).to(carrier))
+                scale = self._scale(_maxabs(rows), carrier)
                 block_size = 0
             else:
                 block_size = self.block_size
                 assert block_size is not None  # checked by __post_init__
-                scale = self._scale(_block_maxabs(rows, block_size).to(carrier))
+                scale = self._scale(_block_maxabs(rows, block_size), carrier)
         out = op(rows, scale, block_size, *spec.args).view(x.shape)
         return _narrowed(out, x.dtype) if widen else out
 
@@ -298,7 +309,7 @@ class ScaledQuant:
         # in two passes more.
         in_op = dtype is carrier or x.device.type == "cuda"
         sources = self._views(x)
-        scales = [self._scale(self._largest(v).to(carrier)) for v in sources]
+        scales = [self._scale(self._largest(v), carrier) for v in sources]
         if in_op:
             y = torch.empty_like(x, dtype=carrier, memory_format=torch.contiguous_format)
             targets = self._views(y)

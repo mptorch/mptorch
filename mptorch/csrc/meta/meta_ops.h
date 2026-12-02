@@ -30,6 +30,8 @@ Tensor fixedpoint_quantize_meta(Tensor a, int64_t wl, int64_t fl, int64_t prng_b
 void fixedpoint_quantize_meta_(Tensor &a, int64_t wl, int64_t fl, int64_t prng_bits,
                                bool is_signed, bool symmetric, int64_t round_mode);
 Tensor narrow_float64_meta(Tensor a, c10::ScalarType dtype);
+Tensor compute_scale_meta(Tensor amax, double target, int64_t margin, double eps, bool pow2,
+                          c10::ScalarType out_dtype);
 std::tuple<Tensor, Tensor> block_pack_meta(Tensor x, c10::IntArrayRef fmt, double elem_max,
                                            double scale_max, double tensor_scale,
                                            int64_t round_mode);

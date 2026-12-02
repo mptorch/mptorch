@@ -169,61 +169,92 @@ namespace mptorch_cpu::pointwise
   // quantizers', quant_kernel's).
   constexpr int64_t POINTWISE_BLOCK = 1024;
 
-  // A deterministic mode's loop. The call and the cast are copied into the
-  // chunk, so that the stores through `o` cannot alias what the loop reads.
-  template <bool IsSigned, class C, class Round>
-  void run(const C &call, const Round &round)
+  // Type-erased per-block step and store callbacks, decoupled from the cast
+  // loops so each family instantiates its rounding modes once per carrier T
+  // (float or double) instead of once per (storage dtype x step kind).
+  template <class T>
+  struct BlockDriver
+  {
+    int64_t numel;
+    const void *ctx;
+    void *o;
+    void (*step_fn)(const void *ctx, int64_t j0, int64_t n, T *t);
+    void (*store_fn)(void *o, int64_t j0, const T *t, int64_t n);
+  };
+
+  template <class C>
+  inline BlockDriver<carrier_t<typename C::scalar_type>> make_driver(const C &call)
   {
     using scalar_t = typename C::scalar_type;
     using T = carrier_t<scalar_t>;
-    at::parallel_for(0, call.g.numel, quant_grain_size, [&](int64_t begin, int64_t end)
+    return BlockDriver<T>{
+        call.g.numel,
+        &call,
+        call.o,
+        [](const void *ctx, int64_t j0, int64_t n, T *t)
+        {
+          steps(*static_cast<const C *>(ctx), j0, n, t);
+        },
+        [](void *o_raw, int64_t j0, const T *t, int64_t n)
+        {
+          scalar_t *__restrict__ o = static_cast<scalar_t *>(o_raw) + j0;
+          for (int64_t k = 0; k < n; ++k)
+            o[k] = static_cast<scalar_t>(t[k]);
+        },
+    };
+  }
+
+  // A deterministic mode's loop, instantiated per (IsSigned, carrier T, Round).
+  template <bool IsSigned, class T, class Round>
+  void run_carrier(const BlockDriver<T> &driver, const Round &round)
+  {
+    at::parallel_for(0, driver.numel, quant_grain_size, [&](int64_t begin, int64_t end)
                      {
-      const C c = call;
+      const BlockDriver<T> d = driver;
       const Round r = round;
       alignas(64) T t[POINTWISE_BLOCK];
       for (int64_t j0 = begin; j0 < end; j0 += POINTWISE_BLOCK)
       {
         const int64_t n = std::min(POINTWISE_BLOCK, end - j0);
-        steps(c, j0, n, t);
-        scalar_t *o = c.o + j0;
+        d.step_fn(d.ctx, j0, n, t);
         for (int64_t k = 0; k < n; ++k)
-          o[k] = static_cast<scalar_t>(r(t[k], IsSigned));
+          t[k] = r(t[k], IsSigned);
+        d.store_fn(d.o, j0, t, n);
       } });
   }
 
   // RoundMode::SR's loop: element j takes the random word quant_kernel_sr
   // gives element j of a call drawing `seed`.
-  template <bool IsSigned, class C, class Round>
-  void run_sr(const C &call, uint64_t seed, const Round &round)
+  template <bool IsSigned, class T, class Round>
+  void run_carrier_sr(const BlockDriver<T> &driver, uint64_t seed, const Round &round)
   {
-    using scalar_t = typename C::scalar_type;
-    using T = carrier_t<scalar_t>;
-    at::parallel_for(0, call.g.numel, quant_grain_size, [&](int64_t begin, int64_t end)
+    at::parallel_for(0, driver.numel, quant_grain_size, [&](int64_t begin, int64_t end)
                      {
-      const C c = call;
+      const BlockDriver<T> d = driver;
       const Round r = round;
       alignas(64) T t[POINTWISE_BLOCK];
       PhiloxBlock blk;
       for (int64_t j0 = begin; j0 < end; j0 += POINTWISE_BLOCK)
       {
         const int64_t n = std::min(POINTWISE_BLOCK, end - j0);
-        steps(c, j0, n, t);
+        d.step_fn(d.ctx, j0, n, t);
         for (int64_t k = 0; k < n; ++k)
         {
           const int64_t j = j0 + k;
-          if constexpr (std::is_same_v<scalar_t, double>)
+          if constexpr (std::is_same_v<T, double>)
           {
             if (j == begin || (j & 1) == 0)
               blk = philox_block(seed, (uint64_t)(j >> 1), 0);
-            c.o[j] = static_cast<scalar_t>(r(t[k], blk.word64(2 * (int)(j & 1)), IsSigned));
+            t[k] = r(t[k], blk.word64(2 * (int)(j & 1)), IsSigned);
           }
           else
           {
             if (j == begin || (j & 3) == 0)
               blk = philox_block(seed, (uint64_t)(j >> 2), 0);
-            c.o[j] = static_cast<scalar_t>(r(t[k], blk.word((int)(j & 3)), IsSigned));
+            t[k] = r(t[k], blk.word((int)(j & 3)), IsSigned);
           }
         }
+        d.store_fn(d.o, j0, t, n);
       } });
   }
 
@@ -235,28 +266,29 @@ namespace mptorch_cpu::pointwise
   template <bool IsSigned, class C, class Make>
   void run_mode(const C &c, RoundMode rm, uint64_t seed, Make &&make)
   {
+    const auto d = make_driver(c);
     switch (rm)
     {
     case RoundMode::RNE:
-      run<IsSigned>(c, make(Mode<RoundMode::RNE>{}));
+      run_carrier<IsSigned>(d, make(Mode<RoundMode::RNE>{}));
       break;
     case RoundMode::RNA:
-      run<IsSigned>(c, make(Mode<RoundMode::RNA>{}));
+      run_carrier<IsSigned>(d, make(Mode<RoundMode::RNA>{}));
       break;
     case RoundMode::RU:
-      run<IsSigned>(c, make(Mode<RoundMode::RU>{}));
+      run_carrier<IsSigned>(d, make(Mode<RoundMode::RU>{}));
       break;
     case RoundMode::RD:
-      run<IsSigned>(c, make(Mode<RoundMode::RD>{}));
+      run_carrier<IsSigned>(d, make(Mode<RoundMode::RD>{}));
       break;
     case RoundMode::RZ:
-      run<IsSigned>(c, make(Mode<RoundMode::RZ>{}));
+      run_carrier<IsSigned>(d, make(Mode<RoundMode::RZ>{}));
       break;
     case RoundMode::RO:
-      run<IsSigned>(c, make(Mode<RoundMode::RO>{}));
+      run_carrier<IsSigned>(d, make(Mode<RoundMode::RO>{}));
       break;
     default: // SR, the one stochastic mode the entries leave
-      run_sr<IsSigned>(c, seed, make(Mode<RoundMode::SR>{}));
+      run_carrier_sr<IsSigned>(d, seed, make(Mode<RoundMode::SR>{}));
       break;
     }
   }

@@ -20,6 +20,7 @@ TORCH_LIBRARY_IMPL(mptorch, CPU, m)
   m.impl("fixedpoint_quant", TORCH_FN(fixedpoint_quantize_cpu));
   m.impl("fixedpoint_quant_", TORCH_FN(fixedpoint_quantize_cpu_));
   m.impl("narrow_float64", TORCH_FN(narrow_float64_cpu));
+  m.impl("_compute_scale", TORCH_FN(compute_scale_cpu));
   m.impl("custom_matmul_binaryK", TORCH_FN(binaryK_matmul_cpu));
   m.impl("custom_matmul_superfp", TORCH_FN(superfp_matmul_cpu));
   m.impl("custom_matmul_binaryK_fma", TORCH_FN(binaryK_matmul_fma_cpu));

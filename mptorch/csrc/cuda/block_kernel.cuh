@@ -1,13 +1,13 @@
 #pragma once
 
 // The CUDA kernels of the elementwise block ops, as templates on the carrier
-// T they round in and on the storage dtype they read and write:
-// block_kernel.cu instantiates the binary32 ones (float32, float16 and
-// bfloat16) and block_kernel_f64.cu the binary64 ones (float64), so that
-// MPTORCH_NO_FP64 leaves those out with that file. block_kernel.cu says how
-// the kernels work. The bodies are the binary32 kernels' text from before
-// binary64 had block kernels, with the carrier written as T, so a binary32
-// kernel compiles to the code it did then, under a name that includes T.
+// T they round in (float or double): storage dtype conversion (float32,
+// float16, bfloat16 for the binary32 carrier) switches on the warp-uniform
+// j.dt field in load_as / store_from so each carrier instantiates once rather
+// than once per storage dtype. block_kernel.cu instantiates the non-FOS
+// binary32 kernels, block_kernel_fos.cu the binary32 Four Over Six kernels,
+// and block_kernel_f64.cu the binary64 kernels (left out under
+// MPTORCH_NO_FP64).
 
 #include "block_kernel.h"
 #include "../common/philox.h"
@@ -16,6 +16,7 @@
 #include <c10/util/Half.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <type_traits>
 
 namespace mptorch::block_cuda
 {
@@ -30,16 +31,45 @@ namespace mptorch::block_cuda
         constexpr int MAX_CODES = THREADS * 4;
         constexpr int64_t MAX_GRID = int64_t(1) << 20;
 
-        template <class T, typename scalar_t>
-        __device__ __forceinline__ T load_as(const void *x, int64_t i)
+        template <class T>
+        __device__ __forceinline__ T load_as(const void *x, int64_t i, mptorch::GemmDtype dt)
         {
-            return static_cast<T>(static_cast<const scalar_t *>(x)[i]);
+            if constexpr (std::is_same_v<T, double>)
+                return static_cast<const double *>(x)[i];
+            else
+            {
+                switch (dt)
+                {
+                case mptorch::GemmDtype::Half:
+                    return static_cast<float>(static_cast<const c10::Half *>(x)[i]);
+                case mptorch::GemmDtype::BFloat16:
+                    return static_cast<float>(static_cast<const c10::BFloat16 *>(x)[i]);
+                default:
+                    return static_cast<const float *>(x)[i];
+                }
+            }
         }
 
-        template <class T, typename scalar_t>
-        __device__ __forceinline__ void store_from(void *o, int64_t i, T v)
+        template <class T>
+        __device__ __forceinline__ void store_from(void *o, int64_t i, T v, mptorch::GemmDtype dt)
         {
-            static_cast<scalar_t *>(o)[i] = static_cast<scalar_t>(v);
+            if constexpr (std::is_same_v<T, double>)
+                static_cast<double *>(o)[i] = v;
+            else
+            {
+                switch (dt)
+                {
+                case mptorch::GemmDtype::Half:
+                    static_cast<c10::Half *>(o)[i] = static_cast<c10::Half>(v);
+                    return;
+                case mptorch::GemmDtype::BFloat16:
+                    static_cast<c10::BFloat16 *>(o)[i] = static_cast<c10::BFloat16>(v);
+                    return;
+                default:
+                    static_cast<float *>(o)[i] = v;
+                    return;
+                }
+            }
         }
 
         // What a lane knows of its group: its index in the group, the group's
@@ -149,7 +179,7 @@ namespace mptorch::block_cuda
         // The pass only reads, which keeps the in-place quantizer sound. Its
         // shared-memory slots are declared here, so the kernel of any other
         // rule has none.
-        template <class T, typename scalar_t, RoundMode RM>
+        template <class T, RoundMode RM>
         __device__ __forceinline__ TileScale<T> four_over_six_tile(
             const BlockPackJob &j, const BlockFormatParamsT<T> &p, const BlockCastT<T> &c, const TileScale<T> &six,
             typename FloatTraits<T>::word_t amax, uint64_t seed, uint64_t offset, int64_t b, int64_t r0, int64_t c0,
@@ -170,7 +200,7 @@ namespace mptorch::block_cuda
                     if (rr >= nrows || cc >= ncols)
                         continue;
                     const T v =
-                        load_as<T, scalar_t>(j.x, b * j.xs0 + (r0 + rr) * j.xs1 + (c0 + cc) * j.xs2);
+                        load_as<T>(j.x, b * j.xs0 + (r0 + rr) * j.xs1 + (c0 + cc) * j.xs2, j.dt);
                     typename FloatTraits<T>::word_t rv = 0;
                     if constexpr (RM == RoundMode::SR)
                     {
@@ -217,7 +247,7 @@ namespace mptorch::block_cuda
         // codes, and then either the decoded values written back (quantize)
         // or the block's bytes (pack). `codes` is the group's staging area in
         // shared memory.
-        template <class T, typename scalar_t, RoundMode RM>
+        template <class T, RoundMode RM>
         __device__ __forceinline__ void encode_segment(const BlockPackJob &j, const BlockFormatParamsT<T> &p,
                                                        const BlockCastT<T> &c, const TileScale<T> &s,
                                                        uint64_t seed, uint64_t offset, bool live, int64_t b,
@@ -244,8 +274,8 @@ namespace mptorch::block_cuda
                     const T q = block_cast<T, RM>(scaled_elem(v[e], s, p), c.elem_signed, rv, c);
                     code = encode_elem(v[e], q, p);
                     if (j.quant)
-                        store_from<T, scalar_t>(j.o, b * j.os0 + r * j.os1 + cc * j.os2,
-                                                decode_value<T>(code, s.code, p));
+                        store_from<T>(j.o, b * j.os0 + r * j.os1 + cc * j.os2,
+                                      decode_value<T>(code, s.code, p), j.dt);
                 }
                 if (!j.quant)
                     codes[i] = static_cast<uint16_t>(code);
@@ -268,7 +298,7 @@ namespace mptorch::block_cuda
         // test of c.scale_rounding, so the kernel that every other rule runs
         // contains none of that code (the lane layout above was tuned to that
         // kernel's register use).
-        template <class T, typename scalar_t, RoundMode RM, bool FOS>
+        template <class T, RoundMode RM, bool FOS>
         __global__ __launch_bounds__(THREADS) void block_pack_kernel(BlockPackJob j, BlockFormatParamsT<T> p,
                                                                      BlockCastT<T> c, at::PhiloxCudaState rng)
         {
@@ -320,7 +350,7 @@ namespace mptorch::block_cuda
                 for (int e = 0; e < g.E; ++e)
                 {
                     const int64_t cc = blk * p.block_size + g.gl + e * g.G;
-                    v[e] = (live && cc < j.cols) ? load_as<T, scalar_t>(j.x, b * j.xs0 + r * j.xs1 + cc * j.xs2)
+                    v[e] = (live && cc < j.cols) ? load_as<T>(j.x, b * j.xs0 + r * j.xs1 + cc * j.xs2, j.dt)
                                                  : T(0);
                     const typename FloatTraits<T>::word_t w = block_word(v[e]) & FloatTraits<T>::ABS_MASK;
                     if (w > FloatTraits<T>::INF_BITS)
@@ -332,14 +362,14 @@ namespace mptorch::block_cuda
                 TileScale<T> s = tile_scale<T>(block_float<T>(amax), nan, p, c);
                 if constexpr (FOS)
                     s = four_over_six<T, RM>(j, p, c, s, amax, seed, offset, live, b, r, blk, g, v);
-                encode_segment<T, scalar_t, RM>(j, p, c, s, seed, offset, live, b, r, blk, g, v, codes);
+                encode_segment<T, RM>(j, p, c, s, seed, offset, live, b, r, blk, g, v, codes);
                 if (!j.quant && live && g.gl == 0 && p.scale_cols != 0)
                     j.scales[(b * p.row_tiles + r) * p.scale_cols + blk] = static_cast<uint8_t>(s.code);
             }
         }
 
         // FOS as in block_pack_kernel: true for a Four Over Six rule's launch.
-        template <class T, typename scalar_t, RoundMode RM, bool FOS>
+        template <class T, RoundMode RM, bool FOS>
         __global__ __launch_bounds__(THREADS) void block_pack_tile_kernel(BlockPackJob j, BlockFormatParamsT<T> p,
                                                                           BlockCastT<T> c, at::PhiloxCudaState rng)
         {
@@ -387,7 +417,7 @@ namespace mptorch::block_cuda
                     if (rr < nrows && cc < ncols)
                     {
                         const typename FloatTraits<T>::word_t w =
-                            block_word(load_as<T, scalar_t>(j.x, b * j.xs0 + (r0 + rr) * j.xs1 + (c0 + cc) * j.xs2)) &
+                            block_word(load_as<T>(j.x, b * j.xs0 + (r0 + rr) * j.xs1 + (c0 + cc) * j.xs2, j.dt)) &
                             FloatTraits<T>::ABS_MASK;
                         if (w > FloatTraits<T>::INF_BITS)
                             nan = true;
@@ -409,8 +439,8 @@ namespace mptorch::block_cuda
                 }
                 TileScale<T> s = tile_scale<T>(block_float<T>(amax), nan, p, c);
                 if constexpr (FOS)
-                    s = four_over_six_tile<T, scalar_t, RM>(j, p, c, s, amax, seed, offset, b, r0, c0, nrows, ncols,
-                                                            tile_elems, threads, warps);
+                    s = four_over_six_tile<T, RM>(j, p, c, s, amax, seed, offset, b, r0, c0, nrows, ncols,
+                                                  tile_elems, threads, warps);
 
                 // The encode pass: each of the tile's rows is a row segment,
                 // encoded by one group as in the 1D kernel.
@@ -423,10 +453,10 @@ namespace mptorch::block_cuda
                     {
                         const int64_t cc = c0 + g.gl + e * g.G;
                         v[e] = (live && cc < j.cols)
-                                   ? load_as<T, scalar_t>(j.x, b * j.xs0 + (r0 + rr) * j.xs1 + cc * j.xs2)
+                                   ? load_as<T>(j.x, b * j.xs0 + (r0 + rr) * j.xs1 + cc * j.xs2, j.dt)
                                    : T(0);
                     }
-                    encode_segment<T, scalar_t, RM>(j, p, c, s, seed, offset, live, b, r0 + rr, blk, g, v, codes);
+                    encode_segment<T, RM>(j, p, c, s, seed, offset, live, b, r0 + rr, blk, g, v, codes);
                 }
                 if (!j.quant && threadIdx.x == 0 && p.scale_cols != 0)
                     j.scales[(b * p.row_tiles + rt) * p.scale_cols + blk] = static_cast<uint8_t>(s.code);
@@ -435,7 +465,7 @@ namespace mptorch::block_cuda
             }
         }
 
-        template <class T, typename scalar_t>
+        template <class T>
         __global__ __launch_bounds__(THREADS) void block_unpack_kernel(BlockUnpackJob j, BlockFormatParamsT<T> p)
         {
             const int64_t n = j.batch * j.rows * j.cols;
@@ -452,7 +482,7 @@ namespace mptorch::block_cuda
                     p.scale_cols != 0
                         ? static_cast<uint32_t>(j.scales[(b * p.row_tiles + (r >> p.log2_block_rows)) * p.scale_cols + blk])
                         : 0u;
-                store_from<T, scalar_t>(j.o, i, decode_value<T>(code, sc, p));
+                store_from<T>(j.o, i, decode_value<T>(code, sc, p), j.dt);
             }
         }
 
@@ -463,7 +493,7 @@ namespace mptorch::block_cuda
             return static_cast<unsigned>(work < MAX_GRID ? work : MAX_GRID);
         }
 
-        template <class T, typename scalar_t, RoundMode RM>
+        template <class T, RoundMode RM, bool FOS>
         void launch_pack_as(const BlockPackJob &j, const BlockFormatParamsT<T> &p, const BlockCastT<T> &c,
                             at::PhiloxCudaState rng, cudaStream_t stream)
         {
@@ -473,10 +503,7 @@ namespace mptorch::block_cuda
                 const int64_t groups_per_cta = int64_t(WARPS) * (32 / G);
                 const int64_t segs = j.batch * j.rows * p.n_blocks;
                 const unsigned grid = grid_of((segs + groups_per_cta - 1) / groups_per_cta);
-                if (is_four_over_six(c.scale_rounding))
-                    block_pack_kernel<T, scalar_t, RM, true><<<grid, THREADS, 0, stream>>>(j, p, c, rng);
-                else
-                    block_pack_kernel<T, scalar_t, RM, false><<<grid, THREADS, 0, stream>>>(j, p, c, rng);
+                block_pack_kernel<T, RM, FOS><<<grid, THREADS, 0, stream>>>(j, p, c, rng);
             }
             else
             {
@@ -486,21 +513,18 @@ namespace mptorch::block_cuda
                 const int tile_elems = p.block_rows * p.block_size;
                 const int threads = tile_elems / 4 < 32 ? 32 : (tile_elems / 4 > THREADS ? THREADS : tile_elems / 4);
                 const unsigned grid = grid_of(j.batch * p.row_tiles * p.n_blocks);
-                if (is_four_over_six(c.scale_rounding))
-                    block_pack_tile_kernel<T, scalar_t, RM, true><<<grid, threads, 0, stream>>>(j, p, c, rng);
-                else
-                    block_pack_tile_kernel<T, scalar_t, RM, false><<<grid, threads, 0, stream>>>(j, p, c, rng);
+                block_pack_tile_kernel<T, RM, FOS><<<grid, threads, 0, stream>>>(j, p, c, rng);
             }
         }
 
-        template <class T, typename scalar_t>
-        void launch_pack_dtype(const BlockPackJob &j, const BlockFormatParamsT<T> &p, const BlockCastT<T> &c,
-                               at::PhiloxCudaState rng, cudaStream_t stream)
+        template <class T, bool FOS>
+        void launch_pack_carrier(const BlockPackJob &j, const BlockFormatParamsT<T> &p, const BlockCastT<T> &c,
+                                 at::PhiloxCudaState rng, cudaStream_t stream)
         {
             mptorch::dispatch_round_mode(j.rm, [&](auto rm_c)
             {
                 constexpr RoundMode RM = decltype(rm_c)::value;
-                launch_pack_as<T, scalar_t, RM>(j, p, c, rng, stream);
+                launch_pack_as<T, RM, FOS>(j, p, c, rng, stream);
             });
         }
     } // namespace

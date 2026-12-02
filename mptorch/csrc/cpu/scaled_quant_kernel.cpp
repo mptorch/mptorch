@@ -2,14 +2,13 @@
 // superfp_quant_scaled and fixedpoint_quant_scaled. Each element is
 // multiplied by its scale, rounded to the format and divided by the scale
 // again, in one pass (common/scaled_quant_host.h states the operation and the
-// layout of the scales). They are a file of their own, with drivers of their
-// own, so that the elementwise quantizers' objects are what they were.
+// layout of the scales).
 //
-// The multiply and the divide are plain carrier operations, rounded to
-// nearest: setup.py's -ffp-contract=off keeps the compiler from fusing the
-// multiply into the cast's own arithmetic, so each rounds as torch's
-// elementwise mul and div do in mptorch.quant.ScaledQuant's unfused
-// spelling, which these kernels reproduce bit for bit.
+// Each shared-scale run stages chunks of up to SCALED_BLOCK elements into an
+// aligned carrier buffer, quantizes in place in carrier T (using SIMD vector
+// loops for eligible binaryK float32 formats), divides by the scale, and
+// converts back to the storage dtype. This instantiates every rounding mode
+// once per carrier (float or double) rather than once per storage dtype.
 
 #include "../common/cast_binaryK.h"
 #include "../common/cast_fixedpoint.h"
@@ -18,6 +17,7 @@
 #include "../common/modes.h"
 #include "../common/scaled_quant_host.h"
 #include "../common/stochastic_host.h"
+#include "binaryK_quant_vector.h"
 #include "utils.h"
 #include <ATen/ops/empty_like.h>
 #include <algorithm>
@@ -28,25 +28,128 @@ using namespace at;
 namespace
 {
 
-  // o[i] = quant(a[i], s) for i in [0, size), where s is element i's scale
-  // (scale_layout, common/scaled_quant_host.h), on ATen's thread pool. A chunk
-  // walks its range one run of a shared scale at a time, so the inner loop is
-  // quant_kernel's (cpu/utils.h) with the scale a constant of the run.
-  template <typename scalar_t, class Quant>
-  void scaled_kernel(const scalar_t *a, scalar_t *o, int64_t size, const carrier_t<scalar_t> *s,
-                     mptorch::ScaleLayout l, Quant quant)
+  constexpr int64_t SCALED_BLOCK = 1024;
+
+  mptorch::GemmDtype scaled_dtype_of(at::ScalarType st, const char *op)
+  {
+    switch (st)
+    {
+    case at::ScalarType::Float:
+      return mptorch::GemmDtype::Float;
+    case at::ScalarType::Double:
+      return mptorch::GemmDtype::Double;
+    case at::ScalarType::Half:
+      return mptorch::GemmDtype::Half;
+    case at::ScalarType::BFloat16:
+      return mptorch::GemmDtype::BFloat16;
+    default:
+      TORCH_CHECK_NOT_IMPLEMENTED(false, "\"", op, "\" not implemented for '", st, "'");
+    }
+  }
+
+  template <typename T>
+  inline void load_scaled_block(const void *a, mptorch::GemmDtype dt, int64_t off, int64_t n, T sv,
+                                T *__restrict__ buf)
+  {
+    if constexpr (std::is_same_v<T, double>)
+    {
+      (void)dt;
+      const double *__restrict__ src = static_cast<const double *>(a) + off;
+      for (int64_t k = 0; k < n; ++k)
+        buf[k] = src[k] * sv;
+    }
+    else
+    {
+      switch (dt)
+      {
+      case mptorch::GemmDtype::Half:
+      {
+        const at::Half *__restrict__ src = static_cast<const at::Half *>(a) + off;
+        for (int64_t k = 0; k < n; ++k)
+          buf[k] = static_cast<float>(src[k]) * sv;
+        break;
+      }
+      case mptorch::GemmDtype::BFloat16:
+      {
+        const at::BFloat16 *__restrict__ src = static_cast<const at::BFloat16 *>(a) + off;
+        for (int64_t k = 0; k < n; ++k)
+          buf[k] = static_cast<float>(src[k]) * sv;
+        break;
+      }
+      default:
+      {
+        const float *__restrict__ src = static_cast<const float *>(a) + off;
+        for (int64_t k = 0; k < n; ++k)
+          buf[k] = src[k] * sv;
+        break;
+      }
+      }
+    }
+  }
+
+  template <typename T>
+  inline void store_unscaled_block(void *o, mptorch::GemmDtype dt, int64_t off, int64_t n, T sv,
+                                   const T *__restrict__ buf)
+  {
+    if constexpr (std::is_same_v<T, double>)
+    {
+      (void)dt;
+      double *__restrict__ dst = static_cast<double *>(o) + off;
+      for (int64_t k = 0; k < n; ++k)
+        dst[k] = buf[k] / sv;
+    }
+    else
+    {
+      switch (dt)
+      {
+      case mptorch::GemmDtype::Half:
+      {
+        at::Half *__restrict__ dst = static_cast<at::Half *>(o) + off;
+        for (int64_t k = 0; k < n; ++k)
+          dst[k] = static_cast<at::Half>(buf[k] / sv);
+        break;
+      }
+      case mptorch::GemmDtype::BFloat16:
+      {
+        at::BFloat16 *__restrict__ dst = static_cast<at::BFloat16 *>(o) + off;
+        for (int64_t k = 0; k < n; ++k)
+          dst[k] = static_cast<at::BFloat16>(buf[k] / sv);
+        break;
+      }
+      default:
+      {
+        float *__restrict__ dst = static_cast<float *>(o) + off;
+        for (int64_t k = 0; k < n; ++k)
+          dst[k] = buf[k] / sv;
+        break;
+      }
+      }
+    }
+  }
+
+  // Deterministic scaled loop over carrier T. `quant_block(buf, n)` quantizes
+  // n elements of `buf` in place.
+  template <typename T, class QuantBlock>
+  void scaled_kernel_block(const void *a, void *o, mptorch::GemmDtype dt, int64_t size, const T *s,
+                           mptorch::ScaleLayout l, QuantBlock quant_block)
   {
     at::parallel_for(0, size, mptorch_cpu::quant_grain_size, [=](int64_t begin, int64_t end)
                      {
+      alignas(64) T buf[SCALED_BLOCK];
       int64_t row = begin / l.cols;
       int64_t col = begin - row * l.cols;
       for (int64_t i = begin; i < end;)
       {
         const int64_t blk = col / l.block;
         const int64_t stop = i + std::min(end - i, std::min((blk + 1) * l.block, l.cols) - col);
-        const carrier_t<scalar_t> sv = s[row * l.per_row + blk];
-        for (int64_t k = i; k < stop; ++k)
-          o[k] = quant(a[k], sv);
+        const T sv = s[row * l.per_row + blk];
+        for (int64_t pos = i; pos < stop; pos += SCALED_BLOCK)
+        {
+          const int64_t n = std::min(SCALED_BLOCK, stop - pos);
+          load_scaled_block<T>(a, dt, pos, n, sv, buf);
+          quant_block(buf, n);
+          store_unscaled_block<T>(o, dt, pos, n, sv, buf);
+        }
         col += stop - i;
         i = stop;
         if (col == l.cols)
@@ -57,17 +160,25 @@ namespace
       } });
   }
 
-  // The RoundMode::SR twin: element i also takes the random word that
-  // quant_kernel_sr (cpu/utils.h) gives element i of a call drawing `seed`,
-  // word i & 3 of Philox block i >> 2 (a float64 element the 64-bit word
-  // 2 * (i & 1) of block i >> 1), so the result is that of the elementwise
-  // quantizer on the scaled tensor, whatever the thread count.
-  template <typename scalar_t, class Quant>
-  void scaled_kernel_sr(const scalar_t *a, scalar_t *o, int64_t size, const carrier_t<scalar_t> *s,
-                        mptorch::ScaleLayout l, uint64_t seed, Quant quant)
+  template <typename T, class QuantElem>
+  void scaled_kernel(const void *a, void *o, mptorch::GemmDtype dt, int64_t size, const T *s,
+                     mptorch::ScaleLayout l, QuantElem quant)
+  {
+    scaled_kernel_block<T>(a, o, dt, size, s, l, [=](T *buf, int64_t n)
+                           {
+      for (int64_t k = 0; k < n; ++k)
+        buf[k] = quant(buf[k]); });
+  }
+
+  // RoundMode::SR twin over carrier T, keying each element's Philox word on
+  // its linear index `pos + k` exactly as quant_kernel_sr does.
+  template <typename T, class QuantSR>
+  void scaled_kernel_sr(const void *a, void *o, mptorch::GemmDtype dt, int64_t size, const T *s,
+                        mptorch::ScaleLayout l, uint64_t seed, QuantSR quant)
   {
     at::parallel_for(0, size, mptorch_cpu::quant_grain_size, [=](int64_t begin, int64_t end)
                      {
+      alignas(64) T buf[SCALED_BLOCK];
       PhiloxBlock blk_words;
       int64_t row = begin / l.cols;
       int64_t col = begin - row * l.cols;
@@ -75,21 +186,28 @@ namespace
       {
         const int64_t blk = col / l.block;
         const int64_t stop = i + std::min(end - i, std::min((blk + 1) * l.block, l.cols) - col);
-        const carrier_t<scalar_t> sv = s[row * l.per_row + blk];
-        for (int64_t k = i; k < stop; ++k)
+        const T sv = s[row * l.per_row + blk];
+        for (int64_t pos = i; pos < stop; pos += SCALED_BLOCK)
         {
-          if constexpr (std::is_same_v<scalar_t, double>)
+          const int64_t n = std::min(SCALED_BLOCK, stop - pos);
+          load_scaled_block<T>(a, dt, pos, n, sv, buf);
+          for (int64_t k = 0; k < n; ++k)
           {
-            if (k == begin || (k & 1) == 0)
-              blk_words = philox_block(seed, (uint64_t)(k >> 1), 0);
-            o[k] = quant(a[k], sv, blk_words.word64(2 * (int)(k & 1)));
+            const int64_t idx = pos + k;
+            if constexpr (std::is_same_v<T, double>)
+            {
+              if (idx == begin || (idx & 1) == 0)
+                blk_words = philox_block(seed, (uint64_t)(idx >> 1), 0);
+              buf[k] = quant(buf[k], blk_words.word64(2 * (int)(idx & 1)));
+            }
+            else
+            {
+              if (idx == begin || (idx & 3) == 0)
+                blk_words = philox_block(seed, (uint64_t)(idx >> 2), 0);
+              buf[k] = quant(buf[k], blk_words.word((int)(idx & 3)));
+            }
           }
-          else
-          {
-            if (k == begin || (k & 3) == 0)
-              blk_words = philox_block(seed, (uint64_t)(k >> 2), 0);
-            o[k] = quant(a[k], sv, blk_words.word((int)(k & 3)));
-          }
+          store_unscaled_block<T>(o, dt, pos, n, sv, buf);
         }
         col += stop - i;
         i = stop;
@@ -101,199 +219,216 @@ namespace
       } });
   }
 
-  template <typename scalar_t>
-  using word_of = typename FloatTraits<carrier_t<scalar_t>>::word_t;
+  template <typename T>
+  using word_of = typename FloatTraits<T>::word_t;
 
   // --- binaryK ---------------------------------------------------------------
 
-  template <typename scalar_t, bool IsSigned, class Cast>
-  void binaryK_scaled_run(const scalar_t *a, scalar_t *o, int64_t size, const carrier_t<scalar_t> *s,
-                          mptorch::ScaleLayout l, SubnormalsMode sm,
-                          const BinaryKParamsT<carrier_t<scalar_t>> &p, Cast cast)
+  template <typename T, bool IsSigned, class Cast>
+  void binaryK_scaled_run(const void *a, void *o, mptorch::GemmDtype dt, int64_t size, const T *s,
+                          mptorch::ScaleLayout l, SubnormalsMode sm, const BinaryKParamsT<T> &p,
+                          Cast cast)
   {
-    using T = carrier_t<scalar_t>;
-    scaled_kernel(a, o, size, s, l, [=](scalar_t x, T sv) -> scalar_t
-                  { return static_cast<scalar_t>(cast(static_cast<T>(x) * sv, IsSigned, sm, p) / sv); });
+    scaled_kernel<T>(a, o, dt, size, s, l, [=](T x) -> T { return cast(x, IsSigned, sm, p); });
   }
 
-  template <typename scalar_t, bool IsSigned>
-  void binaryK_scaled_impl(const scalar_t *a, scalar_t *o, int64_t size, const carrier_t<scalar_t> *s,
+  template <typename T, bool IsSigned>
+  void binaryK_scaled_impl(const void *a, void *o, mptorch::GemmDtype dt, int64_t size, const T *s,
                            mptorch::ScaleLayout l, int K, int P, int bias, RoundMode round_mode,
-                           SaturationMode saturation_mode, Domain domain,
-                           SubnormalsMode sm)
+                           SaturationMode saturation_mode, Domain domain, SubnormalsMode sm)
   {
-    const BinaryKParamsT<carrier_t<scalar_t>> p = make_binaryK_params<carrier_t<scalar_t>>(
+    const BinaryKParamsT<T> p = make_binaryK_params<T>(
         P - 1, IsSigned ? K - P : K - P + 1, bias, IsSigned, saturation_mode, domain,
         sm == SubnormalsMode::EXTENDED_NORMALS);
+    if constexpr (std::is_same_v<T, float> && IsSigned)
+    {
+      if (const mptorch_cpu::VectorQuantFn vfn =
+              mptorch_cpu::vector_quants.run[static_cast<int>(round_mode)])
+      {
+        if (mptorch_cpu::vector_quant_format(round_mode, sm, p))
+        {
+          scaled_kernel_block<float>(a, o, dt, size, s, l,
+                                     [=](float *buf, int64_t n) { vfn(buf, buf, n, p); });
+          return;
+        }
+      }
+    }
     switch (round_mode)
     {
     case RoundMode::RNE:
-      binaryK_scaled_run<scalar_t, IsSigned>(a, o, size, s, l, sm, p, [](auto v, bool sg, SubnormalsMode m, const auto &q)
-                                             { return cast_binaryK_nearest_even(v, sg, m, q); });
+      binaryK_scaled_run<T, IsSigned>(a, o, dt, size, s, l, sm, p,
+                                      [](auto v, bool sg, SubnormalsMode m, const auto &q)
+                                      { return cast_binaryK_nearest_even(v, sg, m, q); });
       break;
     case RoundMode::RNA:
-      binaryK_scaled_run<scalar_t, IsSigned>(a, o, size, s, l, sm, p, [](auto v, bool sg, SubnormalsMode m, const auto &q)
-                                             { return cast_binaryK_nearest_away(v, sg, m, q); });
+      binaryK_scaled_run<T, IsSigned>(a, o, dt, size, s, l, sm, p,
+                                      [](auto v, bool sg, SubnormalsMode m, const auto &q)
+                                      { return cast_binaryK_nearest_away(v, sg, m, q); });
       break;
     case RoundMode::RU:
-      binaryK_scaled_run<scalar_t, IsSigned>(a, o, size, s, l, sm, p, [](auto v, bool sg, SubnormalsMode m, const auto &q)
-                                             { return cast_binaryK_up(v, sg, m, q); });
+      binaryK_scaled_run<T, IsSigned>(a, o, dt, size, s, l, sm, p,
+                                      [](auto v, bool sg, SubnormalsMode m, const auto &q)
+                                      { return cast_binaryK_up(v, sg, m, q); });
       break;
     case RoundMode::RD:
-      binaryK_scaled_run<scalar_t, IsSigned>(a, o, size, s, l, sm, p, [](auto v, bool sg, SubnormalsMode m, const auto &q)
-                                             { return cast_binaryK_down(v, sg, m, q); });
+      binaryK_scaled_run<T, IsSigned>(a, o, dt, size, s, l, sm, p,
+                                      [](auto v, bool sg, SubnormalsMode m, const auto &q)
+                                      { return cast_binaryK_down(v, sg, m, q); });
       break;
     case RoundMode::RZ:
-      binaryK_scaled_run<scalar_t, IsSigned>(a, o, size, s, l, sm, p, [](auto v, bool sg, SubnormalsMode m, const auto &q)
-                                             { return cast_binaryK_zero(v, sg, m, q); });
+      binaryK_scaled_run<T, IsSigned>(a, o, dt, size, s, l, sm, p,
+                                      [](auto v, bool sg, SubnormalsMode m, const auto &q)
+                                      { return cast_binaryK_zero(v, sg, m, q); });
       break;
     default: // RO
-      binaryK_scaled_run<scalar_t, IsSigned>(a, o, size, s, l, sm, p, [](auto v, bool sg, SubnormalsMode m, const auto &q)
-                                             { return cast_binaryK_odd(v, sg, m, q); });
+      binaryK_scaled_run<T, IsSigned>(a, o, dt, size, s, l, sm, p,
+                                      [](auto v, bool sg, SubnormalsMode m, const auto &q)
+                                      { return cast_binaryK_odd(v, sg, m, q); });
       break;
     }
   }
 
-  template <typename scalar_t, bool IsSigned>
-  void binaryK_scaled_sr_impl(const scalar_t *a, scalar_t *o, int64_t size, const carrier_t<scalar_t> *s,
-                              mptorch::ScaleLayout l, int K, int P, int bias, int prng_bits, uint64_t seed,
-                              SaturationMode saturation_mode, Domain domain,
-                           SubnormalsMode sm)
+  template <typename T, bool IsSigned>
+  void binaryK_scaled_sr_impl(const void *a, void *o, mptorch::GemmDtype dt, int64_t size,
+                              const T *s, mptorch::ScaleLayout l, int K, int P, int bias,
+                              int prng_bits, uint64_t seed, SaturationMode saturation_mode,
+                              Domain domain, SubnormalsMode sm)
   {
-    using T = carrier_t<scalar_t>;
     const BinaryKParamsT<T> p = make_binaryK_params<T>(
         P - 1, IsSigned ? K - P : K - P + 1, bias, IsSigned, saturation_mode, domain,
         sm == SubnormalsMode::EXTENDED_NORMALS);
     const StochasticT<T> st = make_stochastic_binaryK<T>(p, sm, IsSigned, prng_bits);
-    scaled_kernel_sr(a, o, size, s, l, seed, [=](scalar_t x, T sv, word_of<scalar_t> rv) -> scalar_t
-                     { return static_cast<scalar_t>(
-                           cast_binaryK_stochastic(static_cast<T>(x) * sv, rv, st, IsSigned, sm, p) / sv); });
+    scaled_kernel_sr<T>(a, o, dt, size, s, l, seed, [=](T x, word_of<T> rv) -> T
+                        { return cast_binaryK_stochastic(x, rv, st, IsSigned, sm, p); });
   }
 
   // --- superfp ---------------------------------------------------------------
 
-  template <typename scalar_t, bool IsSigned, class Cast>
-  void superfp_scaled_run(const scalar_t *a, scalar_t *o, int64_t size, const carrier_t<scalar_t> *s,
-                          mptorch::ScaleLayout l, const SuperfpParamsT<carrier_t<scalar_t>> &p, Cast cast)
+  template <typename T, bool IsSigned, class Cast>
+  void superfp_scaled_run(const void *a, void *o, mptorch::GemmDtype dt, int64_t size, const T *s,
+                          mptorch::ScaleLayout l, const SuperfpParamsT<T> &p, Cast cast)
   {
-    using T = carrier_t<scalar_t>;
-    scaled_kernel(a, o, size, s, l, [=](scalar_t x, T sv) -> scalar_t
-                  { return static_cast<scalar_t>(cast(static_cast<T>(x) * sv, IsSigned, p) / sv); });
+    scaled_kernel<T>(a, o, dt, size, s, l, [=](T x) -> T { return cast(x, IsSigned, p); });
   }
 
-  template <typename scalar_t, bool IsSigned>
-  void superfp_scaled_impl(const scalar_t *a, scalar_t *o, int64_t size, const carrier_t<scalar_t> *s,
-                           mptorch::ScaleLayout l, int man_bits, int exp_bits, int normal_binades, int bias,
-                           RoundMode round_mode, SaturationMode saturation_mode,
+  template <typename T, bool IsSigned>
+  void superfp_scaled_impl(const void *a, void *o, mptorch::GemmDtype dt, int64_t size, const T *s,
+                           mptorch::ScaleLayout l, int man_bits, int exp_bits, int normal_binades,
+                           int bias, RoundMode round_mode, SaturationMode saturation_mode,
                            Domain domain)
   {
-    const SuperfpParamsT<carrier_t<scalar_t>> p = make_superfp_params<carrier_t<scalar_t>>(
-        man_bits, exp_bits, normal_binades, bias, IsSigned, saturation_mode, domain);
+    const SuperfpParamsT<T> p =
+        make_superfp_params<T>(man_bits, exp_bits, normal_binades, bias, IsSigned, saturation_mode,
+                               domain);
     switch (round_mode)
     {
     case RoundMode::RNE:
-      superfp_scaled_run<scalar_t, IsSigned>(a, o, size, s, l, p, [](auto v, bool sg, const auto &q)
-                                             { return cast_superfp_nearest_even(v, sg, q); });
+      superfp_scaled_run<T, IsSigned>(a, o, dt, size, s, l, p,
+                                      [](auto v, bool sg, const auto &q)
+                                      { return cast_superfp_nearest_even(v, sg, q); });
       break;
     case RoundMode::RNA:
-      superfp_scaled_run<scalar_t, IsSigned>(a, o, size, s, l, p, [](auto v, bool sg, const auto &q)
-                                             { return cast_superfp_nearest_away(v, sg, q); });
+      superfp_scaled_run<T, IsSigned>(a, o, dt, size, s, l, p,
+                                      [](auto v, bool sg, const auto &q)
+                                      { return cast_superfp_nearest_away(v, sg, q); });
       break;
     case RoundMode::RU:
-      superfp_scaled_run<scalar_t, IsSigned>(a, o, size, s, l, p, [](auto v, bool sg, const auto &q)
-                                             { return cast_superfp_up(v, sg, q); });
+      superfp_scaled_run<T, IsSigned>(a, o, dt, size, s, l, p,
+                                      [](auto v, bool sg, const auto &q)
+                                      { return cast_superfp_up(v, sg, q); });
       break;
     case RoundMode::RD:
-      superfp_scaled_run<scalar_t, IsSigned>(a, o, size, s, l, p, [](auto v, bool sg, const auto &q)
-                                             { return cast_superfp_down(v, sg, q); });
+      superfp_scaled_run<T, IsSigned>(a, o, dt, size, s, l, p,
+                                      [](auto v, bool sg, const auto &q)
+                                      { return cast_superfp_down(v, sg, q); });
       break;
     case RoundMode::RZ:
-      superfp_scaled_run<scalar_t, IsSigned>(a, o, size, s, l, p, [](auto v, bool sg, const auto &q)
-                                             { return cast_superfp_zero(v, sg, q); });
+      superfp_scaled_run<T, IsSigned>(a, o, dt, size, s, l, p,
+                                      [](auto v, bool sg, const auto &q)
+                                      { return cast_superfp_zero(v, sg, q); });
       break;
     default: // RO
-      superfp_scaled_run<scalar_t, IsSigned>(a, o, size, s, l, p, [](auto v, bool sg, const auto &q)
-                                             { return cast_superfp_odd(v, sg, q); });
+      superfp_scaled_run<T, IsSigned>(a, o, dt, size, s, l, p,
+                                      [](auto v, bool sg, const auto &q)
+                                      { return cast_superfp_odd(v, sg, q); });
       break;
     }
   }
 
-  template <typename scalar_t, bool IsSigned>
-  void superfp_scaled_sr_impl(const scalar_t *a, scalar_t *o, int64_t size, const carrier_t<scalar_t> *s,
-                              mptorch::ScaleLayout l, int man_bits, int exp_bits, int normal_binades,
-                              int bias, int prng_bits, uint64_t seed, SaturationMode saturation_mode,
-                           Domain domain)
+  template <typename T, bool IsSigned>
+  void superfp_scaled_sr_impl(const void *a, void *o, mptorch::GemmDtype dt, int64_t size,
+                              const T *s, mptorch::ScaleLayout l, int man_bits, int exp_bits,
+                              int normal_binades, int bias, int prng_bits, uint64_t seed,
+                              SaturationMode saturation_mode, Domain domain)
   {
-    using T = carrier_t<scalar_t>;
     const SuperfpParamsT<T> p = make_superfp_params<T>(man_bits, exp_bits, normal_binades, bias,
                                                        IsSigned, saturation_mode, domain);
     const StochasticT<T> st = make_stochastic_superfp<T>(p, IsSigned, prng_bits);
-    scaled_kernel_sr(a, o, size, s, l, seed, [=](scalar_t x, T sv, word_of<scalar_t> rv) -> scalar_t
-                     { return static_cast<scalar_t>(
-                           cast_superfp_stochastic(static_cast<T>(x) * sv, rv, st, IsSigned, p) / sv); });
+    scaled_kernel_sr<T>(a, o, dt, size, s, l, seed, [=](T x, word_of<T> rv) -> T
+                        { return cast_superfp_stochastic(x, rv, st, IsSigned, p); });
   }
 
   // --- fixed point -----------------------------------------------------------
 
-  template <typename scalar_t, bool IsSigned, class Cast>
-  void fixedpoint_scaled_run(const scalar_t *a, scalar_t *o, int64_t size, const carrier_t<scalar_t> *s,
-                             mptorch::ScaleLayout l, const FixedPointParamsT<carrier_t<scalar_t>> &p,
+  template <typename T, bool IsSigned, class Cast>
+  void fixedpoint_scaled_run(const void *a, void *o, mptorch::GemmDtype dt, int64_t size,
+                             const T *s, mptorch::ScaleLayout l, const FixedPointParamsT<T> &p,
                              Cast cast)
   {
-    using T = carrier_t<scalar_t>;
-    scaled_kernel(a, o, size, s, l, [=](scalar_t x, T sv) -> scalar_t
-                  { return static_cast<scalar_t>(cast(static_cast<T>(x) * sv, IsSigned, p) / sv); });
+    scaled_kernel<T>(a, o, dt, size, s, l, [=](T x) -> T { return cast(x, IsSigned, p); });
   }
 
-  template <typename scalar_t, bool IsSigned>
-  void fixedpoint_scaled_impl(const scalar_t *a, scalar_t *o, int64_t size, const carrier_t<scalar_t> *s,
-                              mptorch::ScaleLayout l, int wl, int fl, bool symmetric, RoundMode round_mode)
+  template <typename T, bool IsSigned>
+  void fixedpoint_scaled_impl(const void *a, void *o, mptorch::GemmDtype dt, int64_t size,
+                              const T *s, mptorch::ScaleLayout l, int wl, int fl, bool symmetric,
+                              RoundMode round_mode)
   {
-    const FixedPointParamsT<carrier_t<scalar_t>> p =
-        make_fixedpoint_params<carrier_t<scalar_t>>(wl, fl, IsSigned, symmetric);
+    const FixedPointParamsT<T> p = make_fixedpoint_params<T>(wl, fl, IsSigned, symmetric);
     switch (round_mode)
     {
     case RoundMode::RNE:
-      fixedpoint_scaled_run<scalar_t, IsSigned>(a, o, size, s, l, p, [](auto v, bool sg, const auto &q)
-                                                { return cast_fixedpoint_nearest_even(v, sg, q); });
+      fixedpoint_scaled_run<T, IsSigned>(a, o, dt, size, s, l, p,
+                                         [](auto v, bool sg, const auto &q)
+                                         { return cast_fixedpoint_nearest_even(v, sg, q); });
       break;
     case RoundMode::RNA:
-      fixedpoint_scaled_run<scalar_t, IsSigned>(a, o, size, s, l, p, [](auto v, bool sg, const auto &q)
-                                                { return cast_fixedpoint_nearest_away(v, sg, q); });
+      fixedpoint_scaled_run<T, IsSigned>(a, o, dt, size, s, l, p,
+                                         [](auto v, bool sg, const auto &q)
+                                         { return cast_fixedpoint_nearest_away(v, sg, q); });
       break;
     case RoundMode::RU:
-      fixedpoint_scaled_run<scalar_t, IsSigned>(a, o, size, s, l, p, [](auto v, bool sg, const auto &q)
-                                                { return cast_fixedpoint_up(v, sg, q); });
+      fixedpoint_scaled_run<T, IsSigned>(a, o, dt, size, s, l, p,
+                                         [](auto v, bool sg, const auto &q)
+                                         { return cast_fixedpoint_up(v, sg, q); });
       break;
     case RoundMode::RD:
-      fixedpoint_scaled_run<scalar_t, IsSigned>(a, o, size, s, l, p, [](auto v, bool sg, const auto &q)
-                                                { return cast_fixedpoint_down(v, sg, q); });
+      fixedpoint_scaled_run<T, IsSigned>(a, o, dt, size, s, l, p,
+                                         [](auto v, bool sg, const auto &q)
+                                         { return cast_fixedpoint_down(v, sg, q); });
       break;
     case RoundMode::RZ:
-      fixedpoint_scaled_run<scalar_t, IsSigned>(a, o, size, s, l, p, [](auto v, bool sg, const auto &q)
-                                                { return cast_fixedpoint_zero(v, sg, q); });
+      fixedpoint_scaled_run<T, IsSigned>(a, o, dt, size, s, l, p,
+                                         [](auto v, bool sg, const auto &q)
+                                         { return cast_fixedpoint_zero(v, sg, q); });
       break;
     default: // RO
-      fixedpoint_scaled_run<scalar_t, IsSigned>(a, o, size, s, l, p, [](auto v, bool sg, const auto &q)
-                                                { return cast_fixedpoint_odd(v, sg, q); });
+      fixedpoint_scaled_run<T, IsSigned>(a, o, dt, size, s, l, p,
+                                         [](auto v, bool sg, const auto &q)
+                                         { return cast_fixedpoint_odd(v, sg, q); });
       break;
     }
   }
 
-  template <typename scalar_t, bool IsSigned>
-  void fixedpoint_scaled_sr_impl(const scalar_t *a, scalar_t *o, int64_t size, const carrier_t<scalar_t> *s,
-                                 mptorch::ScaleLayout l, int wl, int fl, bool symmetric, int prng_bits,
-                                 uint64_t seed)
+  template <typename T, bool IsSigned>
+  void fixedpoint_scaled_sr_impl(const void *a, void *o, mptorch::GemmDtype dt, int64_t size,
+                                 const T *s, mptorch::ScaleLayout l, int wl, int fl, bool symmetric,
+                                 int prng_bits, uint64_t seed)
   {
-    using T = carrier_t<scalar_t>;
     const FixedPointParamsT<T> p = make_fixedpoint_params<T>(wl, fl, IsSigned, symmetric);
-    scaled_kernel_sr(a, o, size, s, l, seed, [=](scalar_t x, T sv, word_of<scalar_t> rv) -> scalar_t
-                     { return static_cast<scalar_t>(
-                           cast_fixedpoint_stochastic(static_cast<T>(x) * sv, rv, prng_bits, IsSigned, p) / sv); });
+    scaled_kernel_sr<T>(a, o, dt, size, s, l, seed, [=](T x, word_of<T> rv) -> T
+                        { return cast_fixedpoint_stochastic(x, rv, prng_bits, IsSigned, p); });
   }
 
-  // SR_B and SR_C run as SR, with the variant recorded in prng_bits
-  // (common/stochastic_host.h), as in every quantizer.
   int64_t canonical_round_mode(int64_t round_mode, int64_t &prng_bits, const char *op)
   {
     int variant;
@@ -305,13 +440,10 @@ namespace
 
 } // namespace
 
-// Each entry point makes its elementwise twin's format checks first, then the
-// scale operands' (common/scaled_quant_host.h), and copies a strided input
-// as its twin does. An empty tensor returns before any RNG state is drawn.
-
 Tensor binaryK_quantize_scaled_cpu(Tensor a, Tensor scale, int64_t block_size, int64_t K, int64_t P,
-                                   int64_t bias, int64_t prng_bits, bool is_signed, int64_t round_mode,
-                                   int64_t saturation_mode, int64_t subnormals_mode)
+                                   int64_t bias, int64_t prng_bits, bool is_signed,
+                                   int64_t round_mode, int64_t saturation_mode,
+                                   int64_t subnormals_mode)
 {
   const char *op = "binaryK_quant_scaled";
   mptorch::check_quantizer_format(
@@ -324,6 +456,7 @@ Tensor binaryK_quantize_scaled_cpu(Tensor a, Tensor scale, int64_t block_size, i
   const int64_t size = a_c.numel();
   if (size == 0)
     return o;
+  const mptorch::GemmDtype dt = scaled_dtype_of(a_c.scalar_type(), op);
   const mptorch::ScaleLayout l = mptorch::scale_layout(a_c, block_size);
   const RoundMode rm = static_cast<RoundMode>(canonical_round_mode(round_mode, prng_bits, op));
   const SaturationMode sat = saturation_of(static_cast<int>(saturation_mode));
@@ -332,29 +465,51 @@ Tensor binaryK_quantize_scaled_cpu(Tensor a, Tensor scale, int64_t block_size, i
   const int K_ = static_cast<int>(K), P_ = static_cast<int>(P), bias_ = static_cast<int>(bias);
   if (rm != RoundMode::SR)
   {
-    MPTORCH_DISPATCH_QUANT_TYPES(a_c.scalar_type(), "binaryK_quant_scaled", [&]
-                                 {
-      const scalar_t *pa = a_c.data_ptr<scalar_t>();
-      scalar_t *po = o.data_ptr<scalar_t>();
-      const carrier_t<scalar_t> *ps = s_c.data_ptr<carrier_t<scalar_t>>();
+    if (dt == mptorch::GemmDtype::Double)
+    {
+      const double *ps = s_c.data_ptr<double>();
       if (is_signed)
-        binaryK_scaled_impl<scalar_t, true>(pa, po, size, ps, l, K_, P_, bias_, rm, sat, dom, sub);
+        binaryK_scaled_impl<double, true>(a_c.data_ptr(), o.data_ptr(), dt, size, ps, l, K_, P_,
+                                          bias_, rm, sat, dom, sub);
       else
-        binaryK_scaled_impl<scalar_t, false>(pa, po, size, ps, l, K_, P_, bias_, rm, sat, dom, sub); });
+        binaryK_scaled_impl<double, false>(a_c.data_ptr(), o.data_ptr(), dt, size, ps, l, K_, P_,
+                                           bias_, rm, sat, dom, sub);
+    }
+    else
+    {
+      const float *ps = s_c.data_ptr<float>();
+      if (is_signed)
+        binaryK_scaled_impl<float, true>(a_c.data_ptr(), o.data_ptr(), dt, size, ps, l, K_, P_,
+                                         bias_, rm, sat, dom, sub);
+      else
+        binaryK_scaled_impl<float, false>(a_c.data_ptr(), o.data_ptr(), dt, size, ps, l, K_, P_,
+                                          bias_, rm, sat, dom, sub);
+    }
   }
   else
   {
     const uint64_t seed = draw_cpu_seed();
     const int prng = static_cast<int>(prng_bits);
-    MPTORCH_DISPATCH_QUANT_TYPES(a_c.scalar_type(), "binaryK_quant_scaled", [&]
-                                 {
-      const scalar_t *pa = a_c.data_ptr<scalar_t>();
-      scalar_t *po = o.data_ptr<scalar_t>();
-      const carrier_t<scalar_t> *ps = s_c.data_ptr<carrier_t<scalar_t>>();
+    if (dt == mptorch::GemmDtype::Double)
+    {
+      const double *ps = s_c.data_ptr<double>();
       if (is_signed)
-        binaryK_scaled_sr_impl<scalar_t, true>(pa, po, size, ps, l, K_, P_, bias_, prng, seed, sat, dom, sub);
+        binaryK_scaled_sr_impl<double, true>(a_c.data_ptr(), o.data_ptr(), dt, size, ps, l, K_, P_,
+                                             bias_, prng, seed, sat, dom, sub);
       else
-        binaryK_scaled_sr_impl<scalar_t, false>(pa, po, size, ps, l, K_, P_, bias_, prng, seed, sat, dom, sub); });
+        binaryK_scaled_sr_impl<double, false>(a_c.data_ptr(), o.data_ptr(), dt, size, ps, l, K_, P_,
+                                              bias_, prng, seed, sat, dom, sub);
+    }
+    else
+    {
+      const float *ps = s_c.data_ptr<float>();
+      if (is_signed)
+        binaryK_scaled_sr_impl<float, true>(a_c.data_ptr(), o.data_ptr(), dt, size, ps, l, K_, P_,
+                                            bias_, prng, seed, sat, dom, sub);
+      else
+        binaryK_scaled_sr_impl<float, false>(a_c.data_ptr(), o.data_ptr(), dt, size, ps, l, K_, P_,
+                                             bias_, prng, seed, sat, dom, sub);
+    }
   }
   return o;
 }
@@ -375,6 +530,7 @@ Tensor superfp_quantize_scaled_cpu(Tensor a, Tensor scale, int64_t block_size, i
   const int64_t size = a_c.numel();
   if (size == 0)
     return o;
+  const mptorch::GemmDtype dt = scaled_dtype_of(a_c.scalar_type(), op);
   const mptorch::ScaleLayout l = mptorch::scale_layout(a_c, block_size);
   const RoundMode rm = static_cast<RoundMode>(canonical_round_mode(round_mode, prng_bits, op));
   const SaturationMode sat = saturation_of(static_cast<int>(saturation_mode));
@@ -383,29 +539,51 @@ Tensor superfp_quantize_scaled_cpu(Tensor a, Tensor scale, int64_t block_size, i
   const int nb = static_cast<int>(normal_binades), b = static_cast<int>(bias);
   if (rm != RoundMode::SR)
   {
-    MPTORCH_DISPATCH_QUANT_TYPES(a_c.scalar_type(), "superfp_quant_scaled", [&]
-                                 {
-      const scalar_t *pa = a_c.data_ptr<scalar_t>();
-      scalar_t *po = o.data_ptr<scalar_t>();
-      const carrier_t<scalar_t> *ps = s_c.data_ptr<carrier_t<scalar_t>>();
+    if (dt == mptorch::GemmDtype::Double)
+    {
+      const double *ps = s_c.data_ptr<double>();
       if (is_signed)
-        superfp_scaled_impl<scalar_t, true>(pa, po, size, ps, l, m, e, nb, b, rm, sat, dom);
+        superfp_scaled_impl<double, true>(a_c.data_ptr(), o.data_ptr(), dt, size, ps, l, m, e, nb,
+                                          b, rm, sat, dom);
       else
-        superfp_scaled_impl<scalar_t, false>(pa, po, size, ps, l, m, e, nb, b, rm, sat, dom); });
+        superfp_scaled_impl<double, false>(a_c.data_ptr(), o.data_ptr(), dt, size, ps, l, m, e, nb,
+                                           b, rm, sat, dom);
+    }
+    else
+    {
+      const float *ps = s_c.data_ptr<float>();
+      if (is_signed)
+        superfp_scaled_impl<float, true>(a_c.data_ptr(), o.data_ptr(), dt, size, ps, l, m, e, nb, b,
+                                         rm, sat, dom);
+      else
+        superfp_scaled_impl<float, false>(a_c.data_ptr(), o.data_ptr(), dt, size, ps, l, m, e, nb,
+                                          b, rm, sat, dom);
+    }
   }
   else
   {
     const uint64_t seed = draw_cpu_seed();
     const int prng = static_cast<int>(prng_bits);
-    MPTORCH_DISPATCH_QUANT_TYPES(a_c.scalar_type(), "superfp_quant_scaled", [&]
-                                 {
-      const scalar_t *pa = a_c.data_ptr<scalar_t>();
-      scalar_t *po = o.data_ptr<scalar_t>();
-      const carrier_t<scalar_t> *ps = s_c.data_ptr<carrier_t<scalar_t>>();
+    if (dt == mptorch::GemmDtype::Double)
+    {
+      const double *ps = s_c.data_ptr<double>();
       if (is_signed)
-        superfp_scaled_sr_impl<scalar_t, true>(pa, po, size, ps, l, m, e, nb, b, prng, seed, sat, dom);
+        superfp_scaled_sr_impl<double, true>(a_c.data_ptr(), o.data_ptr(), dt, size, ps, l, m, e,
+                                             nb, b, prng, seed, sat, dom);
       else
-        superfp_scaled_sr_impl<scalar_t, false>(pa, po, size, ps, l, m, e, nb, b, prng, seed, sat, dom); });
+        superfp_scaled_sr_impl<double, false>(a_c.data_ptr(), o.data_ptr(), dt, size, ps, l, m, e,
+                                              nb, b, prng, seed, sat, dom);
+    }
+    else
+    {
+      const float *ps = s_c.data_ptr<float>();
+      if (is_signed)
+        superfp_scaled_sr_impl<float, true>(a_c.data_ptr(), o.data_ptr(), dt, size, ps, l, m, e, nb,
+                                            b, prng, seed, sat, dom);
+      else
+        superfp_scaled_sr_impl<float, false>(a_c.data_ptr(), o.data_ptr(), dt, size, ps, l, m, e,
+                                             nb, b, prng, seed, sat, dom);
+    }
   }
   return o;
 }
@@ -425,34 +603,57 @@ Tensor fixedpoint_quantize_scaled_cpu(Tensor a, Tensor scale, int64_t block_size
   const int64_t size = a_c.numel();
   if (size == 0)
     return o;
+  const mptorch::GemmDtype dt = scaled_dtype_of(a_c.scalar_type(), op);
   const mptorch::ScaleLayout l = mptorch::scale_layout(a_c, block_size);
   const RoundMode rm = static_cast<RoundMode>(canonical_round_mode(round_mode, prng_bits, op));
   const int wl_ = static_cast<int>(wl), fl_ = static_cast<int>(fl);
   if (rm != RoundMode::SR)
   {
-    MPTORCH_DISPATCH_QUANT_TYPES(a_c.scalar_type(), "fixedpoint_quant_scaled", [&]
-                                 {
-      const scalar_t *pa = a_c.data_ptr<scalar_t>();
-      scalar_t *po = o.data_ptr<scalar_t>();
-      const carrier_t<scalar_t> *ps = s_c.data_ptr<carrier_t<scalar_t>>();
+    if (dt == mptorch::GemmDtype::Double)
+    {
+      const double *ps = s_c.data_ptr<double>();
       if (is_signed)
-        fixedpoint_scaled_impl<scalar_t, true>(pa, po, size, ps, l, wl_, fl_, symmetric, rm);
+        fixedpoint_scaled_impl<double, true>(a_c.data_ptr(), o.data_ptr(), dt, size, ps, l, wl_,
+                                             fl_, symmetric, rm);
       else
-        fixedpoint_scaled_impl<scalar_t, false>(pa, po, size, ps, l, wl_, fl_, symmetric, rm); });
+        fixedpoint_scaled_impl<double, false>(a_c.data_ptr(), o.data_ptr(), dt, size, ps, l, wl_,
+                                              fl_, symmetric, rm);
+    }
+    else
+    {
+      const float *ps = s_c.data_ptr<float>();
+      if (is_signed)
+        fixedpoint_scaled_impl<float, true>(a_c.data_ptr(), o.data_ptr(), dt, size, ps, l, wl_, fl_,
+                                            symmetric, rm);
+      else
+        fixedpoint_scaled_impl<float, false>(a_c.data_ptr(), o.data_ptr(), dt, size, ps, l, wl_,
+                                             fl_, symmetric, rm);
+    }
   }
   else
   {
     const uint64_t seed = draw_cpu_seed();
     const int prng = static_cast<int>(prng_bits);
-    MPTORCH_DISPATCH_QUANT_TYPES(a_c.scalar_type(), "fixedpoint_quant_scaled", [&]
-                                 {
-      const scalar_t *pa = a_c.data_ptr<scalar_t>();
-      scalar_t *po = o.data_ptr<scalar_t>();
-      const carrier_t<scalar_t> *ps = s_c.data_ptr<carrier_t<scalar_t>>();
+    if (dt == mptorch::GemmDtype::Double)
+    {
+      const double *ps = s_c.data_ptr<double>();
       if (is_signed)
-        fixedpoint_scaled_sr_impl<scalar_t, true>(pa, po, size, ps, l, wl_, fl_, symmetric, prng, seed);
+        fixedpoint_scaled_sr_impl<double, true>(a_c.data_ptr(), o.data_ptr(), dt, size, ps, l, wl_,
+                                                fl_, symmetric, prng, seed);
       else
-        fixedpoint_scaled_sr_impl<scalar_t, false>(pa, po, size, ps, l, wl_, fl_, symmetric, prng, seed); });
+        fixedpoint_scaled_sr_impl<double, false>(a_c.data_ptr(), o.data_ptr(), dt, size, ps, l, wl_,
+                                                 fl_, symmetric, prng, seed);
+    }
+    else
+    {
+      const float *ps = s_c.data_ptr<float>();
+      if (is_signed)
+        fixedpoint_scaled_sr_impl<float, true>(a_c.data_ptr(), o.data_ptr(), dt, size, ps, l, wl_,
+                                               fl_, symmetric, prng, seed);
+      else
+        fixedpoint_scaled_sr_impl<float, false>(a_c.data_ptr(), o.data_ptr(), dt, size, ps, l, wl_,
+                                                fl_, symmetric, prng, seed);
+    }
   }
   return o;
 }

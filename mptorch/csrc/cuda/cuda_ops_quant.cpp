@@ -18,6 +18,7 @@ TORCH_LIBRARY_IMPL(mptorch, CUDA, m)
     MPT_CUDA_IMPL("superfp_quant_scaled", superfp_quantize_scaled_cuda);
     MPT_CUDA_IMPL("fixedpoint_quant_scaled", fixedpoint_quantize_scaled_cuda);
     MPT_CUDA_IMPL("narrow_float64", narrow_float64_cuda);
+    MPT_CUDA_IMPL("_compute_scale", compute_scale_cuda);
     MPT_CUDA_IMPL("block_pack", block_pack_cuda);
     MPT_CUDA_IMPL("block_unpack", block_unpack_cuda);
     MPT_CUDA_IMPL("block_quant", block_quantize_cuda);

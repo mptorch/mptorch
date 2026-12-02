@@ -10,7 +10,7 @@ the op's place. What is tested here:
 
 - **Coverage.** Every op has a Meta and an Autograd kernel. A workload of
   public-API calls on the CPU, recorded by a dispatch mode, reaches every op
-  whose kernels the build has: all 92 under ``MPTORCH_ODD_ACCUMULATED=1`` and
+  whose kernels the build has: all 93 under ``MPTORCH_ODD_ACCUMULATED=1`` and
   ``MPTORCH_COUNTING=1``.
 - **opcheck** on every recorded call: the schema's mutation and aliasing
   claims, the fake result against the real one (sizes, strides, dtype,
@@ -418,7 +418,7 @@ def _on_meta(args):
 
 def test_every_op_has_a_meta_and_an_autograd_kernel():
     names = _op_names()
-    assert len(names) == 92
+    assert len(names) == 93
     for key in ("Meta", "Autograd"):
         missing = [
             n
@@ -911,6 +911,10 @@ def _other_cases():
     return {
         "narrow input": _with("narrow_float64", a=x(4)),
         "narrow dtype": _with("narrow_float64", dtype=torch.float64),
+        "compute_scale input": _with("_compute_scale", amax=x(4).int()),
+        "compute_scale out_dtype": _with("_compute_scale", out_dtype=torch.float16),
+        "compute_scale target": _with("_compute_scale", target=0.0),
+        "compute_scale eps": _with("_compute_scale", eps=-1.0),
         "binaryK in place": _with("binaryK_quant_", a=x(4, 6).t()),
         "superfp in place": _with("superfp_quant_", a=x(4, 6).t()),
         "fixedpoint in place": _with("fixedpoint_quant_", a=x(4, 6).t()),
@@ -1015,7 +1019,9 @@ _BLOCK_IDS = [
     "gemm acc bias", "gemm acc bias past int", "gemm acc prng past int", "gemm acc saturation mode",
 ]  # fmt: skip
 _OTHER_IDS = [
-    "narrow input", "narrow dtype", "binaryK in place", "superfp in place", "fixedpoint in place",
+    "narrow input", "narrow dtype", "compute_scale input", "compute_scale out_dtype",
+    "compute_scale target", "compute_scale eps", "binaryK in place", "superfp in place",
+    "fixedpoint in place",
     "carrier_odd op", "carrier_odd shape", "carrier_odd dtype", "binaryK prng", "superfp prng",
     "fixedpoint prng", "stochastic_cast prng", "binaryK exp width", "superfp exp width",
     "fixedpoint magnitude width", "stochastic_cast exp width", "binaryK bias", "superfp bias",

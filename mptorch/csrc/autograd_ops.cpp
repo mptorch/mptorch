@@ -146,6 +146,7 @@ TORCH_LIBRARY_IMPL(mptorch, Autograd, m)
   m.impl("fixedpoint_quant", kernel());
   m.impl("fixedpoint_quant_", kernel());
   m.impl("narrow_float64", kernel());
+  m.impl("_compute_scale", kernel());
   m.impl("custom_matmul_binaryK", kernel());
   m.impl("custom_matmul_superfp", kernel());
   m.impl("custom_matmul_binaryK_fma", kernel());

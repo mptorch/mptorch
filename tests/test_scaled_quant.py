@@ -611,3 +611,62 @@ def test_the_op_on_its_own(device):
     if device == "cuda":
         with pytest.raises(RuntimeError, match="the scales are on cpu"):
             op(*_op_args(rows, s.cpu(), 4))
+
+
+def _ref_compute_scale(
+    amax: torch.Tensor, target: float, margin: int, eps: float, pow2: bool, out_dtype: torch.dtype
+) -> torch.Tensor:
+    a = amax.to(out_dtype)
+    s = target / a.clamp_min(eps)
+    if margin:
+        s = s / (2.0**margin)
+    ok = a.isfinite() & (a > 0) & s.isfinite() & (s > 0)
+    s = torch.where(ok, s, torch.ones_like(s))
+    if pow2:
+        s = torch.exp2(torch.floor(torch.log2(s)))
+    return s
+
+
+@pytest.mark.parametrize("device", available_devices)
+@pytest.mark.parametrize("in_dtype", [torch.float32, torch.float16, torch.bfloat16, torch.float64])
+@pytest.mark.parametrize("out_dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("pow2", [False, True])
+@pytest.mark.parametrize("margin", [0, 3, -2])
+def test_compute_scale_bit_identity(device, in_dtype, out_dtype, pow2, margin):
+    """``_compute_scale`` matches the reference PyTorch formula bit for bit
+    across normal, subnormal, zero, infinite, and NaN inputs."""
+    if device == "mps" and (in_dtype is torch.float64 or out_dtype is torch.float64):
+        pytest.skip("MPS has no float64")
+    vals = [
+        0.0,
+        -0.0,
+        1e-45,
+        1e-38,
+        1e-30,
+        1e-20,
+        1e-6,
+        0.25,
+        1.0,
+        1.5,
+        2.0,
+        3.75,
+        1e6,
+        1e20,
+        1e37,
+        float("inf"),
+        float("-inf"),
+        float("nan"),
+    ]
+    if in_dtype is torch.float64:
+        vals += [1e-320, 1e-308, 1e300, 1.7e308]
+    g = torch.Generator().manual_seed(17)
+    rand = (torch.rand(64, generator=g, dtype=torch.float64) * 5.0).tolist()
+    amax = torch.tensor(vals + rand, dtype=in_dtype, device=device).reshape(2, -1)
+    # Also exercise non-contiguous views.
+    amax_nc = amax.transpose(0, 1)
+    for t in (amax, amax_nc, amax[:, :0]):
+        got = torch.ops.mptorch._compute_scale.default(t, 448.0, margin, 1e-30, pow2, out_dtype)
+        want = _ref_compute_scale(t, 448.0, margin, 1e-30, pow2, out_dtype)
+        assert got.dtype is out_dtype
+        assert got.shape == t.shape
+        assert torch.equal(got, want)

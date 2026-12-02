@@ -10,6 +10,7 @@
 // computed and no RNG state drawn (common/meta_host.h states the rules and
 // their exceptions).
 
+#include "../common/compute_scale_host.h"
 #include "../common/meta_host.h"
 #include "../common/stochastic_cast_host.h"
 #include "meta_ops.h"
@@ -120,6 +121,16 @@ Tensor narrow_float64_meta(Tensor a, c10::ScalarType dtype)
   return at::empty_symint(a_c.sym_sizes(), a_c.options().dtype(dtype));
 }
 
+Tensor compute_scale_meta(Tensor amax, double target, int64_t margin, double eps, bool pow2,
+                          c10::ScalarType out_dtype)
+{
+  (void)margin;
+  (void)pow2;
+  mptorch::check_compute_scale_args(amax, target, eps, out_dtype);
+  const Tensor a_c = amax.contiguous();
+  return at::empty_symint(a_c.sym_sizes(), a_c.options().dtype(out_dtype));
+}
+
 std::tuple<Tensor, Tensor> block_pack_meta(Tensor x, c10::IntArrayRef fmt, double elem_max,
                                            double scale_max, double tensor_scale,
                                            int64_t round_mode)
@@ -191,6 +202,7 @@ TORCH_LIBRARY_IMPL(mptorch, Meta, m)
   m.impl("fixedpoint_quant", TORCH_FN(fixedpoint_quantize_meta));
   m.impl("fixedpoint_quant_", TORCH_FN(fixedpoint_quantize_meta_));
   m.impl("narrow_float64", TORCH_FN(narrow_float64_meta));
+  m.impl("_compute_scale", TORCH_FN(compute_scale_meta));
   m.impl("custom_matmul_binaryK", TORCH_FN(binaryK_matmul_meta));
   m.impl("custom_matmul_superfp", TORCH_FN(superfp_matmul_meta));
   m.impl("custom_matmul_binaryK_fma", TORCH_FN(binaryK_matmul_fma_meta));

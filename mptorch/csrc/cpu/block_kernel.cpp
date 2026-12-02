@@ -52,15 +52,7 @@ namespace
     const uint64_t seed = j.rm == RoundMode::SR ? draw_cpu_seed() : 0;
     if (is_four_over_six(c.scale_rounding))
       return mptorch::block_cpu::run_pack_fos(j, p, c, seed);
-    switch (j.dt)
-    {
-    case mptorch::GemmDtype::Half:
-      return pack_by_mode<at::Half>(j, p, c, seed);
-    case mptorch::GemmDtype::BFloat16:
-      return pack_by_mode<at::BFloat16>(j, p, c, seed);
-    default:
-      return pack_by_mode<float>(j, p, c, seed);
-    }
+    pack_by_mode<float>(j, p, c, seed);
   }
 
   void run_unpack(const BlockUnpackJob &j, const BlockFormatParams &p)

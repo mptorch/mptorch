@@ -5,6 +5,7 @@
 
 #include "../common/format_host.h"
 #include "../quant_ops.h"
+#include "binaryK_quant_vector.h"
 #include "pointwise_kernel.h"
 #include "pointwise_rne.h"
 #include <algorithm>
@@ -82,6 +83,22 @@ namespace
       } });
   }
 
+  void run_vec_blocks(const pw::BlockDriver<float> &driver, mptorch_cpu::VectorQuantFn vfn,
+                      const BinaryKParams &p)
+  {
+    at::parallel_for(0, driver.numel, mptorch_cpu::quant_grain_size, [&](int64_t begin, int64_t end)
+                     {
+      const pw::BlockDriver<float> d = driver;
+      alignas(64) float t[pw::POINTWISE_BLOCK];
+      for (int64_t j0 = begin; j0 < end; j0 += pw::POINTWISE_BLOCK)
+      {
+        const int64_t n = std::min(pw::POINTWISE_BLOCK, end - j0);
+        d.step_fn(d.ctx, j0, n, t);
+        vfn(t, t, n, p);
+        d.store_fn(d.o, j0, t, n);
+      } });
+  }
+
   // The format's cast in the call's round mode, around either step.
   struct Launch
   {
@@ -106,6 +123,24 @@ namespace
               K, P, bias, true, spec, saturation, domain, subnormals);
           if (r.p.fast_rne)
             return run_rne_blocks(c, r);
+        }
+      }
+      if constexpr (std::is_same_v<T, float>)
+      {
+        if (is_signed && rm != RoundMode::SR)
+        {
+          if (const mptorch_cpu::VectorQuantFn vfn =
+                  mptorch_cpu::vector_quants.run[static_cast<int>(rm)])
+          {
+            const BinaryKParams p = make_binaryK_params<float>(
+                P - 1, K - P, bias, true, saturation, domain,
+                subnormals == SubnormalsMode::EXTENDED_NORMALS);
+            if (mptorch_cpu::vector_quant_format(rm, subnormals, p))
+            {
+              run_vec_blocks(pw::make_driver(c), vfn, p);
+              return;
+            }
+          }
         }
       }
       auto make = [&](auto m)

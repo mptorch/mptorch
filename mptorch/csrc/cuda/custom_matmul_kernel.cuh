@@ -51,6 +51,7 @@
 #include <cuda_bf16.h>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace mptorch::gemm_cuda
 {
@@ -227,6 +228,89 @@ namespace mptorch::gemm_cuda
         return off < 0 ? T(0) : load_elem<T>(B, off, dt);
     }
 
+    // Compact per-thread convolution state stored in dynamic shared memory when
+    // RUNTIME_SRC is true and src.kind == TileKind::Conv, keeping dense GEMM
+    // register pressure completely free of conv state across the K-loop.
+    struct ConvThreadState
+    {
+        int64_t a_row;
+        mptorch::gemm::ConvCol col;
+        int64_t res_col;
+    };
+
+    template <class T>
+    __device__ __forceinline__ T gather_a_state(const void *A, mptorch::GemmDtype dt,
+                                                const mptorch::gemm::ConvGeom &g,
+                                                const ConvThreadState &ct, int64_t k)
+    {
+        return load_elem<T>(A, ct.a_row + mptorch::gemm::conv_a_k(g, static_cast<int32_t>(k)), dt);
+    }
+
+    template <class T>
+    __device__ __forceinline__ T gather_b_state(const void *B, mptorch::GemmDtype dt,
+                                                const mptorch::gemm::ConvGeom &g,
+                                                const ConvThreadState &ct, int64_t k)
+    {
+        const int64_t off = mptorch::gemm::conv_b_offset(
+            g, ct.col, mptorch::gemm::conv_b_k(g, static_cast<int32_t>(k)));
+        return off < 0 ? T(0) : load_elem<T>(B, off, dt);
+    }
+
+    template <class T>
+    struct BlockPair
+    {
+        mptorch::gemm::BlockOperandT<T> a;
+        mptorch::gemm::BlockOperandT<T> b;
+    };
+
+    template <class T>
+    struct TileSource
+    {
+        TileKind kind;
+        union
+        {
+            mptorch::gemm::ConvGeom conv;
+            BlockPair<T> block;
+        };
+
+        __host__ __device__ TileSource() : kind(TileKind::Dense) {}
+    };
+
+    static_assert(std::is_trivially_copyable_v<TileSource<float>>, "TileSource<float> must be trivially copyable");
+    static_assert(std::is_trivially_copyable_v<TileSource<double>>, "TileSource<double> must be trivially copyable");
+
+    template <bool RUNTIME_SRC, class T>
+    struct SrcArg
+    {
+    };
+
+    template <class T>
+    struct SrcArg<true, T>
+    {
+        TileSource<T> src;
+    };
+
+    template <class T>
+    inline TileSource<T> make_tile_source(const TileSourceRef &ref)
+    {
+        TileSource<T> ts;
+        ts.kind = ref.kind;
+        if (ref.kind == TileKind::Conv)
+            ts.conv = *ref.conv;
+        else if (ref.kind == TileKind::Block)
+        {
+            ts.block.a = *static_cast<const mptorch::gemm::BlockOperandT<T> *>(ref.block_a);
+            ts.block.b = *static_cast<const mptorch::gemm::BlockOperandT<T> *>(ref.block_b);
+        }
+        return ts;
+    }
+
+    __device__ __forceinline__ unsigned char *dyn_smem_ptr()
+    {
+        extern __shared__ unsigned char dyn_smem[];
+        return dyn_smem;
+    }
+
     // A blocked policy's decode tables (the block GEMM; filled by
     // common/gemm_block.h's fill_block_table), A's and then B's, in shared
     // memory, which the thread block fills before its first tile load. Any
@@ -282,7 +366,7 @@ namespace mptorch::gemm_cuda
     // double the kernel count, and the single-format path keeps its speed.
     // Measured on an RTX 4060 Laptop GPU, with a copy of this kernel with and
     // without the lookup compiled in.
-    template <bool MIXED, class Accumulator>
+    template <bool MIXED, bool RUNTIME_SRC, class Accumulator>
     __global__ __launch_bounds__(BLOCKSIZE * BLOCKSIZE)
     void custom_matmul_kernel(
         const void *__restrict__ A, const void *__restrict__ B, void *__restrict__ C,
@@ -292,7 +376,8 @@ namespace mptorch::gemm_cuda
         Accumulator acc_proto, bool use_rng, at::PhiloxCudaState rng_args,
         PaletteArg<MIXED, typename Accumulator::mac_type> pal,
         const int32_t *__restrict__ prec_idx, int64_t idx_row_stride, int64_t idx_col_stride,
-        int64_t idx_batch_stride)
+        int64_t idx_batch_stride,
+        SrcArg<RUNTIME_SRC, typename Accumulator::value_t> src_arg)
     {
         // The carrier: every operand is loaded into it, every step is
         // computed in it, and the output is stored from it. The two double
@@ -339,15 +424,50 @@ namespace mptorch::gemm_cuda
         // `if constexpr`, and for any other policy this is an empty object,
         // so the other ops' device functions compile to the bytes they would
         // without it.
-        constexpr bool GATHERED = mptorch::gemm::is_gathered_v<Accumulator>;
+        constexpr bool GATHERED = !RUNTIME_SRC && mptorch::gemm::is_gathered_v<Accumulator>;
         [[maybe_unused]] const auto ct = conv_thread<GATHERED>(acc_proto, bId, rId, cId);
 
         // A blocked policy (the block GEMM; common/gemm_block.h) decodes its
         // block-format operands in the tile loads, at the two offsets above,
         // which are in bytes for it. Its branches come after the dense ones,
         // behind `if constexpr`, for the same reason as the gathered ones.
-        constexpr bool BLOCKED = mptorch::gemm::is_blocked_v<Accumulator>;
+        constexpr bool BLOCKED = !RUNTIME_SRC && mptorch::gemm::is_blocked_v<Accumulator>;
         [[maybe_unused]] const auto blk_tables = block_tables<BLOCKED>(acc_proto);
+
+        // Runtime tile source setup (when RUNTIME_SRC is true): Conv stores its
+        // per-thread address state in dynamic shared memory (zero registers
+        // held across the K-loop for dense launches); Block fills its decode
+        // tables in dynamic shared memory. Dense launches allocate 0 dynamic
+        // shared memory.
+        int64_t runtime_conv_b = 0;
+        int32_t runtime_conv_grp = 0;
+        if constexpr (RUNTIME_SRC)
+        {
+            if (src_arg.src.kind == TileKind::Conv)
+            {
+                const mptorch::gemm::ConvGeom &g = src_arg.src.conv;
+                mptorch::gemm::conv_batch(g, bId, runtime_conv_b, runtime_conv_grp);
+                ConvThreadState st;
+                st.a_row = mptorch::gemm::conv_a_row(g, runtime_conv_grp, rId);
+                st.col = mptorch::gemm::conv_b_col(g, runtime_conv_b, runtime_conv_grp, static_cast<int32_t>(cId));
+                st.res_col = mptorch::gemm::conv_result_col(g, static_cast<int32_t>(cId));
+                reinterpret_cast<ConvThreadState *>(dyn_smem_ptr())[threadIdx.x] = st;
+            }
+            else if constexpr (!MIXED)
+            {
+                if (src_arg.src.kind == TileKind::Block)
+                {
+                    constexpr int NB = mptorch::gemm::BLOCK_TABLE;
+                    T *tables = reinterpret_cast<T *>(dyn_smem_ptr());
+                    for (int i = threadIdx.x; i < NB; i += blockDim.x)
+                    {
+                        mptorch::gemm::fill_block_table<T>(tables, i, src_arg.src.block.a.p);
+                        mptorch::gemm::fill_block_table<T>(tables + 2 * NB, i, src_arg.src.block.b.p);
+                    }
+                    __syncthreads();
+                }
+            }
+        }
 
         Accumulator acc = acc_proto;
 
@@ -375,7 +495,26 @@ namespace mptorch::gemm_cuda
         // at least one format.
         if constexpr (MIXED)
         {
-            if constexpr (!GATHERED)
+            if constexpr (RUNTIME_SRC)
+            {
+                if (rId < M && cId < N)
+                {
+                    if (src_arg.src.kind == TileKind::Conv)
+                    {
+                        const int64_t res_col =
+                            reinterpret_cast<const ConvThreadState *>(dyn_smem_ptr())[threadIdx.x].res_col;
+                        acc.mac = pal.slot(prec_idx[runtime_conv_b * idx_batch_stride +
+                                                    mptorch::gemm::conv_result_row(runtime_conv_grp, M, rId) * idx_row_stride +
+                                                    res_col * idx_col_stride]);
+                    }
+                    else
+                    {
+                        acc.mac = pal.slot(prec_idx[bId * idx_batch_stride + rId * idx_row_stride +
+                                                    cId * idx_col_stride]);
+                    }
+                }
+            }
+            else if constexpr (!GATHERED)
             {
                 if (rId < M && cId < N)
                     acc.mac = pal.slot(prec_idx[bId * idx_batch_stride + rId * idx_row_stride +
@@ -395,7 +534,41 @@ namespace mptorch::gemm_cuda
 
         // Stage the first tiles of A and B in buffer 0; a thread whose
         // element lies outside the operand loads 0.
-        if constexpr (!GATHERED && !BLOCKED)
+        if constexpr (RUNTIME_SRC)
+        {
+            if (src_arg.src.kind == TileKind::Dense)
+            {
+                As[0][threadRow * BLOCKSIZE + threadCol] =
+                    (rId < M && threadCol < K) ? load_a<T>(A, dt, M, K, trans_a, rId, threadCol, aOff) : T(0);
+                Bs[0][threadRow * BLOCKSIZE + threadCol] =
+                    (threadRow < K && cId < N) ? load_b<T>(B, dt, K, N, trans_b, threadRow, cId, bOff) : T(0);
+            }
+            else if (src_arg.src.kind == TileKind::Conv)
+            {
+                const mptorch::gemm::ConvGeom &g = src_arg.src.conv;
+                const ConvThreadState st =
+                    reinterpret_cast<const ConvThreadState *>(dyn_smem_ptr())[threadIdx.x];
+                As[0][threadRow * BLOCKSIZE + threadCol] =
+                    (rId < M && threadCol < K) ? gather_a_state<T>(A, dt, g, st, threadCol) : T(0);
+                Bs[0][threadRow * BLOCKSIZE + threadCol] =
+                    (threadRow < K && cId < N) ? gather_b_state<T>(B, dt, g, st, threadRow) : T(0);
+            }
+            else if constexpr (!MIXED)
+            {
+                const T *tables = reinterpret_cast<const T *>(dyn_smem_ptr());
+                As[0][threadRow * BLOCKSIZE + threadCol] =
+                    (rId < M && threadCol < K)
+                        ? mptorch::gemm::block_load_table<T>(A, src_arg.src.block.a, tables, bId, aOff, rId, threadCol)
+                        : T(0);
+                Bs[0][threadRow * BLOCKSIZE + threadCol] =
+                    (threadRow < K && cId < N)
+                        ? mptorch::gemm::block_load_table<T>(B, src_arg.src.block.b,
+                                                             tables + 2 * mptorch::gemm::BLOCK_TABLE,
+                                                             bId, bOff, cId, threadRow)
+                        : T(0);
+            }
+        }
+        else if constexpr (!GATHERED && !BLOCKED)
         {
             As[0][threadRow * BLOCKSIZE + threadCol] =
                 (rId < M && threadCol < K) ? load_a<T>(A, dt, M, K, trans_a, rId, threadCol, aOff) : 0.0f;
@@ -497,7 +670,42 @@ namespace mptorch::gemm_cuda
             if (t + 1 < numTiles)
             {
                 int64_t nextK = (t + 1) * BLOCKSIZE;
-                if constexpr (!GATHERED && !BLOCKED)
+                if constexpr (RUNTIME_SRC)
+                {
+                    if (src_arg.src.kind == TileKind::Dense)
+                    {
+                        As[(t + 1) % 2][threadRow * BLOCKSIZE + threadCol] =
+                            (rId < M && nextK + threadCol < K) ? load_a<T>(A, dt, M, K, trans_a, rId, nextK + threadCol, aOff) : T(0);
+                        Bs[(t + 1) % 2][threadRow * BLOCKSIZE + threadCol] =
+                            (nextK + threadRow < K && cId < N) ? load_b<T>(B, dt, K, N, trans_b, nextK + threadRow, cId, bOff) : T(0);
+                    }
+                    else if (src_arg.src.kind == TileKind::Conv)
+                    {
+                        const mptorch::gemm::ConvGeom &g = src_arg.src.conv;
+                        const ConvThreadState st =
+                            reinterpret_cast<const ConvThreadState *>(dyn_smem_ptr())[threadIdx.x];
+                        As[(t + 1) % 2][threadRow * BLOCKSIZE + threadCol] =
+                            (rId < M && nextK + threadCol < K) ? gather_a_state<T>(A, dt, g, st, nextK + threadCol) : T(0);
+                        Bs[(t + 1) % 2][threadRow * BLOCKSIZE + threadCol] =
+                            (nextK + threadRow < K && cId < N) ? gather_b_state<T>(B, dt, g, st, nextK + threadRow) : T(0);
+                    }
+                    else if constexpr (!MIXED)
+                    {
+                        const T *tables = reinterpret_cast<const T *>(dyn_smem_ptr());
+                        As[(t + 1) % 2][threadRow * BLOCKSIZE + threadCol] =
+                            (rId < M && nextK + threadCol < K)
+                                ? mptorch::gemm::block_load_table<T>(A, src_arg.src.block.a, tables, bId, aOff, rId,
+                                                                     nextK + threadCol)
+                                : T(0);
+                        Bs[(t + 1) % 2][threadRow * BLOCKSIZE + threadCol] =
+                            (nextK + threadRow < K && cId < N)
+                                ? mptorch::gemm::block_load_table<T>(B, src_arg.src.block.b,
+                                                                     tables + 2 * mptorch::gemm::BLOCK_TABLE, bId,
+                                                                     bOff, cId, nextK + threadRow)
+                                : T(0);
+                    }
+                }
+                else if constexpr (!GATHERED && !BLOCKED)
                 {
                     As[(t + 1) % 2][threadRow * BLOCKSIZE + threadCol] =
                         (rId < M && nextK + threadCol < K) ? load_a<T>(A, dt, M, K, trans_a, rId, nextK + threadCol, aOff) : 0.0f;
@@ -543,7 +751,19 @@ namespace mptorch::gemm_cuda
         // before.
         if constexpr (!requires { Accumulator::int_result; })
         {
-            if constexpr (!GATHERED)
+            if constexpr (RUNTIME_SRC)
+            {
+                if (rId < M && cId < N)
+                {
+                    const int64_t out =
+                        (src_arg.src.kind == TileKind::Conv)
+                            ? (bId * M + rId) * src_arg.src.conv.res_N +
+                                  reinterpret_cast<const ConvThreadState *>(dyn_smem_ptr())[threadIdx.x].res_col
+                            : (bId * M + rId) * N + cId;
+                    store_elem<T>(C, out, dt, acc.finalize());
+                }
+            }
+            else if constexpr (!GATHERED)
             {
                 if (rId < M && cId < N)
                     store_elem<T>(C, (bId * M + rId) * N + cId, dt, acc.finalize());
@@ -562,7 +782,14 @@ namespace mptorch::gemm_cuda
             if (rId < M && cId < N)
             {
                 int64_t out;
-                if constexpr (!GATHERED)
+                if constexpr (RUNTIME_SRC)
+                {
+                    out = (src_arg.src.kind == TileKind::Conv)
+                              ? (bId * M + rId) * src_arg.src.conv.res_N +
+                                    reinterpret_cast<const ConvThreadState *>(dyn_smem_ptr())[threadIdx.x].res_col
+                              : (bId * M + rId) * N + cId;
+                }
+                else if constexpr (!GATHERED)
                     out = (bId * M + rId) * N + cId;
                 else
                     out = (bId * M + rId) * acc_proto.geom.res_N + ct.res_col;
@@ -620,7 +847,7 @@ namespace mptorch::gemm_cuda
                                  ", batch = " + std::to_string(batch));
     }
 
-    template <bool MIXED = false, class Accumulator>
+    template <bool MIXED = false, bool RUNTIME_SRC = false, class Accumulator>
     void launch_custom_matmul(const void *a, const void *b, void *c, mptorch::GemmDtype dt,
                               int64_t M, int64_t K, int64_t N, bool trans_a, bool trans_b,
                               int64_t batch, int64_t stride_a, int64_t stride_b,
@@ -629,13 +856,23 @@ namespace mptorch::gemm_cuda
                               PaletteArg<MIXED, typename Accumulator::mac_type> pal = {},
                               const int32_t *prec_idx = nullptr,
                               int64_t idx_row_stride = 0, int64_t idx_col_stride = 0,
-                              int64_t idx_batch_stride = 0)
+                              int64_t idx_batch_stride = 0,
+                              SrcArg<RUNTIME_SRC, typename Accumulator::value_t> src_arg = {})
     {
+        using T = typename Accumulator::value_t;
         constexpr int64_t MAX_GRID_Y = 65535;
         constexpr int64_t MAX_GRID_Z = 65535;
         const int64_t row_tiles = (M + BLOCKSIZE - 1) / BLOCKSIZE;
         dim3 block_dim(static_cast<unsigned>((N + BLOCKSIZE - 1) / BLOCKSIZE), 1u, 1u);
         dim3 thread_dim(BLOCKSIZE * BLOCKSIZE);
+        size_t smem_bytes = 0;
+        if constexpr (RUNTIME_SRC)
+        {
+            if (src_arg.src.kind == TileKind::Conv)
+                smem_bytes = static_cast<size_t>(BLOCKSIZE * BLOCKSIZE) * sizeof(ConvThreadState);
+            else if (src_arg.src.kind == TileKind::Block)
+                smem_bytes = static_cast<size_t>(4 * mptorch::gemm::BLOCK_TABLE) * sizeof(T);
+        }
         for (int64_t base = 0; base < batch; base += MAX_GRID_Z)
         {
             const int64_t left = batch - base;
@@ -644,10 +881,10 @@ namespace mptorch::gemm_cuda
             {
                 const int64_t rows_left = row_tiles - row_base;
                 block_dim.y = static_cast<unsigned>(rows_left < MAX_GRID_Y ? rows_left : MAX_GRID_Y);
-                custom_matmul_kernel<MIXED, Accumulator><<<block_dim, thread_dim, 0, stream>>>(
+                custom_matmul_kernel<MIXED, RUNTIME_SRC, Accumulator><<<block_dim, thread_dim, smem_bytes, stream>>>(
                     a, b, c, dt, M, K, N, trans_a, trans_b, base, row_base, stride_a, stride_b,
                     acc_proto, use_rng, rng_args,
-                    pal, prec_idx, idx_row_stride, idx_col_stride, idx_batch_stride);
+                    pal, prec_idx, idx_row_stride, idx_col_stride, idx_batch_stride, src_arg);
                 const cudaError_t err = cudaGetLastError();
                 if (err != cudaSuccess)
                     throw_launch_error(err, M, K, N, batch);
@@ -664,6 +901,10 @@ namespace mptorch::gemm_cuda
     template <class T, class Args>
     void CudaBackend::launch_as(const GemmShape &s, const Args &args, const LaunchContext &ctx)
     {
+        constexpr bool RUNTIME_SRC = std::is_same_v<T, double>;
+        SrcArg<RUNTIME_SRC, T> src_arg{};
+        if constexpr (RUNTIME_SRC)
+            src_arg.src = make_tile_source<T>(ctx.tile_src);
         mptorch::dispatch_round_mode(s.rm, [&](auto rm_c)
         {
             constexpr RoundMode RM = decltype(rm_c)::value;
@@ -671,20 +912,23 @@ namespace mptorch::gemm_cuda
             {
                 args.template with_palette<T, RM>([&](auto acc, const auto &pal)
                 {
-                    launch_custom_matmul<true>(s.a, s.b, s.c, s.dt, s.M, s.K, s.N, s.trans_a,
-                                               s.trans_b, s.batch, s.stride_a, s.stride_b,
-                                               acc, s.use_rng, ctx.rng, ctx.stream,
-                                               pal, s.prec_idx, s.idx_row_stride, s.idx_col_stride,
-                                               s.idx_batch_stride);
+                    launch_custom_matmul<true, RUNTIME_SRC>(
+                        s.a, s.b, s.c, s.dt, s.M, s.K, s.N, s.trans_a,
+                        s.trans_b, s.batch, s.stride_a, s.stride_b,
+                        acc, s.use_rng, ctx.rng, ctx.stream,
+                        pal, s.prec_idx, s.idx_row_stride, s.idx_col_stride,
+                        s.idx_batch_stride, src_arg);
                 });
             }
             else
             {
                 args.template with_accumulator<T, RM>([&](auto acc)
                 {
-                    launch_custom_matmul(s.a, s.b, s.c, s.dt, s.M, s.K, s.N, s.trans_a, s.trans_b,
-                                         s.batch, s.stride_a, s.stride_b,
-                                         acc, s.use_rng, ctx.rng, ctx.stream);
+                    launch_custom_matmul<false, RUNTIME_SRC>(
+                        s.a, s.b, s.c, s.dt, s.M, s.K, s.N, s.trans_a, s.trans_b,
+                        s.batch, s.stride_a, s.stride_b,
+                        acc, s.use_rng, ctx.rng, ctx.stream,
+                        {}, nullptr, 0, 0, 0, src_arg);
                 });
             }
         });
@@ -692,21 +936,24 @@ namespace mptorch::gemm_cuda
 
     // The same body for the GEMM ops under KAHAN, BLOCK and TREE: the
     // algorithm ALG is a template parameter, and args builds the accumulator
-    // for it. Instantiated by the cuda/inst/custom_matmul_*_{kahan,block,tree}*
-    // units.
+    // for it. Uses RUNTIME_SRC = true so conv and block GEMMs share these
+    // instantiations. Instantiated by cuda/inst/custom_matmul_*_{kahan,block,tree}*.
     template <class T, AccumulateAlgorithm ALG, class Base>
     void CudaBackend::launch_accumulated_as(const GemmShape &s,
                                             const mptorch::gemm::AccumulateArgs<Base> &args,
                                             const LaunchContext &ctx)
     {
+        SrcArg<true, T> src_arg{make_tile_source<T>(ctx.tile_src)};
         mptorch::dispatch_round_mode(s.rm, [&](auto rm_c)
         {
             constexpr RoundMode RM = decltype(rm_c)::value;
             args.template with_accumulator<T, RM, ALG>([&](auto acc)
             {
-                launch_custom_matmul(s.a, s.b, s.c, s.dt, s.M, s.K, s.N, s.trans_a, s.trans_b,
-                                     s.batch, s.stride_a, s.stride_b,
-                                     acc, s.use_rng, ctx.rng, ctx.stream);
+                launch_custom_matmul<false, true>(
+                    s.a, s.b, s.c, s.dt, s.M, s.K, s.N, s.trans_a, s.trans_b,
+                    s.batch, s.stride_a, s.stride_b,
+                    acc, s.use_rng, ctx.rng, ctx.stream,
+                    {}, nullptr, 0, 0, 0, src_arg);
             });
         });
     }

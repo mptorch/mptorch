@@ -52,28 +52,14 @@ namespace mptorch::block_cuda
     void launch_block_pack(const BlockPackJob &j, const BlockFormatParams &p, const BlockCast &c,
                            at::PhiloxCudaState rng, cudaStream_t stream)
     {
-        switch (j.dt)
-        {
-        case mptorch::GemmDtype::Half:
-            return launch_pack_dtype<float, at::Half>(j, p, c, rng, stream);
-        case mptorch::GemmDtype::BFloat16:
-            return launch_pack_dtype<float, at::BFloat16>(j, p, c, rng, stream);
-        default:
-            return launch_pack_dtype<float, float>(j, p, c, rng, stream);
-        }
+        if (is_four_over_six(c.scale_rounding))
+            return launch_block_pack_fos(j, p, c, rng, stream);
+        launch_pack_carrier<float, false>(j, p, c, rng, stream);
     }
 
     void launch_block_unpack(const BlockUnpackJob &j, const BlockFormatParams &p, cudaStream_t stream)
     {
         const unsigned grid = grid_of((j.batch * j.rows * j.cols + THREADS - 1) / THREADS);
-        switch (j.dt)
-        {
-        case mptorch::GemmDtype::Half:
-            return block_unpack_kernel<float, at::Half><<<grid, THREADS, 0, stream>>>(j, p);
-        case mptorch::GemmDtype::BFloat16:
-            return block_unpack_kernel<float, at::BFloat16><<<grid, THREADS, 0, stream>>>(j, p);
-        default:
-            return block_unpack_kernel<float, float><<<grid, THREADS, 0, stream>>>(j, p);
-        }
+        block_unpack_kernel<float><<<grid, THREADS, 0, stream>>>(j, p);
     }
 } // namespace mptorch::block_cuda

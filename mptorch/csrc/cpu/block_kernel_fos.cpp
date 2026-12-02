@@ -33,14 +33,6 @@ namespace mptorch::block_cpu
 {
   void run_pack_fos(const BlockPackJob &j, const BlockFormatParams &p, const BlockCast &c, uint64_t seed)
   {
-    switch (j.dt)
-    {
-    case mptorch::GemmDtype::Half:
-      return pack_fos_by_mode<c10::Half>(j, p, c, seed);
-    case mptorch::GemmDtype::BFloat16:
-      return pack_fos_by_mode<c10::BFloat16>(j, p, c, seed);
-    default:
-      return pack_fos_by_mode<float>(j, p, c, seed);
-    }
+    pack_fos_by_mode<float>(j, p, c, seed);
   }
 } // namespace mptorch::block_cpu
