@@ -127,7 +127,7 @@ namespace mptorch::gemm_mps
     // changes the size and stops the build here.
     void write(ArgsWriter &w, const std::string &at, const BinaryKSplitArgs &a)
     {
-      static_assert(sizeof(BinaryKSplitArgs) == 60, "write every BinaryKSplitArgs field");
+      static_assert(sizeof(BinaryKSplitArgs) == 68, "write every BinaryKSplitArgs field");
       w.set(at + "mul", a.mul);
       w.set(at + "mul_c", a.mul_c);
       w.set(at + "accumulate_quant", a.accumulate_quant);
@@ -137,7 +137,7 @@ namespace mptorch::gemm_mps
 
     void write(ArgsWriter &w, const std::string &at, const BinaryKFusedArgs &a)
     {
-      static_assert(sizeof(BinaryKFusedArgs) == 32, "write every BinaryKFusedArgs field");
+      static_assert(sizeof(BinaryKFusedArgs) == 36, "write every BinaryKFusedArgs field");
       w.set(at + "fma_quant", a.fma_quant);
       w.set(at + "fma", a.fma);
       w.set(at + "fma_c", a.fma_c);
@@ -145,7 +145,7 @@ namespace mptorch::gemm_mps
 
     void write(ArgsWriter &w, const std::string &at, const SuperfpSplitArgs &a)
     {
-      static_assert(sizeof(SuperfpSplitArgs) == 60, "write every SuperfpSplitArgs field");
+      static_assert(sizeof(SuperfpSplitArgs) == 68, "write every SuperfpSplitArgs field");
       w.set(at + "mul", a.mul);
       w.set(at + "mul_c", a.mul_c);
       w.set(at + "accumulate_quant", a.accumulate_quant);
@@ -155,7 +155,7 @@ namespace mptorch::gemm_mps
 
     void write(ArgsWriter &w, const std::string &at, const SuperfpFusedArgs &a)
     {
-      static_assert(sizeof(SuperfpFusedArgs) == 32, "write every SuperfpFusedArgs field");
+      static_assert(sizeof(SuperfpFusedArgs) == 36, "write every SuperfpFusedArgs field");
       w.set(at + "fma_quant", a.fma_quant);
       w.set(at + "fma", a.fma);
       w.set(at + "fma_c", a.fma_c);
@@ -166,7 +166,7 @@ namespace mptorch::gemm_mps
     template <class MulW, class MulC, class AccW, class AccC>
     void write(ArgsWriter &w, const std::string &at, const CrossSplitArgs<MulW, MulC, AccW, AccC> &a)
     {
-      static_assert(sizeof(BinaryKSuperfpArgs) == 56 && sizeof(SuperfpBinaryKArgs) == 56,
+      static_assert(sizeof(BinaryKSuperfpArgs) == 64 && sizeof(SuperfpBinaryKArgs) == 64,
                     "write every CrossSplitArgs field");
       w.set(at + "mul", a.mul);
       w.set(at + "mul_c", a.mul_c);
@@ -178,7 +178,7 @@ namespace mptorch::gemm_mps
     // carrier, and the sum's format.
     void write(ArgsWriter &w, const std::string &at, const BlockSplitArgs &a)
     {
-      static_assert(sizeof(BlockSplitArgs) == 32, "write every BlockSplitArgs field");
+      static_assert(sizeof(BlockSplitArgs) == 36, "write every BlockSplitArgs field");
       w.set(at + "accumulate_quant", a.accumulate_quant);
       w.set(at + "acc", a.acc);
       w.set(at + "acc_c", a.acc_c);
@@ -210,7 +210,7 @@ namespace mptorch::gemm_mps
     // The palette Args: one list per format field, n_fmt slots of each.
     void write(ArgsWriter &w, const std::string &at, const BinaryKSplitMixedArgs &a)
     {
-      static_assert(sizeof(BinaryKSplitMixedArgs) == 232, "write every BinaryKSplitMixedArgs field");
+      static_assert(sizeof(BinaryKSplitMixedArgs) == 240, "write every BinaryKSplitMixedArgs field");
       w.set(at + "n_fmt", int64_t{a.n_fmt});
       w.set_slots(at + "mul", a.mul, a.n_fmt);
       w.set(at + "mul_c", a.mul_c);
@@ -221,7 +221,7 @@ namespace mptorch::gemm_mps
 
     void write(ArgsWriter &w, const std::string &at, const SuperfpSplitMixedArgs &a)
     {
-      static_assert(sizeof(SuperfpSplitMixedArgs) == 288, "write every SuperfpSplitMixedArgs field");
+      static_assert(sizeof(SuperfpSplitMixedArgs) == 296, "write every SuperfpSplitMixedArgs field");
       w.set(at + "n_fmt", int64_t{a.n_fmt});
       w.set_slots(at + "mul", a.mul, a.n_fmt);
       w.set(at + "mul_c", a.mul_c);
@@ -232,7 +232,7 @@ namespace mptorch::gemm_mps
 
     void write(ArgsWriter &w, const std::string &at, const BinaryKFusedMixedArgs &a)
     {
-      static_assert(sizeof(BinaryKFusedMixedArgs) == 116, "write every BinaryKFusedMixedArgs field");
+      static_assert(sizeof(BinaryKFusedMixedArgs) == 120, "write every BinaryKFusedMixedArgs field");
       w.set(at + "n_fmt", int64_t{a.n_fmt});
       w.set_slots(at + "fma", a.fma, a.n_fmt);
       w.set(at + "fma_c", a.fma_c);
@@ -240,7 +240,7 @@ namespace mptorch::gemm_mps
 
     void write(ArgsWriter &w, const std::string &at, const SuperfpFusedMixedArgs &a)
     {
-      static_assert(sizeof(SuperfpFusedMixedArgs) == 144, "write every SuperfpFusedMixedArgs field");
+      static_assert(sizeof(SuperfpFusedMixedArgs) == 148, "write every SuperfpFusedMixedArgs field");
       w.set(at + "n_fmt", int64_t{a.n_fmt});
       w.set_slots(at + "fma", a.fma, a.n_fmt);
       w.set(at + "fma_c", a.fma_c);

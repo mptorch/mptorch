@@ -103,7 +103,13 @@ enum class Domain
 #define MPTORCH_MODES_FN constexpr inline
 #endif
 
+// Metal puts a program-scope variable in the constant address space, and
+// bit_helper.h's MPTORCH_CONSTANT is not defined yet here.
+#if defined(__METAL_VERSION__)
+constexpr constant int SATURATION_DOMAIN_FLIP = 4;
+#else
 constexpr int SATURATION_DOMAIN_FLIP = 4;
+#endif
 
 MPTORCH_MODES_FN Domain default_domain(SaturationMode m)
 {

@@ -144,8 +144,12 @@ def _words(dtype: torch.dtype) -> torch.Tensor:
 
 # (K, P, bias, is_signed, saturation, subnormals, domain). P3109's binary8p4 and its
 # neighbours, an unsigned format, P = 1 (no stored mantissa), the two
-# non-P3109 subnormal modes, and a 12-bit precision finer than float16's, whose
-# float16 results the store has to round.
+# non-P3109 subnormal modes, a 12-bit precision finer than float16's, whose
+# float16 results the store has to round, and the two saturation modes whose
+# domain is not their default: SatFinite in the extended domain, and SatNone in
+# the finite domain, whose overflows and infinities become signed quiet NaNs
+# (a signed one with subnormals, which RNE runs on the fast path, and an
+# unsigned one with NORMALS, which it does not).
 BINARYK = [
     (8, 4, None, True, SaturationMode.SAT_NONE, SubnormalsMode.SUBNORMALS, None),
     (8, 3, None, True, SaturationMode.SAT_FINITE, SubnormalsMode.SUBNORMALS, None),
@@ -156,11 +160,14 @@ BINARYK = [
     (16, 12, None, True, SaturationMode.SAT_NONE, SubnormalsMode.SUBNORMALS, None),
     (8, 4, None, True, SaturationMode.SAT_FINITE, SubnormalsMode.SUBNORMALS, Domain.EXTENDED),
     (8, 3, None, False, SaturationMode.SAT_FINITE, SubnormalsMode.NORMALS, Domain.EXTENDED),
+    (8, 4, None, True, SaturationMode.SAT_NONE, SubnormalsMode.SUBNORMALS, Domain.FINITE),
+    (8, 4, None, False, SaturationMode.SAT_NONE, SubnormalsMode.NORMALS, Domain.FINITE),
 ]
 
-# (man_bits, exp_bits, normal_binades, bias, is_signed, saturation, domain). The
-# last
-# has so many supernormal binades that nothing underflows at all.
+# (man_bits, exp_bits, normal_binades, bias, is_signed, saturation, domain).
+# SuperFP(9, 3, 1, 3) has so many supernormal binades that nothing underflows
+# at all; the last three put SatFinite in the extended domain and SatNone in
+# the finite one, signed and unsigned.
 SUPERFP = [
     (3, 4, 1, 7, True, SaturationMode.SAT_NONE, None),
     (2, 5, 2, 15, True, SaturationMode.SAT_FINITE, None),
@@ -168,6 +175,8 @@ SUPERFP = [
     (4, 3, 1, 3, False, SaturationMode.SAT_PROPAGATE, None),
     (9, 3, 1, 3, True, SaturationMode.SAT_NONE, None),
     (3, 4, 1, 7, True, SaturationMode.SAT_FINITE, Domain.EXTENDED),
+    (3, 4, 1, 7, True, SaturationMode.SAT_NONE, Domain.FINITE),
+    (4, 3, 1, 3, False, SaturationMode.SAT_NONE, Domain.FINITE),
 ]
 
 # (wl, fl, is_signed, symmetric). A step below 1, symmetric, unsigned, a step
@@ -623,6 +632,112 @@ def test_cross_family_gemm_every_mode(op, rounding_mode):
     a, b, _ = _operands(37, 70, 29)
     ref, got = _on_both(lambda x, y: fn(x, y, rounding_mode), a, b)
     _assert_same_words(ref, got)
+
+
+# --------------------------------------------------------------------------
+# The domain in the GEMMs
+# --------------------------------------------------------------------------
+
+# The saturation modes whose domain is not their default (saturation codes 6
+# and 4). The GPU reads each format's domain from the Args the host prints
+# (gemm_backend.cpp's ArgsWriter), so a domain it lost would fall back to the
+# mode's default.
+_NON_DEFAULT_DOMAINS = [
+    pytest.param(SaturationMode.SAT_NONE, Domain.FINITE, id="SAT_NONE-finite"),
+    pytest.param(SaturationMode.SAT_FINITE, Domain.EXTENDED, id="SAT_FINITE-extended"),
+]
+
+
+def _role(prefix: str, fmt: dict[str, Any]) -> dict[str, Any]:
+    return {f"{prefix}_{k}": v for k, v in fmt.items()}
+
+
+# The formats: 8 bits wide, so that a sum overflows where a product does not,
+# and a wider one for the sums an outer format rounds.
+_B8: dict[str, Any] = dict(K=8, P=4, prng_bits=8)
+_SFP8: dict[str, Any] = dict(man_bits=3, exp_bits=4, normal_binades=1, bias=7, prng_bits=8)
+_B8_PALETTE: dict[str, Any] = dict(K=[8, 8], P=[4, 3], prng_bits=8)
+_SFP8_PALETTE: dict[str, Any] = dict(
+    man_bits=[3, 2], exp_bits=[4, 5], normal_binades=1, bias=[7, 15], prng_bits=8
+)
+_B16: dict[str, Any] = dict(K=16, P=11, prng_bits=8)
+_SFP16: dict[str, Any] = dict(man_bits=7, exp_bits=5, normal_binades=2, bias=15, prng_bits=8)
+_BLOCK16: dict[str, Any] = dict(accumulate_algorithm=BLOCK, block_size=16)
+
+
+def _flat(fn, *roles: tuple[str, dict[str, Any]], palette: bool = False, **extra):
+    """``fn`` with its formats bound, called as ``(a, b, prec, **modes)``."""
+    fmts: dict[str, Any] = dict(extra)
+    for prefix, fmt in roles:
+        fmts.update(_role(prefix, fmt))
+    if palette:
+        return lambda a, b, p, **kw: fn(a, b, p, **fmts, **kw)
+    return lambda a, b, p, **kw: fn(a, b, **fmts, **kw)
+
+
+def _block_gemm(a, b, p, *, rounding_mode, saturation_mode, domain):
+    acc = BinaryK(8, 4, prng_bits=8, saturation=saturation_mode, domain=domain)
+    pa, pb = block_pack(a, MXFP8_E4M3, -1), block_pack(b, MXFP8_E4M3, -2)
+    return block_matmul(pa, pb, acc=acc, rounding=rounding_mode)
+
+
+# One call per Args kind: split, fused and their palettes, both cross-family
+# macs, an accumulated GEMM whose outer format is the 8-bit one (the products
+# and each block's sum in a wider format), and the block GEMM.
+DOMAIN_GEMMS = {
+    "binaryK": _flat(binaryK_matmul, ("mul", _B8), ("acc", _B8)),
+    "binaryK_fma": _flat(binaryK_matmul_fma, ("fma", _B8)),
+    "superfp": _flat(superfp_matmul, ("mul", _SFP8), ("acc", _SFP8)),
+    "superfp_fma": _flat(superfp_matmul_fma, ("fma", _SFP8)),
+    "binaryK_mixed": _flat(
+        binaryK_matmul_mixed, ("mul", _B8_PALETTE), ("acc", _B8_PALETTE), palette=True
+    ),
+    "superfp_mixed": _flat(
+        superfp_matmul_mixed, ("mul", _SFP8_PALETTE), ("acc", _SFP8_PALETTE), palette=True
+    ),
+    "binaryK_fma_mixed": _flat(binaryK_matmul_fma_mixed, ("fma", _B8_PALETTE), palette=True),
+    "superfp_fma_mixed": _flat(superfp_matmul_fma_mixed, ("fma", _SFP8_PALETTE), palette=True),
+    "binaryK_superfp": _flat(binaryK_superfp_matmul, ("mul", _B8), ("acc", _SFP8)),
+    "superfp_binaryK": _flat(superfp_binaryK_matmul, ("mul", _SFP8), ("acc", _B8)),
+    "binaryK_outer": _flat(
+        binaryK_matmul, ("mul", _B16), ("acc", _B16), ("outer", _B8), **_BLOCK16
+    ),
+    "superfp_outer": _flat(
+        superfp_matmul, ("mul", _SFP16), ("acc", _SFP16), ("outer", _SFP8), **_BLOCK16
+    ),
+    "block": _block_gemm,
+}
+
+
+def _overflowing_operands():
+    """Rows of ``a`` scaled by 2^-2 to 2^8, so that an 8-bit format holds some
+    rows' sums, overflows in others' sums and in others' products, next to an
+    infinity of each sign and a NaN."""
+    g = torch.Generator().manual_seed(5)
+    scale = torch.pow(2.0, (torch.arange(37) % 6 * 2 - 2).float()).unsqueeze(1)
+    a = torch.randn(37, 70, generator=g) * scale
+    b = torch.randn(70, 29, generator=g)
+    a[0, 3], a[1, 5], a[2, 7] = math.inf, -math.inf, math.nan
+    prec = torch.randint(0, 2, (37, 29), generator=g, dtype=torch.int32)
+    return a, b, prec
+
+
+@pytest.mark.parametrize("rounding_mode", MODES, ids=lambda m: m.name)
+@pytest.mark.parametrize("saturation, domain", _NON_DEFAULT_DOMAINS)
+@pytest.mark.parametrize("op", list(DOMAIN_GEMMS))
+def test_gemm_takes_each_formats_domain(op, saturation, domain, rounding_mode):
+    """Every role of every Args kind rounds in the domain it is given, as on
+    the CPU, and the domain changes the CPU's result here, so a GPU that read
+    the mode's default domain instead would fail."""
+    fn = DOMAIN_GEMMS[op]
+    modes: dict[str, Any] = dict(rounding_mode=rounding_mode, saturation_mode=saturation)
+    a, b, prec = _overflowing_operands()
+    ref, got = _on_both(lambda x, y, p: fn(x, y, p, **modes, domain=domain), a, b, prec)
+    _assert_same_words(ref, got, nan_payloads=False)
+    torch.manual_seed(7)
+    default = fn(a, b, prec, **modes, domain=None)
+    both_nan = ref.isnan() & default.isnan()
+    assert ((ref.view(torch.int32) != default.view(torch.int32)) & ~both_nan).any()
 
 
 # --------------------------------------------------------------------------
