@@ -545,9 +545,10 @@ def binaryK_matmul(
     ``[batch, M, N]`` output, so folded and batched calls are bit-identical.
 
     This function resolves formats on every call. Callers reusing one format
-    across many calls should prefer :mod:`mptorch.quant.factories`, which
-    resolves it once per layer. Use :func:`mptorch.quant.qmatmul` for
-    differentiable matrix multiplication.
+    across many calls should prefer the layer factories in :mod:`mptorch.quant`
+    (such as :func:`~mptorch.quant.binaryK_gemm_formats`), which resolve it
+    once per layer. Use :func:`mptorch.quant.qmatmul` for differentiable
+    matrix multiplication.
 
     Args:
         a: Left operand; float32, float64, float16, or bfloat16.

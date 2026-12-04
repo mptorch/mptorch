@@ -439,9 +439,9 @@ struct FusedMac
 // the Mac policy per element; see NaiveTile.
 
 // The raw pointers through which a CPU kernel reads a NaiveTile, taken once
-// per tile. The K-loop has to keep the base pointers in registers, which the
-// compiler cannot do through a std::vector member that the loop's stores
-// might alias; `__restrict__` on plain pointers says that they do not.
+// per tile. Passing `__restrict__` base pointers keeps the sums and RNG stream
+// pointers in registers across the K-loop and guarantees no aliasing with the
+// tile buffers or output stores.
 //
 // This and NaiveTile are used only by the CPU kernel, so Metal never sees
 // them.
@@ -465,8 +465,10 @@ struct NaiveTileView
 // K-loop touches on every step is a dense array of sums.
 //
 // The sums are in the carrier T, so a binary64 tile takes 8 B per sum.
-// Maximum tile size kept inline on a worker task's stack (32 x 32). Larger
-// tiles fall back to heap vectors automatically.
+// Maximum tile size kept inline on a worker task's stack (32 x 32). NaiveTile
+// always uses this inline buffer for sums; StateTile (gemm_accumulate.h) uses
+// an inline buffer when State fits within its stack cap and falls back to a
+// per-task heap vector otherwise.
 inline constexpr int64_t CPU_TILE_INLINE_CAP = 1024;
 
 // Zero-initialized dummy Philox stream array used by deterministic CPU GEMM

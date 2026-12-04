@@ -190,8 +190,8 @@ inner loop (:doc:`block`, "Tensor scales: in the loop or after it").
 Convolutions
 ------------
 
-Under the hood, MPTorch registers dedicated ``custom_conv_*`` operators (10
-float mac variants plus 10 round-to-odd twins, and 2 fixed-point variants) that
+Under the hood, MPTorch registers dedicated ``custom_conv_*`` operators
+(covering float, round-to-odd, fixed-point, and counted mac variants) that
 accept convolution geometry in place of transpose flags. Rather than exposing
 flat Python wrappers, convolutions are configured via
 :func:`~mptorch.quant.conv_formats`, which populates a ``QAffineFormats`` for
@@ -201,7 +201,7 @@ flat Python wrappers, convolutions are configured via
 The schema tier
 ---------------
 
-Below the value objects sit twelve non-differentiable flat functions—one per
+Below the value objects sit non-differentiable flat functions—one per
 GEMM kernel schema—for scripts that want every kernel argument spelled out
 explicitly:
 
@@ -219,7 +219,7 @@ explicitly:
    :language: text
    :caption: output
 
-Naming conventions for the ten float functions:
+Naming conventions for the float functions:
 
 - ``mul_*`` and ``acc_*`` specify split formats (``acc_*`` widths/sign default
   to ``mul_*``, except ``acc_bias`` uses P3109's default and ``acc_prng_bits``
@@ -234,12 +234,12 @@ Naming conventions for the ten float functions:
   ``acc_*`` and ``outer_*`` configure the accumulate and outer formats.
 - ``_mixed`` functions take ``prec_idx`` as the third positional argument and
   accept sequences of widths/biases for palette entries.
-- The six non-palette float functions also accept ``accumulate_algorithm``,
+- The non-palette float functions also accept ``accumulate_algorithm``,
   ``block_size``, ``outer_*``, ``carrier``, and ``carrier_rounding`` (dispatching
   to the ``*_accumulated``, ``*_odd``, or ``*_accumulated_odd`` kernel twins as
   needed).
 
-The two fixed-point functions take ``mul_wl``/``mul_fl`` and
+The fixed-point functions take ``mul_wl``/``mul_fl`` and
 ``acc_wl``/``acc_fl`` (or ``fma_wl``/``fma_fl``) with ``*_is_signed``,
 ``*_symmetric``, ``*_prng_bits``, ``rounding_mode``, ``overflow``, and
 ``carrier``, returning ``float64`` for wide accumulators (:doc:`arithmetic`,

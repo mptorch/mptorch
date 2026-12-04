@@ -12,8 +12,9 @@ PyTorch installed in your environment. You will need:
   3.14 or later.
 - A C++20 compiler: GCC 10 or later on Linux, or Apple Clang on macOS.
 - **CUDA kernels (optional, Linux):** An NVIDIA GPU visible at build time and
-  the CUDA toolkit (version 12.0 or later) matching your PyTorch wheel's CUDA
-  version.
+  an NVIDIA driver recent enough for PyTorch's CUDA release (CUDA 13.2 by
+  default). No system CUDA toolkit is needed: ``uv sync`` automatically
+  downloads NVIDIA's matching CUDA runtime and compiler (``nvcc``) wheels.
 - **Apple GPU / MPS kernels (macOS):** No extra tools are required. The MPS
   backend compiles alongside the CPU extension and builds its Metal shaders at
   first use, so Xcode is not needed.
@@ -31,10 +32,14 @@ This command performs four steps:
 
 1. Downloads the Python version pinned in ``.python-version`` (3.14).
 2. Creates a virtual environment in ``.venv``.
-3. Installs the locked dependencies from ``uv.lock``—including PyTorch and the
-   test, linting, documentation, and example tools.
-4. Compiles the MPTorch extension against that PyTorch build and installs the
-   package in editable mode, so Python edits take effect immediately.
+3. Installs the locked dependencies from ``uv.lock``—including PyTorch,
+   the matching CUDA toolkit/compiler wheels on Linux
+   (``cuda-toolkit[nvcc,crt,nvvm,cccl]`` pinned to PyTorch's CUDA release), and
+   the test, linting, documentation, and example tools.
+4. Compiles the MPTorch extension against that PyTorch build (using the
+   ``uv``-installed CUDA toolkit on Linux unless ``CUDA_HOME`` or ``CUDA_PATH``
+   is set) and installs the package in editable mode, so Python edits take
+   effect immediately.
 
 Run commands inside the environment using ``uv run``:
 
@@ -71,9 +76,17 @@ automatically, making even clean rebuilds fast.
 Build options
 ~~~~~~~~~~~~~
 
-By default, CUDA kernels are built when ``torch.cuda.is_available()`` is true
-and ``CUDA_HOME`` is set; otherwise the build silently skips CUDA. On macOS,
-MPS kernels are built whenever PyTorch includes MPS support.
+By default, CUDA kernels are built on Linux whenever
+``torch.cuda.is_available()`` is true and a CUDA toolkit is found. When neither
+``CUDA_HOME`` nor ``CUDA_PATH`` is set, ``setup.py`` automatically points the
+build at the ``uv``-installed CUDA toolkit matching PyTorch's CUDA release
+(warning if a manually chosen toolkit has an older ``nvcc``, since older
+releases such as CUDA 13.0 can miscompile kernels); otherwise, if no GPU or
+toolkit is available, the build skips CUDA. To target a different CUDA release,
+update ``[[tool.uv.index]]`` in ``pyproject.toml`` to the matching PyTorch
+wheel index (for example, ``https://download.pytorch.org/whl/cu129`` for CUDA
+12.9)—the pinned ``nvcc`` wheels follow PyTorch automatically. On macOS, MPS
+kernels are built whenever PyTorch includes MPS support.
 
 You can customize the build with environment variables:
 
@@ -83,6 +96,9 @@ You can customize the build with environment variables:
 
    * - Variable
      - Effect
+   * - ``CUDA_HOME`` / ``CUDA_PATH``
+     - Override the CUDA toolkit directory used for the build instead of the
+       ``uv``-installed toolkit matching PyTorch.
    * - ``USE_CUDA=0``
      - Skip the CUDA kernels (build CPU-only).
    * - ``USE_MPS=0``

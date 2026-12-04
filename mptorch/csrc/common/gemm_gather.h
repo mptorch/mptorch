@@ -405,9 +405,12 @@ namespace mptorch::gemm
   // without it. The geometry is stored in the policy because the policy is
   // already the one by-value kernel parameter that says how an op differs; a
   // new kernel parameter would have changed every existing kernel's
-  // signature. Only the CPU and CUDA use it: Metal has no derived classes,
-  // and the MPS kernel takes the geometry as a buffer of its own
-  // (mps/gemm.metal).
+  // signature. On CUDA, NAIVE binary32 convolutions use it via launch_conv_as
+  // so dense NAIVE binary32 kernels avoid extra live registers; CPU
+  // convolutions (and CUDA binary64, KAHAN/BLOCK/TREE, and accumulated counted
+  // convolutions) instead pass ConvGeom through TileSource / TileSourceRef and
+  // share the dense K-loop instantiations. Metal has no derived classes, and
+  // the MPS kernel takes the geometry as a buffer of its own (mps/gemm.metal).
   template <class Acc>
   struct Gathered : Acc
   {
@@ -420,9 +423,10 @@ namespace mptorch::gemm
 
   // The Args of a conv op: the Args of the GEMM op whose arithmetic it runs
   // (a single-format op's, an AccumulateArgs for KAHAN, BLOCK and TREE, or a
-  // palette op's), plus the geometry. The backends' launch_conv_as builds
-  // `inner`'s policy exactly as the GEMM op does, and wraps it in a
-  // Gathered.
+  // palette op's), plus the geometry. Each backend's launch_conv either passes
+  // `geom` via TileSource / TileSourceRef to the shared dense kernel, or (for
+  // CUDA NAIVE binary32 convs) builds `inner`'s policy in launch_conv_as and
+  // wraps it in a Gathered.
   template <class Inner>
   struct ConvArgs
   {

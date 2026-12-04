@@ -140,7 +140,7 @@ For how the library is built—how a layer call reaches a C++, CUDA, or Metal ke
 
 - [uv](https://docs.astral.sh/uv/getting-started/installation/), which installs Python (3.14+), PyTorch, and all other dependencies
 - A C++20 compiler: GCC >= 10 on Linux, or Apple Clang on macOS
-- CUDA >= 12.0 on Linux (only needed to build the CUDA kernels)
+- An NVIDIA GPU and compatible driver on Linux (only needed to build and run the CUDA kernels; `uv sync` downloads the matching CUDA runtime and `nvcc` compiler wheels automatically, so no system CUDA toolkit is required)
 - On macOS, no extra tools are required: OpenMP comes from the runtime bundled with PyTorch, and Apple GPU (MPS) Metal kernels compile on first use without Xcode
 
 ### Setup
@@ -177,10 +177,11 @@ Because `uv sync` matches `uv.lock` exactly, add extra packages with `uv add --g
 
 ### Build options
 
-By default, CUDA kernels are built whenever `torch.cuda.is_available()` is true and `CUDA_HOME` is set, and on macOS MPS kernels are built whenever PyTorch includes MPS support. On an `"mps"` tensor, every operation matches the CPU bit for bit—including stochastic rounding—except where the Apple GPU flushes `binary32` subnormals to zero inside a matrix product (see "On an Apple GPU" in the documentation).
+By default, CUDA kernels are built on Linux whenever `torch.cuda.is_available()` is true and a CUDA toolkit is available (automatically using the `uv`-installed toolkit matching PyTorch unless `CUDA_HOME` or `CUDA_PATH` is set), and on macOS MPS kernels are built whenever PyTorch includes MPS support. On an `"mps"` tensor, every operation matches the CPU bit for bit—including stochastic rounding—except where the Apple GPU flushes `binary32` subnormals to zero inside a matrix product (see "On an Apple GPU" in the documentation).
 
 Environment variables customize the build:
 
+- `CUDA_HOME` / `CUDA_PATH` — build with a specific CUDA toolkit instead of the `uv`-installed toolkit matching PyTorch
 - `USE_CUDA=0` — omit CUDA kernels
 - `USE_MPS=0` — omit Apple GPU (MPS) kernels on macOS
 - `MPTORCH_NO_ODD=1` — omit round-to-odd carrier kernels (`carrier_rounding=RoundMode.RO`) for a faster build

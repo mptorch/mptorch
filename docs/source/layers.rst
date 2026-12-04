@@ -110,7 +110,7 @@ factory function to populate the three hooks with MPTorch's GEMM kernels
   and ``output_quant`` (required when a wide accumulator exceeds the layer
   dtype).
 
-The six float factories also accept ``rounding_mode``,
+The float factories also accept ``rounding_mode``,
 ``accumulate_algorithm`` (plus ``block_size`` and ``outer_*``), ``carrier``,
 and ``carrier_rounding`` (:doc:`kernels/arithmetic`).
 

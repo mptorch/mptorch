@@ -288,7 +288,7 @@ class Simulation:
 
     When ``recipe`` names ``activation``, ``elementwise``, or ``embedding``, simulation also
     intercepts activations, pointwise arithmetic (residual sums, scalings, ``rsqrt``), and
-    embeddings via :mod:`mptorch.quant.functional`. Naming ``softmax``, ``norm``, or
+    embeddings via the functional ops in :mod:`mptorch.quant`. Naming ``softmax``, ``norm``, or
     ``reduction`` intercepts softmaxes, norms, sums, and means as well. See the module
     documentation for how formats resolve by kind, innermost module, and call site.
 

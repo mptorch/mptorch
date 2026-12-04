@@ -232,9 +232,10 @@ divide the scale back out.
 quantizer usable in any ``*_quant`` slot. Its main options are:
 
 - ``target``: where ``max(|x|)`` is mapped. Defaults to the format's
-  ``max_finite`` (or ``max_value`` for ``FixedPoint``). Pass ``448.0`` or
-  ``57344.0`` when simulating OCP E4M3 or E5M2, whose maximums sit below the
-  corresponding P3109 ``BinaryK`` layouts.
+  ``max_finite`` (or ``max_value`` for ``FixedPoint``). Pass ``448.0`` when
+  simulating OCP E4M3 under ``Domain.FINITE`` (where ``BinaryK`` extends to
+  ``480.0``), or ``57344.0`` for OCP E5M2 (whose maximum sits below P3109
+  ``BinaryK``'s ``98304.0``).
 - ``margin``: number of binades of headroom below ``target`` (scales to
   ``target / 2**margin``).
 - ``pow2``: if ``True``, rounds the scale down to a power of two so scaling and

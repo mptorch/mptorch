@@ -21,8 +21,9 @@
 //     largest took about 31 s.
 //   - setup.py leaves a group of units out of the build by its file stem:
 //     *_f64 under MPTORCH_NO_FP64=1, *_odd and *_odd_f64 under
-//     MPTORCH_NO_ODD=1, and *_{kahan,block,tree}_odd{,_f64} unless
-//     MPTORCH_ODD_ACCUMULATED=1 is set.
+//     MPTORCH_NO_ODD=1, *_{kahan,block,tree}_odd{,_f64} unless
+//     MPTORCH_ODD_ACCUMULATED=1 is set, and *_counted{,_f64} unless
+//     MPTORCH_COUNTING=1 is set.
 //   - A new op gets units of its own rather than lines in an existing one, so
 //     that the existing units' objects stay byte-identical.
 // The units of the odd ops (carrier_rounding=RoundMode.RO) include

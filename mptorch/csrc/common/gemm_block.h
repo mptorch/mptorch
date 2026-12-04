@@ -9,13 +9,13 @@
 // batch dimension and the splitting of a large batch over several CUDA
 // launches (for the grid's z limit) are the GEMM's.
 //
-// The decode is attached to a Blocked<Acc> policy, which derives from the
-// accumulator it wraps, as the conv ops' geometry is attached to
-// Gathered<Acc> (gemm_gather.h). The kernels run the block load behind
-// `if constexpr (is_blocked_v<Accumulator>)`, which no other policy
-// satisfies, so the kernels of every other op compile exactly as they would
-// without it. A new template parameter of the kernels would have changed
-// all of their names.
+// On CUDA NAIVE binary32 block GEMMs, the decode is attached to a Blocked<Acc>
+// policy, which derives from the accumulator it wraps, as NAIVE binary32 conv
+// ops attach geometry to Gathered<Acc> (gemm_gather.h). Those kernels run the
+// block load behind `if constexpr (is_blocked_v<Accumulator>)`, which no other
+// policy satisfies, so dense kernels compile unchanged. On CPU (and on CUDA
+// binary64 and KAHAN/BLOCK/TREE block GEMMs), operands instead ride on
+// TileSource / TileSourceRef and share the compiled K-loop instantiations.
 //
 // The operands. A is logically [M, K] and B [N, K], both with K along the
 // packed axis, unless an operand's `trans` flag says it is stored with K as
@@ -29,7 +29,7 @@
 // This header uses no ATen, and includes nothing that the policies do not.
 // The MPS backend's GEMM (mps/gemm.metal) takes its decode, tables and mac
 // from here, and takes the operands as buffers of its own (Blocked is used
-// only by the CPU and CUDA).
+// only by CUDA NAIVE binary32 block GEMMs).
 
 #include "block_decode.h"
 #include "gemm_accumulate.h"
@@ -110,9 +110,10 @@ namespace mptorch::gemm
   // every other respect it is the policy it wraps, like Gathered. The
   // operands' parameters are in the accumulator's carrier, through a member
   // type rather than a template parameter of Blocked, so a kernel's name
-  // depends only on its accumulator. Only the CPU and CUDA use it, as with
-  // Gathered (mps/gemm.metal takes the operands' scales and parameters as
-  // buffers of their own).
+  // depends only on its accumulator. Used by CUDA NAIVE binary32 block GEMMs
+  // via launch_block_as (CPU and CUDA binary64/accumulated paths pass the
+  // operands through TileSource / TileSourceRef; mps/gemm.metal binds them as
+  // buffers of its own).
   template <class Acc>
   struct Blocked : Acc
   {
@@ -128,9 +129,10 @@ namespace mptorch::gemm
   // BinaryKFusedArgs, or their AccumulateArgs for KAHAN, BLOCK and TREE), and
   // the two operands in the carrier the call runs in: `a` and `b` for
   // binary32, `a64` and `b64` for binary64 (the driver fills in one pair).
-  // The backends' launch_block_as builds `inner`'s policy and wraps it in a
-  // Blocked over the pair for its carrier, operand_a<T>() and
-  // operand_b<T>().
+  // Each backend's launch_block either passes operand_a<T>() and operand_b<T>()
+  // via TileSource / TileSourceRef to the shared dense kernel, or (for CUDA
+  // NAIVE binary32 block GEMMs) builds `inner`'s policy in launch_block_as and
+  // wraps it in a Blocked over that pair.
   template <class Inner>
   struct BlockGemmArgs
   {

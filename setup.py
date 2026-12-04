@@ -19,9 +19,8 @@ Environment switches, all read at build time:
     Leave out the kernels of the carrier step rounded to odd
     (``carrier_rounding=RoundMode.RO``); the odd ops stay registered and raise.
 ``MPTORCH_ODD_ACCUMULATED=1``
-    Also build the odd step's kernels under KAHAN, BLOCK and TREE (44% more
-    compile work); without it those calls raise, naming the flag.
-    ``MPTORCH_NO_ODD=1`` overrides it.
+    Also build the odd step's kernels under KAHAN, BLOCK and TREE; without it
+    those calls raise, naming the flag. ``MPTORCH_NO_ODD=1`` overrides it.
 ``MPTORCH_COUNTING=1``
     Also build the counted GEMM kernels, which count the casts' numeric events
     (overflow, underflow, ...); without it the counted ops raise, naming the
@@ -171,10 +170,9 @@ def ensure_ninja_on_path() -> bool:
     directory, so the lookup succeeds with the virtualenv activated and fails
     when its interpreter is invoked by path (``.venv/bin/pip3 install -e .``).
     Torch then falls back to distutils without an error, and distutils compiles
-    the translation units one at a time: about 360 s instead of about 66 s on
-    16 threads when there were thirty of them, and there are eighty now
-    (about 200 s with ninja). Prepending the package's ``BIN_DIR`` makes the
-    choice independent of how the interpreter was reached.
+    the translation units serially instead of in parallel across CPU cores,
+    multiplying clean build time dramatically. Prepending the package's
+    ``BIN_DIR`` makes the choice independent of how the interpreter was reached.
 
     Returns:
         True if ``ninja`` is runnable after the call, False if it is not
@@ -372,10 +370,9 @@ class IncrementalBuildExtension(BuildExtension):
     An editable install (``uv sync``, ``pip3 install -e .``) hands ``build_ext`` a
     ``build_temp`` inside a ``TemporaryDirectory``
     (``setuptools.command.editable_wheel``), so ninja starts from nothing each
-    time and every install is a clean build: 340 s for 179 translation units,
-    where the same build against the objects of the previous one is 9 s when
-    nothing changed (16 s through pip), and one file's compile plus a 2 s link
-    when one did.
+    time and every install is a clean build instead of reusing the objects of
+    the previous one (where an unchanged rebuild is only a few seconds, and a
+    single-file edit recompiles only that unit plus a short link).
     ``finalize_options`` therefore points ``build_temp`` at
     ``build_directory``'s, unless ``--build-temp`` names one on the command
     line. ninja's own records in that directory (the command line each object
@@ -676,14 +673,14 @@ def get_extensions():
         # only preprocessor options and the nvcc flags listed above.
         extra_compile_args["cxx"].append("-g0")
 
-    # The GEMM kernels that compute in binary64 live in eight translation units
-    # of their own, custom_matmul_*_f64.{cu,cpp}, and account for most of what
-    # float64 support costs the build. MPTORCH_NO_FP64=1 leaves them out: the
-    # sources are skipped by `glob` below, and the define makes the GEMM entry
-    # points refuse float64 operands with an error that names this flag
+    # The GEMM kernels that compute in binary64 live in dedicated *_f64
+    # translation units and account for a large share of what float64 support
+    # costs the build. MPTORCH_NO_FP64=1 leaves them out: the sources are
+    # skipped by `glob` below, and the define makes the GEMM entry points
+    # refuse float64 operands with an error that names this flag
     # (common/dispatch.h) instead of failing at link time. The elementwise
     # quantizers keep their float64 path either way, since it is instantiated
-    # in place and costs about a second.
+    # in place and is cheap to compile.
     no_fp64 = os.getenv("MPTORCH_NO_FP64", "0") == "1"
     if no_fp64:
         print("MPTORCH_NO_FP64=1: building without the float64 GEMM kernels.")
@@ -740,17 +737,13 @@ def get_extensions():
 
     # nvcc stores each .cu file's device code in .nv_fatbin twice: as a native
     # image for the architecture it was built for, and as PTX for any newer
-    # one. By default only the PTX is compressed, and the native images are
-    # most of the extension: 64.9 MB of an 88.6 MB .nv_fatbin, in a 125 MB
-    # shared object (179 translation units, 79 of them .cu). --compress-mode=
-    # size compresses both, harder: .nv_fatbin comes to 19.6 MB and the shared
-    # object to about 56 MB. The device code is the same (every image extracts
-    # to the bytes it had, and the driver decompresses a module when it loads
-    # it: the first call into a module measures the same, 5-7 ms), and the
-    # price is build work: 86 s of single-threaded packing over the 79 files,
-    # a second for a typical one and six for the largest. On 16 threads that
-    # should be about 10 s of a clean build's wall time; one clean build each
-    # way measured 340 s and 361 s, on a machine that drifts by up to 10%.
+    # one. By default only the PTX is compressed, so uncompressed native images
+    # dominate the extension's size. --compress-mode=size compresses both much
+    # more aggressively, cutting .nv_fatbin by >4x and roughly halving the
+    # shared object. The device code is identical (every image extracts to the
+    # same bytes, and driver decompression on first module load adds negligible
+    # latency), for a modest share of clean build wall time when compiling in
+    # parallel.
     #
     # Only from CUDA 13 on. There every mode needs the same driver (580 or
     # later), so the flag does not narrow where the extension loads; under a

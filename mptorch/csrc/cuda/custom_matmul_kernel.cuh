@@ -4,12 +4,13 @@
 // templates declared in cuda/gemm_backend.h: launch_as for NAIVE and counted
 // GEMMs, launch_accumulated_as for KAHAN, BLOCK and TREE
 // (common/gemm_accumulate.h), launch_conv_as for NAIVE binary32 conv ops, and
-// launch_block_as for block GEMMs. Binary64, accumulated, and block conv/block
-// ops share the dense K-loop instantiations via TileSourceRef / TileSource<T>
-// and dynamic shared memory (RUNTIME_SRC), whereas the NAIVE binary32 conv ops
-// keep separate launch_conv_as units so dense NAIVE binary32 kernels stay
-// below sm_89's 40-register occupancy cliff. Only the instantiation units in
-// cuda/inst/ include this header.
+// launch_block_as for NAIVE binary32 block GEMMs. Binary64, accumulated
+// (KAHAN/BLOCK/TREE), and accumulated counted conv/block ops share the dense
+// K-loop instantiations via TileSourceRef / TileSource<T> and dynamic shared
+// memory (RUNTIME_SRC), whereas NAIVE binary32 conv and block ops keep
+// separate launch_conv_as / launch_block_as units so dense NAIVE binary32
+// kernels stay below sm_89's 40-register occupancy cliff. Only the
+// instantiation units in cuda/inst/ include this header.
 //
 // This header includes no ATen tensor header, on purpose. Under nvcc a
 // translation unit that includes <ATen/core/Tensor.h> pays about 25 s of
@@ -34,8 +35,9 @@
 //     would only repeat the fixed cost of about 3 s per file.
 //   - setup.py leaves a group of units out of the build by its file stem:
 //     *_f64 under MPTORCH_NO_FP64=1, *_odd and *_odd_f64 under
-//     MPTORCH_NO_ODD=1, and *_{kahan,block,tree}_odd{,_f64} unless
-//     MPTORCH_ODD_ACCUMULATED=1 is set.
+//     MPTORCH_NO_ODD=1, *_{kahan,block,tree}_odd{,_f64} unless
+//     MPTORCH_ODD_ACCUMULATED=1 is set, and *_counted{,_f64} unless
+//     MPTORCH_COUNTING=1 is set.
 //   - A new op gets units of its own rather than lines in an existing one, so
 //     that the existing units' objects stay byte-identical.
 // The units of the odd ops (carrier_rounding=RoundMode.RO) also include the

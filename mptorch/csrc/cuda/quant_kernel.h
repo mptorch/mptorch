@@ -2,7 +2,7 @@
 
 // Raw-pointer launch interface between cuda/quant_entry.cpp (which handles
 // at::Tensor, format/alignment checks, streams, and CUDA RNG state) and the
-// six elementwise and scaled quantizer .cu units. Keeping ATen Tensor headers
+// elementwise and scaled quantizer .cu units. Keeping ATen Tensor headers
 // out of those .cu files avoids nvcc parsing ATen's host templates per unit.
 
 #include "../common/gemm_dtype.h"
