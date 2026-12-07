@@ -53,8 +53,7 @@ from mptorch.quant import (
     simulate,
 )
 from mptorch.quant._triton import triton_available
-
-DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+from tests.markers import available_devices
 
 
 def test_ocp_presets_and_properties() -> None:
@@ -97,7 +96,7 @@ def test_mac_refuses_ocpfloat() -> None:
         FusedMac(OFP8_E4M3)
 
 
-@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("device", available_devices)
 def test_ofp8_e4m3_boundaries_and_signed_zero(device: str) -> None:
     next_464 = torch.nextafter(torch.tensor(464.0), torch.tensor(math.inf)).item()
     next_sub_mid = torch.nextafter(torch.tensor(2.0**-10), torch.tensor(1.0)).item()
@@ -157,7 +156,7 @@ def test_ofp8_e4m3_boundaries_and_signed_zero(device: str) -> None:
     assert torch.signbit(q_ns[15]).item()
 
 
-@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("device", available_devices)
 def test_ofp8_e5m2_boundaries(device: str) -> None:
     prev_61440 = torch.nextafter(torch.tensor(61440.0), torch.tensor(0.0)).item()
     vals = [
@@ -192,7 +191,7 @@ def test_ofp8_e5m2_boundaries(device: str) -> None:
     assert torch.equal(q_sat.view(torch.int32), exp_sat.view(torch.int32))
 
 
-@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("device", available_devices)
 @pytest.mark.parametrize("fmt", [OCP_E2M3, OCP_E3M2, OCP_E2M1])
 def test_mx_fp6_fp4_signed_zero_and_clamp(device: str, fmt: OCPFloat) -> None:
     x = torch.tensor(
@@ -213,7 +212,7 @@ def test_mx_fp6_fp4_signed_zero_and_clamp(device: str, fmt: OCPFloat) -> None:
     assert not torch.signbit(qu[1]).item() and qu[1].item() == 0.0
 
 
-@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("device", available_devices)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
     "rm",
@@ -249,14 +248,14 @@ def test_inplace_and_cpu_cuda_parity(device: str, dtype: torch.dtype, rm: RoundM
             torch.float64: torch.int64,
         }[dtype]
         assert torch.equal(out.view(bits_dt), inp.view(bits_dt))
-        if device == "cuda":
+        if device != "cpu":
             ref_cpu = Quant(fmt, rm)(x_cpu)
             both_nan = torch.isnan(out.cpu()) & torch.isnan(ref_cpu)
             same_bits = out.cpu().view(bits_dt) == ref_cpu.view(bits_dt)
             assert (both_nan | same_bits).all()
 
 
-@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("device", available_devices)
 def test_ocp_sr_variants_and_inplace(device: str) -> None:
     x = torch.randn(1024, device=device) * 20.0
     for rm in (RoundMode.SR, RoundMode.SR_B, RoundMode.SR_C):
@@ -297,7 +296,7 @@ def test_ocp_sr_variants_and_inplace(device: str) -> None:
         assert torch.equal(y1.view(torch.int32), y2.view(torch.int32))
 
 
-@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("device", available_devices)
 def test_fused_pointwise_pwl_and_scaled(device: str) -> None:
     a = torch.randn(32, 64, device=device) * 10.0
     b = torch.randn(1, 64, device=device) * 5.0
@@ -312,8 +311,8 @@ def test_fused_pointwise_pwl_and_scaled(device: str) -> None:
     # sqrt + carrier_rounding=RO matches exact float64 sqrt rounded once to OFP8_E4M3
     pos = a.abs() + 0.01
     fused_sqrt_ro = qsqrt(pos, q, carrier_rounding=RoundMode.RO)
-    ref_sqrt_ro = q(torch.sqrt(pos.double())).to(pos.dtype)
-    assert torch.equal(fused_sqrt_ro.view(torch.int32), ref_sqrt_ro.view(torch.int32))
+    ref_sqrt_ro = q(torch.sqrt(pos.cpu().double())).to(pos.dtype)
+    assert torch.equal(fused_sqrt_ro.cpu().view(torch.int32), ref_sqrt_ro.view(torch.int32))
 
     # PWL
     tbl = silu_table()
@@ -340,7 +339,7 @@ def test_fused_pointwise_pwl_and_scaled(device: str) -> None:
     assert fused_sr.shape == a.shape
 
 
-@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("device", available_devices)
 def test_block_format_ocp_and_ovf(device: str) -> None:
     # BlockFormat directly accepting OCPFloat auto-derives elem_max, nan_code, inf_code
     bf_e4m3 = BlockFormat(OFP8_E4M3, E8M0, 32)
@@ -425,7 +424,7 @@ def test_triton_flash_attention_with_ocpfloat() -> None:
     assert q.grad is not None and torch.isfinite(q.grad).all()
 
 
-@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("device", available_devices)
 def test_ocp_compile_and_events(device: str) -> None:
     x = torch.randn(8, 32, device=device)
     q = Quant(OFP8_E4M3)
