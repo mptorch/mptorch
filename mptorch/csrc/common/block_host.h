@@ -23,7 +23,8 @@ namespace mptorch::block
   using at::Tensor;
 
   constexpr int BLOCK_FMT_COUNT = static_cast<int>(BlockFmtField::COUNT);
-  using Fmt = std::array<int64_t, BLOCK_FMT_COUNT>;
+  constexpr int BLOCK_FMT_MAX = BLOCK_FMT_COUNT + 1;
+  using Fmt = std::array<int64_t, BLOCK_FMT_MAX>;
 
   // The largest number of elements one scale may cover, block_rows *
   // block_size. A Four Over Six rule adds up a tile's errors in 64 bits, each
@@ -138,12 +139,19 @@ namespace mptorch::block
                                double tensor_scale, const char *op, bool wide)
   {
     const CarrierBounds cb = carrier_bounds(wide);
-    TORCH_CHECK(static_cast<int>(fmt.size()) == BLOCK_FMT_COUNT, op, ": fmt must have ",
-                BLOCK_FMT_COUNT, " entries (mptorch/quant/ops/block.py's _block_format_ints), got ",
-                fmt.size());
-    Fmt f;
+    TORCH_CHECK(static_cast<int>(fmt.size()) == BLOCK_FMT_COUNT ||
+                    static_cast<int>(fmt.size()) == BLOCK_FMT_MAX,
+                op, ": fmt must have ", BLOCK_FMT_COUNT,
+                " entries (mptorch/quant/ops/block.py's _block_format_ints), got ", fmt.size());
+    Fmt f{};
     for (int i = 0; i < BLOCK_FMT_COUNT; ++i)
       f[i] = fmt[i];
+    if (static_cast<int>(fmt.size()) == BLOCK_FMT_MAX)
+    {
+      TORCH_CHECK(fmt[BLOCK_FMT_COUNT] == 0 || fmt[BLOCK_FMT_COUNT] == 1, op,
+                  ": elem_overflow must be 0 or 1, got ", fmt[BLOCK_FMT_COUNT]);
+      f[BLOCK_FMT_COUNT] = fmt[BLOCK_FMT_COUNT];
+    }
     auto at = [&f](BlockFmtField k) { return f[static_cast<int>(k)]; };
 
     const int64_t bits = at(BlockFmtField::ELEM_BITS);
@@ -231,6 +239,13 @@ namespace mptorch::block
                     (br == 1 || kind != static_cast<int64_t>(ScaleKind::NONE)),
                 op, ": block_rows must be a power of two in [1, 128] with block_rows * block_size <= "
                     "16384, and 1 without a scale, got ", br);
+    if (f[BLOCK_FMT_COUNT] != 0)
+    {
+      TORCH_CHECK(nan >= 0 || inf >= 0, op,
+                  ": overflow mode needs an element format with a nan_code or inf_code");
+      TORCH_CHECK(!is_four_over_six(static_cast<int32_t>(rule)), op,
+                  ": overflow mode cannot be combined with a Four Over Six scale_rounding");
+    }
     return f;
   }
 

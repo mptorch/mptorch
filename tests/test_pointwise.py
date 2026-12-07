@@ -518,8 +518,7 @@ def test_a_slot_rounds_in_the_ops_carrier():
     with pytest.raises(ValueError, match="carrier argument names"):
         PointwiseFormats(quant=Quant(P8, carrier=torch.float64))
     assert torch.equal(qadd(x, x, Quant(P8, carrier=torch.float64), carrier=torch.float64), x * 2)
-    with pytest.raises(TypeError, match=r"pass Quant\(fmt\)"):
-        qadd(x, x, P8)  # ty: ignore[invalid-argument-type]
+    assert torch.equal(qadd(x, x, P8), qadd(x, x, Quant(P8)))
     assert PointwiseFormats(quant=P8).quant == Quant(P8)
     with pytest.raises(TypeError, match="a module"):
         PointwiseFormats(quant=torch.nn.Identity())

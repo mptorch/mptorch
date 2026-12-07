@@ -44,6 +44,6 @@ for mode, sign, correct in cases:
 # 22 bits of precision in binary32. A wider format raises, per call.
 a, b = witness(+1, 30, torch.float32)
 try:
-    qmm(a, b, SplitMac(BinaryK(30, 23), carrier_rounding=RoundMode.RO))
+    qmm(a, b, SplitMac(BinaryK(30, 23), None, carrier_rounding=RoundMode.RO))
 except ValueError as e:
     print(f"\nValueError: {e}")

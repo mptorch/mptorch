@@ -35,7 +35,7 @@ from .._opaque import _opaque_backward
 from ..mac import Quant
 from ..ops._checks import _checked_carrier
 from ..ops._spec import _round_result, _stored
-from .pointwise import _FUSED_DEVICES, _carrier_dtype, _checked_slot, _report_fused
+from .pointwise import _FUSED_DEVICES, _carrier_dtype, _report_fused, _resolve_slot
 
 __all__ = ["FISR", "PWLTable", "gelu_table", "qpwl", "silu_table"]
 
@@ -461,6 +461,7 @@ _FUSED_PWL: dict[str, Callable[..., torch.Tensor]] = {
     "binaryK_quantize": torch.ops.mptorch.binaryK_pwl.default,
     "superfp_quantize": torch.ops.mptorch.superfp_pwl.default,
     "fixedpoint_quantize": torch.ops.mptorch.fixedpoint_pwl.default,
+    "ocp_quantize": torch.ops.mptorch.ocp_pwl.default,
 }
 
 
@@ -670,8 +671,8 @@ def qpwl(
                 "activation's table has no reduction"
             )
         _checked_carrier(carrier)
-        for name, slot in (("quant", quant), ("grad_quant", grad_quant)):
-            _checked_slot(slot, carrier, name)
+        quant = _resolve_slot(quant, carrier, "quant")
+        grad_quant = _resolve_slot(grad_quant, carrier, "grad_quant")
         return _QPWL.apply(x, table, quant, grad_quant, derivative, carrier)
 
 

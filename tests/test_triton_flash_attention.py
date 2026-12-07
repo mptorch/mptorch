@@ -1,0 +1,204 @@
+"""Tests for the optional Triton FlashAttention-2 backend."""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+import torch
+
+from mptorch import E4M3, E5M2, BinaryK, FixedPoint, SuperFP
+from mptorch.quant import (
+    AttentionFormats,
+    FlashFormats,
+    FusedMac,
+    GemmFormats,
+    Hadamard,
+    Quant,
+    qattention,
+)
+from mptorch.quant._triton import triton_available
+
+pytestmark = pytest.mark.skipif(
+    not (torch.cuda.is_available() and triton_available()),
+    reason="CUDA + Triton required",
+)
+
+
+def _qkv(B=2, H=4, L=64, S=64, D=64, dtype=torch.float32, seed=0):
+    gen = torch.Generator().manual_seed(seed)
+    return [
+        torch.randn(B, H, L if i == 0 else S, D, generator=gen, dtype=dtype).cuda().requires_grad_()
+        for i in range(3)
+    ]
+
+
+def _ref_flash(monkeypatch, q, k, v, af, **kwargs):
+    """Run qattention with MPTORCH_TRITON=0 (shipped PyTorch/CUDA FlashAttention)."""
+    with monkeypatch.context() as m:
+        m.setenv("MPTORCH_TRITON", "0")
+        q2 = q.detach().clone().requires_grad_(q.requires_grad)
+        k2 = k.detach().clone().requires_grad_(k.requires_grad)
+        v2 = v.detach().clone().requires_grad_(v.requires_grad)
+        out = qattention(q2, k2, v2, af, **kwargs)
+        return out, (q2, k2, v2)
+
+
+@pytest.mark.parametrize("is_causal", [False, True])
+@pytest.mark.parametrize(
+    ("L", "S", "D", "block_kv"),
+    [(64, 64, 64, 32), (53, 71, 32, 32), (96, 96, 64, 64), (48, 48, 128, 32)],
+)
+@pytest.mark.parametrize(
+    "fmt",
+    [None, E4M3, E5M2, FixedPoint(8, 6), SuperFP(3, 4, 2, 7)],
+    ids=["none", "e4m3", "e5m2", "fx8_6", "sfp"],
+)
+def test_triton_flash_matches_reference_fwd_bwd(monkeypatch, is_causal, L, S, D, block_kv, fmt):
+    """Triton FA2 forward & backward match shipped _FlashAttention across formats and shapes."""
+    q, k, v = _qkv(B=2, H=2, L=L, S=S, D=D, seed=7)
+    if fmt is None:
+        af = AttentionFormats(flash=FlashFormats(block_q=32, block_kv=block_kv))
+    else:
+        qslot = Quant(fmt)
+        mac = FusedMac(None)
+        gf = GemmFormats(
+            input_quant=qslot,
+            weight_quant=qslot,
+            fwd_mac=mac,
+            igrad_mac=mac,
+            wgrad_mac=mac,
+            igrad_quant=qslot,
+            wgrad_quant=qslot,
+        )
+        af = AttentionFormats(qk=gf, pv=gf, flash=FlashFormats(block_q=32, block_kv=block_kv))
+
+    out_tri = qattention(q, k, v, af, is_causal=is_causal)
+    g = torch.randn_like(out_tri)
+    dq_tri, dk_tri, dv_tri = torch.autograd.grad(out_tri, (q, k, v), g)
+
+    out_ref, (q2, k2, v2) = _ref_flash(monkeypatch, q, k, v, af, is_causal=is_causal)
+    dq_ref, dk_ref, dv_ref = torch.autograd.grad(out_ref, (q2, k2, v2), g)
+
+    torch.testing.assert_close(out_tri, out_ref, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(dq_tri, dq_ref, rtol=2e-4, atol=2e-4)
+    torch.testing.assert_close(dk_tri, dk_ref, rtol=2e-4, atol=2e-4)
+    torch.testing.assert_close(dv_tri, dv_ref, rtol=2e-4, atol=2e-4)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_triton_flash_narrow_dtypes(monkeypatch, dtype):
+    q, k, v = _qkv(B=2, H=2, L=64, S=64, D=64, dtype=dtype, seed=11)
+    q8 = Quant(E4M3)
+    gf = GemmFormats(input_quant=q8, weight_quant=q8, fwd_mac=FusedMac(None))
+    af = AttentionFormats(qk=gf, pv=gf, flash=FlashFormats(block_q=32, block_kv=32))
+
+    out_tri = qattention(q, k, v, af, is_causal=True)
+    g = torch.randn_like(out_tri)
+    grads_tri = torch.autograd.grad(out_tri, (q, k, v), g)
+
+    out_ref, (q2, k2, v2) = _ref_flash(monkeypatch, q, k, v, af, is_causal=True)
+    grads_ref = torch.autograd.grad(out_ref, (q2, k2, v2), g)
+
+    assert out_tri.dtype == dtype
+    torch.testing.assert_close(out_tri, out_ref, rtol=2e-3, atol=2e-3)
+    for gt, gr in zip(grads_tri, grads_ref, strict=True):
+        assert gt.dtype == dtype
+        torch.testing.assert_close(gt, gr, rtol=5e-3, atol=5e-3)
+
+
+def test_triton_flash_partial_grads_and_gqa_and_rotation(monkeypatch):
+    """Partial requires_grad, GQA, output_quant, and Hadamard rotation on QK."""
+    q8 = Quant(E4M3)
+    gf_qk = GemmFormats(
+        input_quant=q8, weight_quant=q8, fwd_mac=FusedMac(None), rotation=Hadamard(16)
+    )
+    gf_pv = GemmFormats(
+        input_quant=q8,
+        weight_quant=q8,
+        output_quant=Quant(BinaryK(16, 11)),
+        fwd_mac=FusedMac(None),
+    )
+    af = AttentionFormats(qk=gf_qk, pv=gf_pv, flash=FlashFormats(block_q=32, block_kv=32))
+
+    gen = torch.Generator().manual_seed(3)
+    q = torch.randn(2, 4, 64, 32, generator=gen).cuda().requires_grad_(True)
+    k = torch.randn(2, 2, 64, 32, generator=gen).cuda().requires_grad_(False)
+    v = torch.randn(2, 2, 64, 32, generator=gen).cuda().requires_grad_(True)
+
+    out_tri = qattention(q, k, v, af, is_causal=True, enable_gqa=True)
+    g = torch.randn_like(out_tri)
+    dq_tri, dv_tri = torch.autograd.grad(out_tri, (q, v), g)
+
+    out_ref, (q2, _k2, v2) = _ref_flash(monkeypatch, q, k, v, af, is_causal=True, enable_gqa=True)
+    dq_ref, dv_ref = torch.autograd.grad(out_ref, (q2, v2), g)
+
+    # Output is quantized to BinaryK(16, 11) (fp16), so a 1-FP32-ULP reduction
+    # difference on a midpoint can move an element by 1 fp16 ULP (2^-12).
+    torch.testing.assert_close(out_tri, out_ref, rtol=1e-3, atol=5e-4)
+    torch.testing.assert_close(dq_tri, dq_ref, rtol=1e-3, atol=5e-4)
+    torch.testing.assert_close(dv_tri, dv_ref, rtol=1e-3, atol=5e-4)
+
+
+def test_triton_flash_opcheck():
+    """torch.library.opcheck passes on mptorch::triton_flash_attn_fwd."""
+    from mptorch.quant._triton.flash_attn import _triton_flash_attn_fwd, triton_flash_eligible
+
+    q8 = Quant(E4M3)
+    gf = GemmFormats(input_quant=q8, weight_quant=q8, fwd_mac=FusedMac(None))
+    af = AttentionFormats(qk=gf, pv=gf, flash=FlashFormats(block_q=32, block_kv=32))
+    q = torch.randn(2, 32, 32, device="cuda", requires_grad=True)
+    k = torch.randn(2, 32, 32, device="cuda", requires_grad=True)
+    v = torch.randn(2, 32, 32, device="cuda", requires_grad=True)
+    encoded = triton_flash_eligible(af, q, k, v, None)
+    assert encoded is not None
+    spec_ints, spec_floats = encoded
+    torch.library.opcheck(
+        _triton_flash_attn_fwd,
+        (q, k, v, 1.0 / math.sqrt(32), True, 32, spec_ints, spec_floats),
+        test_utils=("test_schema", "test_autograd_registration", "test_faketensor"),
+    )
+
+
+def test_triton_flash_compiles_fullgraph_and_long_seq():
+    """torch.compile(fullgraph=True) traces Triton FA2 in O(1) graph size even at L=4096."""
+    torch._dynamo.reset()
+    q8 = Quant(E4M3)
+    gf = GemmFormats(input_quant=q8, weight_quant=q8, fwd_mac=FusedMac(None))
+    af = AttentionFormats(qk=gf, pv=gf, flash=FlashFormats(block_q=32, block_kv=32))
+
+    def fn(q, k, v):
+        return qattention(q, k, v, af, is_causal=True)
+
+    compiled = torch.compile(fn, fullgraph=True)
+
+    # Forward + backward parity on L=128
+    q, k, v = _qkv(B=1, H=2, L=128, S=128, D=64, seed=19)
+    out_e = fn(q, k, v)
+    g = torch.randn_like(out_e)
+    ge = torch.autograd.grad(out_e, (q, k, v), g)
+
+    q2, k2, v2 = [t.detach().clone().requires_grad_(True) for t in (q, k, v)]
+    out_c = compiled(q2, k2, v2)
+    gc = torch.autograd.grad(out_c, (q2, k2, v2), g)
+
+    torch.testing.assert_close(out_c, out_e, rtol=1e-5, atol=1e-5)
+    for a, b in zip(gc, ge, strict=True):
+        torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-5)
+
+    # Long sequence L=4096 executes cleanly with O(L) memory
+    q_long = torch.randn(1, 4, 4096, 64, device="cuda")
+    k_long = torch.randn(1, 4, 4096, 64, device="cuda")
+    v_long = torch.randn(1, 4, 4096, 64, device="cuda")
+    with torch.no_grad():
+        out_long = compiled(q_long, k_long, v_long)
+    assert out_long.shape == q_long.shape
+    assert torch.isfinite(out_long).all()
+
+
+def test_triton_disable_env_var(monkeypatch):
+    """MPTORCH_TRITON=0 disables Triton dispatch cleanly."""
+    from mptorch.quant._triton import triton_available
+
+    monkeypatch.setenv("MPTORCH_TRITON", "0")
+    assert not triton_available()

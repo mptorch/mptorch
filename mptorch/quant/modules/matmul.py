@@ -17,7 +17,10 @@ shape.
 import torch
 
 from .._opaque import _opaque_backward
+from .._triton import triton_fused_gemm_enabled
+from ..mac import Quant
 from ._saved import load, quantize_operand, restore, save
+from .linear import _TRITON_GEMM_DTYPES, _fuseable_fwd_slot, _NoGradCtx, _replay_quant
 
 
 def _promote(x: torch.Tensor | None, was_1d: bool, dim: int) -> torch.Tensor | None:
@@ -112,20 +115,140 @@ class CustomArithMatmul(torch.autograd.Function):
             # format, which the square-tiled slots of block_matmul_formats
             # return) is kept as it is.
             compact_saved = getattr(formats, "compact_saved", True)
+            flag_a = getattr(formats, "recompute_a", None)
+            flag_b = getattr(formats, "recompute_b", None)
+            need_a = ctx.needs_input_grad[1]
+            need_b = ctx.needs_input_grad[0]
+
+            if getattr(formats.fwd_math, "_tensor_core_hook", False):
+                from .._triton.tensorcore_gemm import fp8_format_code, triton_fp8_tc_gemm_nd
+
+                fmt_a = fp8_format_code(formats.a_quant)
+                fmt_b = fp8_format_code(formats.b_quant)
+                if fmt_a is None or fmt_b is None:
+                    raise ValueError(
+                        "FusedMac(None, tensor_core=True) requires RNE OFP8_E4M3 or OFP8_E5M2 "
+                        "Quant slots for both a_quant and b_quant"
+                    )
+                if a.dim() < 2 or b.dim() < 2:
+                    raise ValueError("FusedMac(None, tensor_core=True) requires 2D or ND operands")
+                if _fuseable_fwd_slot(formats.a_quant, need_a, flag_a, recompute_a):
+                    q_a = a
+                    saved_a = a if need_a else None
+                    ctx.replay_a = (formats.a_quant, None) if need_a else None
+                else:
+                    q_a, saved_a, ctx.replay_a = quantize_operand(
+                        a,
+                        formats.a_quant,
+                        flag_a,
+                        recompute_a,
+                        need_a,
+                        compact=compact_saved,
+                    )
+                if _fuseable_fwd_slot(formats.b_quant, need_b, flag_b, recompute_b):
+                    q_b = b
+                    saved_b = b if need_b else None
+                    ctx.replay_b = (formats.b_quant, None) if need_b else None
+                else:
+                    q_b, saved_b, ctx.replay_b = quantize_operand(
+                        b,
+                        formats.b_quant,
+                        flag_b,
+                        recompute_b,
+                        need_b,
+                        compact=compact_saved,
+                    )
+                output = triton_fp8_tc_gemm_nd(
+                    q_a, q_b, trans_a=False, trans_b=False, fmt_a=fmt_a, fmt_b=fmt_b
+                )
+                save(ctx, saved_a, saved_b)
+                ctx.promotion = (False, False)
+                ctx.shapes = (a.shape, b.shape)
+                return output
+
+            if (
+                getattr(formats.fwd_math, "_carrier_fma_hook", False)
+                and isinstance(a, torch.Tensor)
+                and isinstance(b, torch.Tensor)
+                and a.dim() >= 2
+                and b.dim() >= 2
+                and a.is_cuda
+                and b.is_cuda
+                and a.dtype in _TRITON_GEMM_DTYPES
+                and b.dtype is a.dtype
+                and triton_fused_gemm_enabled()
+            ):
+                fuse_a = (
+                    formats.a_quant
+                    if _fuseable_fwd_slot(formats.a_quant, need_a, flag_a, recompute_a)
+                    else None
+                )
+                fuse_b = (
+                    formats.b_quant
+                    if _fuseable_fwd_slot(formats.b_quant, need_b, flag_b, recompute_b)
+                    else None
+                )
+                if fuse_a is not None or fuse_b is not None:
+                    from .._triton.fused_gemm import can_fuse_quant_gemm, triton_fused_quant_gemm_nd
+
+                    encoded = can_fuse_quant_gemm(a, b, fuse_a, fuse_b)
+                    if encoded is not None:
+                        a_ints, a_floats, b_ints, b_floats = encoded
+                        if fuse_a is not None:
+                            q_a = a
+                            saved_a = a if need_a else None
+                            ctx.replay_a = (fuse_a, None) if need_a else None
+                        else:
+                            q_a, saved_a, ctx.replay_a = quantize_operand(
+                                a,
+                                formats.a_quant,
+                                flag_a,
+                                recompute_a,
+                                need_a,
+                                compact=compact_saved,
+                            )
+                        if fuse_b is not None:
+                            q_b = b
+                            saved_b = b if need_b else None
+                            ctx.replay_b = (fuse_b, None) if need_b else None
+                        else:
+                            q_b, saved_b, ctx.replay_b = quantize_operand(
+                                b,
+                                formats.b_quant,
+                                flag_b,
+                                recompute_b,
+                                need_b,
+                                compact=compact_saved,
+                            )
+                        output = triton_fused_quant_gemm_nd(
+                            q_a,
+                            q_b,
+                            trans_a=False,
+                            trans_b=False,
+                            a_ints=a_ints,
+                            a_floats=a_floats,
+                            b_ints=b_ints,
+                            b_floats=b_floats,
+                        )
+                        save(ctx, saved_a, saved_b)
+                        ctx.promotion = (False, False)
+                        ctx.shapes = (a.shape, b.shape)
+                        return output
+
             q_a, saved_a, ctx.replay_a = quantize_operand(
                 a,
                 formats.a_quant,
-                getattr(formats, "recompute_a", None),
+                flag_a,
                 recompute_a,
-                ctx.needs_input_grad[1],
+                need_a,
                 compact=compact_saved,
             )
             q_b, saved_b, ctx.replay_b = quantize_operand(
                 b,
                 formats.b_quant,
-                getattr(formats, "recompute_b", None),
+                flag_b,
                 recompute_b,
-                ctx.needs_input_grad[0],
+                need_b,
                 compact=compact_saved,
             )
 
@@ -149,37 +272,190 @@ class CustomArithMatmul(torch.autograd.Function):
 
             grad = _restore(grad_outputs[0], a_1d, b_1d)
 
+            agrad_tc = None
+            bgrad_tc = None
+            if ctx.needs_input_grad[0] and getattr(
+                formats.bwd_agrad_math, "_tensor_core_hook", False
+            ):
+                from .._triton.tensorcore_gemm import fp8_format_code
+
+                fmt_g = fp8_format_code(formats.agrad_quant)
+                fmt_b = fp8_format_code(formats.b_quant)
+                if fmt_g is None or fmt_b is None:
+                    raise ValueError(
+                        "FusedMac(None, tensor_core=True) requires RNE OFP8_E4M3 or OFP8_E5M2 "
+                        "Quant slots for both agrad_quant and b_quant"
+                    )
+                agrad_tc = (fmt_g, fmt_b)
+            if ctx.needs_input_grad[1] and getattr(
+                formats.bwd_bgrad_math, "_tensor_core_hook", False
+            ):
+                from .._triton.tensorcore_gemm import fp8_format_code
+
+                fmt_g = fp8_format_code(formats.bgrad_quant)
+                fmt_a = fp8_format_code(formats.a_quant)
+                if fmt_g is None or fmt_a is None:
+                    raise ValueError(
+                        "FusedMac(None, tensor_core=True) requires RNE OFP8_E4M3 or OFP8_E5M2 "
+                        "Quant slots for both bgrad_quant and a_quant"
+                    )
+                bgrad_tc = (fmt_a, fmt_g)
+
+            agrad_fused = None
+            bgrad_fused = None
+            if (
+                not a_1d
+                and not b_1d
+                and grad.is_cuda
+                and grad.dtype in _TRITON_GEMM_DTYPES
+                and triton_fused_gemm_enabled()
+            ):
+                if (
+                    ctx.needs_input_grad[0]
+                    and getattr(formats.bwd_agrad_math, "_carrier_fma_hook", False)
+                    and isinstance(saved_b, torch.Tensor)
+                    and saved_b.is_cuda
+                ):
+                    b_dtype = (
+                        ctx.replay_b if isinstance(ctx.replay_b, torch.dtype) else saved_b.dtype
+                    )
+                    if b_dtype is grad.dtype:
+                        fg = formats.agrad_quant if type(formats.agrad_quant) is Quant else None
+                        fb = _replay_quant(ctx.replay_b)
+                        if fg is not None or fb is not None:
+                            from .._triton.fused_gemm import can_fuse_quant_gemm
+
+                            enc = can_fuse_quant_gemm(grad, grad, fg, fb)
+                            if enc is not None:
+                                agrad_fused = (fg, fb, enc)
+                if (
+                    ctx.needs_input_grad[1]
+                    and getattr(formats.bwd_bgrad_math, "_carrier_fma_hook", False)
+                    and isinstance(saved_a, torch.Tensor)
+                    and saved_a.is_cuda
+                ):
+                    a_dtype = (
+                        ctx.replay_a if isinstance(ctx.replay_a, torch.dtype) else saved_a.dtype
+                    )
+                    if a_dtype is grad.dtype:
+                        fg = formats.bgrad_quant if type(formats.bgrad_quant) is Quant else None
+                        fa = _replay_quant(ctx.replay_a)
+                        if fg is not None or fa is not None:
+                            from .._triton.fused_gemm import can_fuse_quant_gemm
+
+                            enc = can_fuse_quant_gemm(grad, grad, fa, fg)
+                            if enc is not None:
+                                bgrad_fused = (fa, fg, enc)
+
             # Quantize the gradient only for the paths that use it, and run both
             # quantizations before both math calls, in this order, so that a
             # stochastic quantizer draws from the global random generator in the
             # same order whichever gradients are requested.
             q_agrad = (
-                (formats.agrad_quant(grad) if formats.agrad_quant else grad)
+                (
+                    grad
+                    if (
+                        agrad_tc is not None
+                        or (agrad_fused is not None and agrad_fused[0] is not None)
+                    )
+                    else (formats.agrad_quant(grad) if formats.agrad_quant else grad)
+                )
                 if ctx.needs_input_grad[0]
                 else None
             )
             q_bgrad = (
-                (formats.bgrad_quant(grad) if formats.bgrad_quant else grad)
+                (
+                    grad
+                    if (
+                        bgrad_tc is not None
+                        or (bgrad_fused is not None and bgrad_fused[1] is not None)
+                    )
+                    else (formats.bgrad_quant(grad) if formats.bgrad_quant else grad)
+                )
                 if ctx.needs_input_grad[1]
                 else None
             )
 
             if q_agrad is not None:
-                # A recomputed operand is quantized again only here, so its
-                # quantized copy exists only for this one GEMM.
-                q_b = _promote(restore(saved_b, ctx.replay_b), b_1d, -1)
-                assert q_b is not None  # saved exactly when a's gradient is requested
-                agrad_math = formats.bwd_agrad_math or CustomArithMatmul._default_agrad
-                promoted = (1, *a_shape) if a_1d else tuple(a_shape)
-                grad_a = _reduce(agrad_math(q_agrad, q_b), promoted, a_1d, -2)
-                del q_b
+                if agrad_tc is not None:
+                    from .._triton.tensorcore_gemm import triton_fp8_tc_gemm_nd
+
+                    fmt_g, fmt_b = agrad_tc
+                    b_t = (
+                        saved_b
+                        if _replay_quant(ctx.replay_b) is not None
+                        else restore(saved_b, ctx.replay_b)
+                    )
+                    assert b_t is not None
+                    raw_ga = triton_fp8_tc_gemm_nd(
+                        q_agrad, b_t, trans_a=False, trans_b=True, fmt_a=fmt_g, fmt_b=fmt_b
+                    )
+                    grad_a = _reduce(raw_ga, tuple(a_shape), False, -2)
+                elif agrad_fused is not None:
+                    from .._triton.fused_gemm import triton_fused_quant_gemm_nd
+
+                    _, fb, (a_ints, a_floats, b_ints, b_floats) = agrad_fused
+                    b_t = saved_b if fb is not None else restore(saved_b, ctx.replay_b)
+                    assert b_t is not None
+                    raw_ga = triton_fused_quant_gemm_nd(
+                        q_agrad,
+                        b_t,
+                        trans_a=False,
+                        trans_b=True,
+                        a_ints=a_ints,
+                        a_floats=a_floats,
+                        b_ints=b_ints,
+                        b_floats=b_floats,
+                    )
+                    grad_a = _reduce(raw_ga, tuple(a_shape), False, -2)
+                else:
+                    # A recomputed operand is quantized again only here, so its
+                    # quantized copy exists only for this one GEMM.
+                    q_b = _promote(restore(saved_b, ctx.replay_b), b_1d, -1)
+                    assert q_b is not None  # saved exactly when a's gradient is requested
+                    agrad_math = formats.bwd_agrad_math or CustomArithMatmul._default_agrad
+                    promoted = (1, *a_shape) if a_1d else tuple(a_shape)
+                    grad_a = _reduce(agrad_math(q_agrad, q_b), promoted, a_1d, -2)
+                    del q_b
 
             if q_bgrad is not None:
-                q_a = _promote(restore(saved_a, ctx.replay_a), a_1d, 0)
-                assert q_a is not None  # saved exactly when b's gradient is requested
-                bgrad_math = formats.bwd_bgrad_math or CustomArithMatmul._default_bgrad
-                promoted = (*b_shape, 1) if b_1d else tuple(b_shape)
-                grad_b = _reduce(bgrad_math(q_bgrad, q_a), promoted, b_1d, -1)
+                if bgrad_tc is not None:
+                    from .._triton.tensorcore_gemm import triton_fp8_tc_gemm_nd
+
+                    fmt_a, fmt_g = bgrad_tc
+                    a_t = (
+                        saved_a
+                        if _replay_quant(ctx.replay_a) is not None
+                        else restore(saved_a, ctx.replay_a)
+                    )
+                    assert a_t is not None
+                    raw_gb = triton_fp8_tc_gemm_nd(
+                        a_t, q_bgrad, trans_a=True, trans_b=False, fmt_a=fmt_a, fmt_b=fmt_g
+                    )
+                    grad_b = _reduce(raw_gb, tuple(b_shape), False, -1)
+                elif bgrad_fused is not None:
+                    from .._triton.fused_gemm import triton_fused_quant_gemm_nd
+
+                    fa, _, (a_ints, a_floats, b_ints, b_floats) = bgrad_fused
+                    a_t = saved_a if fa is not None else restore(saved_a, ctx.replay_a)
+                    assert a_t is not None
+                    raw_gb = triton_fused_quant_gemm_nd(
+                        a_t,
+                        q_bgrad,
+                        trans_a=True,
+                        trans_b=False,
+                        a_ints=a_ints,
+                        a_floats=a_floats,
+                        b_ints=b_ints,
+                        b_floats=b_floats,
+                    )
+                    grad_b = _reduce(raw_gb, tuple(b_shape), False, -1)
+                else:
+                    q_a = _promote(restore(saved_a, ctx.replay_a), a_1d, 0)
+                    assert q_a is not None  # saved exactly when b's gradient is requested
+                    bgrad_math = formats.bwd_bgrad_math or CustomArithMatmul._default_bgrad
+                    promoted = (*b_shape, 1) if b_1d else tuple(b_shape)
+                    grad_b = _reduce(bgrad_math(q_bgrad, q_a), promoted, b_1d, -1)
 
             return grad_a, grad_b, None
 
@@ -202,8 +478,9 @@ class QMatmul(torch.nn.Module):
         formats: Matmul format specification. Accepts ``None`` (plain
             ``torch.matmul``), a :class:`~mptorch.Number`,
             :class:`~mptorch.quant.SplitMac`, :class:`~mptorch.quant.FusedMac`,
-            :class:`~mptorch.quant.BlockMac`, or :class:`QMatmulFormats`,
-            converted once via
+            :class:`~mptorch.quant.BlockMac`, :class:`~mptorch.quant.GemmFormats`
+            (converted via :meth:`~mptorch.quant.GemmFormats.matmul`), or
+            :class:`QMatmulFormats`, converted once via
             :func:`mptorch.quant.functional.matmul.as_matmul_formats`.
             Default: ``None``
 
@@ -230,9 +507,16 @@ class QMatmul(torch.nn.Module):
         # The conversion is defined next to qmatmul, and imported here rather
         # than at module level because that module imports this one.
         from ..functional.matmul import as_matmul_formats
+        from ..instrument.recipe import GemmFormats
 
-        self.formats = as_matmul_formats(formats)
+        # Build a fresh QMatmulFormats per module instance for GemmFormats so
+        # two QMatmul(gf) modules never share submodules or palette buffers.
+        self.formats = (
+            formats.matmul() if isinstance(formats, GemmFormats) else as_matmul_formats(formats)
+        )
 
     def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         """Compute ``a @ b`` using the quantizers and math hooks in ``formats``."""
+        if not torch.is_grad_enabled():
+            return CustomArithMatmul.forward(_NoGradCtx(), a, b, self.formats)
         return CustomArithMatmul.apply(a, b, self.formats)

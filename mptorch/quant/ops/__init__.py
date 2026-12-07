@@ -58,6 +58,7 @@ from .fixedpoint import (
     fixedpoint_quantize,
     fixedpoint_quantize_,
 )
+from .ocp import ocp_quantize, ocp_quantize_
 from .superfp import (
     superfp_matmul,
     superfp_matmul_fma,
@@ -74,6 +75,8 @@ __all__ = [
     "superfp_quantize_",
     "fixedpoint_quantize",
     "fixedpoint_quantize_",
+    "ocp_quantize",
+    "ocp_quantize_",
     "binaryK_matmul",
     "superfp_matmul",
     "binaryK_matmul_fma",
@@ -94,3 +97,7 @@ __all__ = [
     "block_project",
     "block_unpack",
 ]
+
+from ._inductor import install_lazy_inductor_hook as _install_lazy_inductor_hook
+
+_install_lazy_inductor_hook()

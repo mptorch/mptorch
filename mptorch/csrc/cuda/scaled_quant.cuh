@@ -17,9 +17,11 @@
 // twice, and the _rn intrinsics are never contracted.
 
 #include "../common/bit_helper.h"
+#include "../common/compute_scale.h"
 #include "quant_kernel.h"
 #include "utils.cuh"
 #include <cstdint>
+#include <math.h>
 #include <type_traits>
 
 namespace mptorch_cuda_scaled
@@ -215,6 +217,307 @@ namespace mptorch_cuda_scaled
     else
       scaled_quant_kernel_all_sr<scalar_t, false>
           <<<grid, BLOCK_SIZE, 0, stream>>>(a, o, size, s, l, quant, rng_args);
+  }
+
+  // --- 1-pass fused rowwise / blockwise scale + quantize --------------------
+
+  template <typename T>
+  struct OnePassScaleParams
+  {
+    T target;
+    T margin_denom;
+    T eps;
+    bool has_margin;
+    bool pow2;
+  };
+
+  template <typename T>
+  inline OnePassScaleParams<T> make_onepass_params(double target_d, int64_t margin, double eps_d,
+                                                   bool pow2)
+  {
+    const bool has_margin = margin != 0;
+    return OnePassScaleParams<T>{static_cast<T>(target_d),
+                                 has_margin ? mptorch::margin_power_of_two<T>(margin) : T(1),
+                                 static_cast<T>(eps_d), has_margin, pow2};
+  }
+
+  __device__ __forceinline__ float abs_c(float x) { return fabsf(x); }
+  __device__ __forceinline__ double abs_c(double x) { return fabs(x); }
+
+  template <typename T>
+  __device__ __forceinline__ T max_nan(T a, T b)
+  {
+    if (isnan(a))
+      return a;
+    if (isnan(b))
+      return b;
+    return a > b ? a : b;
+  }
+
+  template <typename T, int Width>
+  __device__ __forceinline__ T subwarp_max_nan(T v, unsigned mask = 0xffffffffu)
+  {
+#pragma unroll
+    for (int offset = Width >> 1; offset >= 1; offset >>= 1)
+      v = max_nan(v, __shfl_xor_sync(mask, v, offset, Width));
+    return v;
+  }
+
+  template <typename scalar_t, bool IsSR, class Quant>
+  __device__ __forceinline__ scalar_t apply_onepass(carrier_t<scalar_t> v, carrier_t<scalar_t> s,
+                                                    int64_t linear_idx, const Quant &quant,
+                                                    uint64_t seed, uint64_t offset)
+  {
+    if constexpr (!IsSR)
+    {
+      return static_cast<scalar_t>(quant.scaled(v, s));
+    }
+    else if constexpr (std::is_same_v<scalar_t, double>)
+    {
+      PhiloxBlock b = philox_block(seed, static_cast<uint64_t>(linear_idx >> 1), offset);
+      return static_cast<scalar_t>(
+          quant.scaled_sr(v, s, b.word64(2 * static_cast<int>(linear_idx & 1))));
+    }
+    else
+    {
+      PhiloxBlock b = philox_block(seed, static_cast<uint64_t>(linear_idx >> 2), offset);
+      return static_cast<scalar_t>(
+          quant.scaled_sr(v, s, b.word(static_cast<int>(linear_idx & 3))));
+    }
+  }
+
+  // Rowwise 1-pass (cols <= 128): 1 warp per row, 8 rows per 256-thread CTA,
+  // caching row elements in dynamic shared memory (<= 8 KB) so DRAM is read
+  // once without unrolling the cast body.
+  template <typename scalar_t, bool IsSR, class Quant>
+  __global__ __launch_bounds__(256, 2) void scaled_1pass_row_warp_kernel(
+      const scalar_t *__restrict__ a, scalar_t *__restrict__ o, int64_t rows, int64_t cols,
+      OnePassScaleParams<carrier_t<scalar_t>> sp, Quant quant, at::PhiloxCudaState rng_args)
+  {
+    using T = carrier_t<scalar_t>;
+    extern __shared__ __align__(8) unsigned char smem_raw[];
+    T *row_buf = reinterpret_cast<T *>(smem_raw);
+    const int warp_in_cta = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t row = static_cast<int64_t>(blockIdx.x) * 8 + warp_in_cta;
+    if (row >= rows)
+      return;
+
+    uint64_t seed = 0, offset = 0;
+    if constexpr (IsSR)
+    {
+      auto seeds = at::cuda::philox::unpack(rng_args);
+      seed = std::get<0>(seeds);
+      offset = std::get<1>(seeds);
+    }
+
+    const int64_t base = row * cols;
+    T *my_buf = row_buf + warp_in_cta * cols;
+    T amax = T(0);
+    for (int64_t col = lane; col < cols; col += 32)
+    {
+      const T v = static_cast<T>(a[base + col]);
+      my_buf[col] = v;
+      amax = max_nan(amax, abs_c(v));
+    }
+    amax = subwarp_max_nan<T, 32>(amax);
+    T s = T(1);
+    if (lane == 0)
+      s = mptorch::compute_scale_elem<T>(amax, sp.target, sp.has_margin, sp.margin_denom, sp.eps,
+                                         sp.pow2);
+    s = __shfl_sync(0xffffffffu, s, 0);
+
+    for (int64_t col = lane; col < cols; col += 32)
+    {
+      o[base + col] =
+          apply_onepass<scalar_t, IsSR>(my_buf[col], s, base + col, quant, seed, offset);
+    }
+  }
+
+  // Rowwise 1-pass (128 < cols <= 4096 fp32 / 2048 fp64): 1 CTA of 256 threads
+  // per row, caching the row in dynamic shared memory (<= 16 KB).
+  template <typename scalar_t, bool IsSR, class Quant>
+  __global__ __launch_bounds__(256, 2) void scaled_1pass_row_cta_kernel(
+      const scalar_t *__restrict__ a, scalar_t *__restrict__ o, int64_t rows, int64_t cols,
+      OnePassScaleParams<carrier_t<scalar_t>> sp, Quant quant, at::PhiloxCudaState rng_args)
+  {
+    using T = carrier_t<scalar_t>;
+    extern __shared__ __align__(8) unsigned char smem_raw[];
+    T *row_buf = reinterpret_cast<T *>(smem_raw);
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= rows)
+      return;
+
+    uint64_t seed = 0, offset = 0;
+    if constexpr (IsSR)
+    {
+      auto seeds = at::cuda::philox::unpack(rng_args);
+      seed = std::get<0>(seeds);
+      offset = std::get<1>(seeds);
+    }
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int64_t base = row * cols;
+
+    T amax = T(0);
+    for (int64_t col = tid; col < cols; col += 256)
+    {
+      const T v = static_cast<T>(a[base + col]);
+      row_buf[col] = v;
+      amax = max_nan(amax, abs_c(v));
+    }
+    amax = subwarp_max_nan<T, 32>(amax);
+    __shared__ T smem[8];
+    if (lane == 0)
+      smem[warp] = amax;
+    __syncthreads();
+    if (warp == 0)
+    {
+      T bmax = (lane < 8) ? smem[lane] : T(0);
+      bmax = subwarp_max_nan<T, 8>(bmax);
+      if (lane == 0)
+        smem[0] = mptorch::compute_scale_elem<T>(bmax, sp.target, sp.has_margin, sp.margin_denom,
+                                                 sp.eps, sp.pow2);
+    }
+    __syncthreads();
+    const T s = smem[0];
+
+    for (int64_t col = tid; col < cols; col += 256)
+    {
+      o[base + col] =
+          apply_onepass<scalar_t, IsSR>(row_buf[col], s, base + col, quant, seed, offset);
+    }
+  }
+
+  // Blockwise 1-pass (1 <= block_size <= 256): 1 warp per (row, block), 8 blocks
+  // per 256-thread CTA. For block_size <= 32, each lane holds its element in a
+  // register with zero shared memory; for 32 < block_size <= 256, dynamic shared
+  // memory (<= 16 KB) holds each warp's block so DRAM is read once.
+  template <typename scalar_t, bool IsSR, class Quant>
+  __global__ __launch_bounds__(256, 2) void scaled_1pass_block_kernel(
+      const scalar_t *__restrict__ a, scalar_t *__restrict__ o, int64_t rows, int64_t cols,
+      int64_t block_size, int64_t per_row, OnePassScaleParams<carrier_t<scalar_t>> sp, Quant quant,
+      at::PhiloxCudaState rng_args)
+  {
+    using T = carrier_t<scalar_t>;
+    extern __shared__ __align__(8) unsigned char smem_raw[];
+    const int warp_in_cta = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t total_blocks = rows * per_row;
+    const int64_t b_idx = static_cast<int64_t>(blockIdx.x) * 8 + warp_in_cta;
+    if (b_idx >= total_blocks)
+      return;
+
+    uint64_t seed = 0, offset = 0;
+    if constexpr (IsSR)
+    {
+      auto seeds = at::cuda::philox::unpack(rng_args);
+      seed = std::get<0>(seeds);
+      offset = std::get<1>(seeds);
+    }
+
+    const int64_t row = b_idx / per_row;
+    const int64_t blk = b_idx - row * per_row;
+    const int64_t col0 = blk * block_size;
+    const int64_t blk_len = (col0 + block_size <= cols) ? block_size : (cols - col0);
+    const int64_t base = row * cols + col0;
+
+    if (block_size <= 32)
+    {
+      T v = T(0);
+      T amax = T(0);
+      if (lane < blk_len)
+      {
+        v = static_cast<T>(a[base + lane]);
+        amax = abs_c(v);
+      }
+      amax = subwarp_max_nan<T, 32>(amax);
+      T s = T(1);
+      if (lane == 0)
+        s = mptorch::compute_scale_elem<T>(amax, sp.target, sp.has_margin, sp.margin_denom, sp.eps,
+                                           sp.pow2);
+      s = __shfl_sync(0xffffffffu, s, 0);
+      if (lane < blk_len)
+        o[base + lane] = apply_onepass<scalar_t, IsSR>(v, s, base + lane, quant, seed, offset);
+      return;
+    }
+
+    T *my_buf = reinterpret_cast<T *>(smem_raw) + warp_in_cta * block_size;
+    T amax = T(0);
+    for (int64_t c = lane; c < blk_len; c += 32)
+    {
+      const T v = static_cast<T>(a[base + c]);
+      my_buf[c] = v;
+      amax = max_nan(amax, abs_c(v));
+    }
+    amax = subwarp_max_nan<T, 32>(amax);
+    T s = T(1);
+    if (lane == 0)
+      s = mptorch::compute_scale_elem<T>(amax, sp.target, sp.has_margin, sp.margin_denom, sp.eps,
+                                         sp.pow2);
+    s = __shfl_sync(0xffffffffu, s, 0);
+
+    for (int64_t c = lane; c < blk_len; c += 32)
+    {
+      o[base + c] = apply_onepass<scalar_t, IsSR>(my_buf[c], s, base + c, quant, seed, offset);
+    }
+  }
+
+  template <typename scalar_t, bool IsSR, class Quant>
+  void launch_scaled_1pass_impl(const scalar_t *a, scalar_t *o, int64_t rows, int64_t cols,
+                                int64_t block_size, double target, int64_t margin, double eps,
+                                bool pow2, Quant quant, cudaStream_t stream,
+                                at::PhiloxCudaState rng_args)
+  {
+    using T = carrier_t<scalar_t>;
+    const OnePassScaleParams<T> sp = make_onepass_params<T>(target, margin, eps, pow2);
+    if (block_size == 0)
+    {
+      if (cols <= 128)
+      {
+        const int grid = static_cast<int>((rows + 7) / 8);
+        const size_t smem = static_cast<size_t>(8 * cols) * sizeof(T);
+        scaled_1pass_row_warp_kernel<scalar_t, IsSR>
+            <<<grid, 256, smem, stream>>>(a, o, rows, cols, sp, quant, rng_args);
+      }
+      else
+      {
+        const size_t smem = static_cast<size_t>(cols) * sizeof(T);
+        scaled_1pass_row_cta_kernel<scalar_t, IsSR>
+            <<<static_cast<int>(rows), 256, smem, stream>>>(a, o, rows, cols, sp, quant, rng_args);
+      }
+    }
+    else
+    {
+      const int64_t per_row = (cols + block_size - 1) / block_size;
+      const int64_t total_blocks = rows * per_row;
+      const int grid = static_cast<int>((total_blocks + 7) / 8);
+      const size_t smem =
+          (block_size <= 32) ? 0 : static_cast<size_t>(8 * block_size) * sizeof(T);
+      scaled_1pass_block_kernel<scalar_t, IsSR><<<grid, 256, smem, stream>>>(
+          a, o, rows, cols, block_size, per_row, sp, quant, rng_args);
+    }
+  }
+
+  template <typename scalar_t, class Quant>
+  void launch_scaled_1pass(const scalar_t *a, scalar_t *o, int64_t rows, int64_t cols,
+                           int64_t block_size, double target, int64_t margin, double eps,
+                           bool pow2, Quant quant, cudaStream_t stream)
+  {
+    launch_scaled_1pass_impl<scalar_t, false>(a, o, rows, cols, block_size, target, margin, eps,
+                                              pow2, quant, stream, at::PhiloxCudaState{});
+  }
+
+  template <typename scalar_t, class Quant>
+  void launch_scaled_1pass_sr(const scalar_t *a, scalar_t *o, int64_t rows, int64_t cols,
+                              int64_t block_size, double target, int64_t margin, double eps,
+                              bool pow2, Quant quant, cudaStream_t stream,
+                              at::PhiloxCudaState rng_args)
+  {
+    launch_scaled_1pass_impl<scalar_t, true>(a, o, rows, cols, block_size, target, margin, eps,
+                                             pow2, quant, stream, rng_args);
   }
 
 } // namespace mptorch_cuda_scaled

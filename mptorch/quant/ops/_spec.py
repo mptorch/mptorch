@@ -152,6 +152,8 @@ class _GemmSpec(NamedTuple):
     # `wide_label` names the accumulate format, for the refusal.
     wide: frozenset[torch.dtype] = frozenset()
     wide_label: str = ""
+    # Opt-in hardware FP8 Tensor Core GEMM (FusedMac(None, tensor_core=True)).
+    tensor_core: bool = False
 
 
 _WIDE_PRECISION = {torch.float32: 24, torch.float16: 11, torch.bfloat16: 8}
@@ -250,6 +252,12 @@ def _run_gemm(
     leading dimensions, ranks above 3) are applied before this, by
     :func:`_matmul_operands`.
     """
+    if spec.tensor_core:
+        raise ValueError(
+            "FusedMac(None, tensor_core=True) requires OFP8_E4M3 or OFP8_E5M2 operand "
+            "quantizers on a QLinear, QMatmul, or GemmFormats layer (or use "
+            "BlockMac(MXFP8_E4M3, acc=None, tensor_core=True) for MXFP8)"
+        )
     narrow = None
     if spec.carrier is not None:
         a, b, narrow = _named_carrier_operands(spec, a, b)

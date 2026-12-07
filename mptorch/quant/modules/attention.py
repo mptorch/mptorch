@@ -19,7 +19,11 @@ from torch.nn import functional as F
 # A module reference rather than names: `attention` imports this package's
 # Functions, and its names are read when a layer is built or runs.
 from ..functional import attention as _attention
-from .format import QAffineFormats, QMatmulFormats
+from .format import (
+    QMatmulFormats,
+    _reject_positional_formats_args,
+    _resolve_affine_formats,
+)
 
 
 class QAttentionFormats(nn.Module):
@@ -42,8 +46,8 @@ class QAttentionFormats(nn.Module):
 
     def __init__(
         self,
-        in_proj: QAffineFormats | None = None,
-        out_proj: QAffineFormats | None = None,
+        in_proj: Any = None,
+        out_proj: Any = None,
         attention: Any = None,
     ) -> None:
         super().__init__()
@@ -52,8 +56,8 @@ class QAttentionFormats(nn.Module):
                 f"QAttentionFormats' attention is an AttentionFormats or None, "
                 f"got {type(attention).__name__}"
             )
-        self.in_proj = in_proj
-        self.out_proj = out_proj
+        self.in_proj = None if in_proj is None else _resolve_affine_formats(in_proj, "affine")
+        self.out_proj = None if out_proj is None else _resolve_affine_formats(out_proj, "affine")
         self.attention = attention
         self.qk: QMatmulFormats | None = None
         self.pv: QMatmulFormats | None = None
@@ -166,6 +170,7 @@ class QMultiheadAttention(nn.MultiheadAttention):
     _formats_kinds = ("linear", "attention")
 
     def __init__(self, *args: Any, formats: QAttentionFormats | None = None, **kwargs: Any):
+        _reject_positional_formats_args(type(self).__name__, args)
         super().__init__(*args, **kwargs)
         self.formats = formats
 

@@ -40,6 +40,7 @@ from mptorch.number import (
     BinaryK,
     BlockFormat,
     FixedPoint,
+    OCPFloat,
     RoundMode,
     SaturationMode,
     SubnormalsMode,
@@ -87,7 +88,7 @@ __all__ = [
 
 @lru_cache(maxsize=256)
 def _code_fields(
-    f: BinaryK | SuperFP | FixedPoint,
+    f: BinaryK | SuperFP | FixedPoint | OCPFloat,
 ) -> tuple[int, int, int, int, int, int, int]:
     """Describe one code's family and layout as the descriptor lists them:
     ``(family, signed, exp_bits, man_bits, bias, subnormals, normal_binades)``.
@@ -98,7 +99,7 @@ def _code_fields(
     described as the binaryK layout its integer code amounts to
     (`mptorch.number.block._minifloat`), under ``SUBNORMALS``."""
     mf = _minifloat(f)
-    if isinstance(f, FixedPoint):
+    if isinstance(f, FixedPoint | OCPFloat):
         sub = SubnormalsMode.SUBNORMALS.value
         return 0, int(f.is_signed), mf.exp_bits, mf.man_bits, mf.bias, sub, 0
     if isinstance(f, SuperFP):
@@ -121,7 +122,7 @@ def _block_format_ints(fmt: BlockFormat) -> tuple[int, ...]:
         kind = 1 if isinstance(s, BinaryK) and s.P == 1 else 2
         sfields = _code_fields(s)
     sfam, ssg, se, sm, sb, ssub, snb = sfields
-    return (
+    base = (
         fmt.elem_bits,
         efam,
         esg,
@@ -145,6 +146,7 @@ def _block_format_ints(fmt: BlockFormat) -> tuple[int, ...]:
         fmt.block_size,
         fmt.block_rows,
     )
+    return (*base, 1) if fmt.overflow else base
 
 
 def _float32(v: float) -> float:
@@ -914,6 +916,7 @@ class _BlockGemmSpec(NamedTuple):
     stored: tuple[_Stored, ...] = ()
     carrier: torch.dtype | None = None
     epilogue: bool = False
+    tensor_core: bool = False
 
 
 def _binaryK_fields(f: BinaryK | None) -> tuple[Any, ...]:
@@ -944,6 +947,7 @@ def _block_gemm_spec(
     outer: BinaryK | None,
     carrier: torch.dtype | None,
     tensor_scale_epilogue: bool = False,
+    tensor_core: bool = False,
 ) -> _BlockGemmSpec:
     """Convert a block GEMM's arithmetic into a `_BlockGemmSpec`, cached on the arguments."""
     carrier = _checked_carrier(carrier)
@@ -1004,7 +1008,9 @@ def _block_gemm_spec(
         o[6] if outer is not None else SubnormalsMode.SUBNORMALS.value,
         o[7],
     )
-    return _BlockGemmSpec(args, findings, stored, carrier, bool(tensor_scale_epilogue))
+    return _BlockGemmSpec(
+        args, findings, stored, carrier, bool(tensor_scale_epilogue), bool(tensor_core)
+    )
 
 
 @dataclass(frozen=True)
@@ -1084,6 +1090,34 @@ def _run_block_gemm(spec: _BlockGemmSpec, a: BlockPacked, b: BlockPacked) -> tor
         raise ValueError(
             f"block_matmul broadcasts leading dimensions only when they are equal or one "
             f"operand has none, got {oa.lead} and {ob.lead}"
+        )
+    if spec.tensor_core:
+        from .._triton.tensorcore_gemm import mxfp8_format_is_e5m2, triton_mxfp8_tc_gemm_packed
+
+        if wide:
+            raise ValueError("BlockMac(..., tensor_core=True) requires a binary32 carrier")
+        if oa.trans or ob.trans:
+            raise ValueError(
+                "BlockMac(..., tensor_core=True) requires operands packed along K "
+                "(block_rows=1 MXFP8 formats)"
+            )
+        a_e5m2 = mxfp8_format_is_e5m2(a.fmt)
+        b_e5m2 = mxfp8_format_is_e5m2(b.fmt)
+        if a_e5m2 is None or b_e5m2 is None:
+            raise ValueError(
+                "BlockMac(..., tensor_core=True) requires MXFP8_E4M3 or MXFP8_E5M2 operands"
+            )
+        return triton_mxfp8_tc_gemm_packed(
+            oa.data,
+            oa.scales,
+            oa.cols,
+            oa.lead,
+            a_e5m2,
+            ob.data,
+            ob.scales,
+            ob.cols,
+            ob.lead,
+            b_e5m2,
         )
     unit = 1.0 if spec.epilogue else None
     out = torch.ops.mptorch.custom_matmul_block.default(

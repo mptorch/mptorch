@@ -53,6 +53,7 @@ from .base import Number, _report_per_call
 from .binaryk import BinaryK, _binaryK_findings, _binaryK_label
 from .fixedpoint import FixedPoint, _fixedpoint_findings, _fixedpoint_label
 from .modes import Domain, SaturationMode, SubnormalsMode
+from .ocp import OCPFloat, _ocp_findings, _ocp_label
 from .superfp import SuperFP, _superfp_findings, _superfp_label
 
 
@@ -332,7 +333,7 @@ class BlockFormat(Number):
         <ScaleRounding.SELECTIVE: 3>
     """
 
-    elem: BinaryK | SuperFP | FixedPoint
+    elem: BinaryK | SuperFP | FixedPoint | OCPFloat
     scale: BinaryK | SuperFP | None
     block_size: int
     _: KW_ONLY
@@ -341,6 +342,7 @@ class BlockFormat(Number):
     nan_code: int | None = None
     inf_code: int | None = None
     scale_rounding: ScaleRounding | None = field(default=None, compare=False)
+    overflow: bool = False
     scale_rule: ScaleRounding | None = field(init=False, repr=False)
     elem_bits: int = field(init=False, repr=False, compare=False)
     emax: int = field(init=False, repr=False, compare=False)
@@ -357,10 +359,10 @@ class BlockFormat(Number):
 
     def __post_init__(self) -> None:
         elem, scale = self.elem, self.scale
-        if not isinstance(elem, BinaryK | SuperFP | FixedPoint):
+        if not isinstance(elem, BinaryK | SuperFP | FixedPoint | OCPFloat):
             raise TypeError(
-                f"a BlockFormat's element must be a BinaryK, a SuperFP or a FixedPoint, got "
-                f"{type(elem).__name__}"
+                "a BlockFormat's element must be a BinaryK, a SuperFP, a FixedPoint or an "
+                f"OCPFloat, got {type(elem).__name__}"
             )
         if isinstance(elem, FixedPoint):
             if not (elem.is_signed and elem.symmetric):
@@ -398,8 +400,11 @@ class BlockFormat(Number):
         binary32_error = _block_part_error("element", elem, torch.float32)
 
         # under SAT_FINITE an unsigned binaryK or superfp still reserves its top
-        # code for P3109's NaN; a signed one keeps its NaN at -0's code
-        reserved = 0 if elem.is_signed else 1
+        # code for P3109's NaN; a signed one keeps its NaN at -0's code; an
+        # OCPFloat reserves its explicit `reserved_codes` top codes.
+        reserved = (
+            elem.reserved_codes if isinstance(elem, OCPFloat) else (0 if elem.is_signed else 1)
+        )
         _, top_exp, top_code = _top_of_range(mf.exp_bits, mf.man_bits, mf.bias, reserved, _BINARY64)
         top = Fraction((1 << mf.man_bits) + top_code) * Fraction(2) ** (top_exp - mf.man_bits)
         if self.elem_max is None:
@@ -415,15 +420,27 @@ class BlockFormat(Number):
         max_code = _minifloat_code(mf, elem_max)
         assert max_code is not None
         magnitudes = 1 << (bits - int(elem.is_signed))
-        for name, code in (("nan_code", self.nan_code), ("inf_code", self.inf_code)):
+        nan_code = self.nan_code
+        inf_code = self.inf_code
+        if isinstance(elem, OCPFloat) and elem.reserved_codes > 0:
+            if nan_code is None:
+                nan_code = magnitudes - 1
+            if inf_code is None and elem.domain is Domain.EXTENDED and elem.reserved_codes >= 2:
+                inf_code = magnitudes - elem.reserved_codes
+        for name, code in (("nan_code", nan_code), ("inf_code", inf_code)):
             if code is not None and not max_code < code < magnitudes:
                 raise ValueError(
                     f"{name} must be a magnitude code above elem_max's ({max_code:#x}) and "
                     f"below {magnitudes:#x}, so that the encoder never produces it for a value; "
                     f"got {code}"
                 )
-        if self.nan_code is not None and self.nan_code == self.inf_code:
+        if nan_code is not None and nan_code == inf_code:
             raise ValueError("nan_code and inf_code must differ")
+        if self.overflow and nan_code is None and inf_code is None:
+            raise ValueError(
+                "overflow=True requires an element format with a nan_code or inf_code "
+                "(such as MXFP8 E4M3 or E5M2)"
+            )
 
         rounding = self.scale_rounding
         if rounding is not None and not isinstance(rounding, ScaleRounding):
@@ -513,9 +530,14 @@ class BlockFormat(Number):
                     top_scale = float(value)
                     break
 
+        if self.overflow and rounding is not None and rounding.is_four_over_six:
+            raise ValueError("overflow=True cannot be combined with a Four Over Six scale_rounding")
+
         derived = {
             "scale_rule": rounding,
             "elem_max": float(elem_max),
+            "nan_code": nan_code,
+            "inf_code": inf_code,
             "elem_bits": bits,
             "emax": _floor_log2(elem_max),
             "scale_max": scale_max,
@@ -599,7 +621,7 @@ def _bias(f: BinaryK) -> int:
     return f.bias
 
 
-def _minifloat(f: BinaryK | SuperFP | FixedPoint) -> _Minifloat:
+def _minifloat(f: BinaryK | SuperFP | FixedPoint | OCPFloat) -> _Minifloat:
     """Return the code layout of ``f``.
 
     For a ``BinaryK`` it is P3109's field widths in sign-magnitude form; for
@@ -629,6 +651,8 @@ def _minifloat(f: BinaryK | SuperFP | FixedPoint) -> _Minifloat:
             super_codes,
             normal_cutoff - super_codes + 1,
         )
+    if isinstance(f, OCPFloat):
+        return _Minifloat(True, f.exp_bits, f.man_bits, f.bias, False)
     exp_bits = f.K - f.P if f.is_signed else f.K - f.P + 1
     return _Minifloat(
         f.is_signed, exp_bits, f.P - 1, _bias(f), f.subnormals is SubnormalsMode.EXTENDED_NORMALS
@@ -688,7 +712,7 @@ def _significant_bits(value: Fraction) -> int:
 
 
 def _block_part_error(
-    role: str, f: BinaryK | SuperFP | FixedPoint, carrier: torch.dtype
+    role: str, f: BinaryK | SuperFP | FixedPoint | OCPFloat, carrier: torch.dtype
 ) -> str | None:
     """Return why a block format cannot use ``f`` as its element or cast scale
     in ``carrier``, or ``None``.
@@ -717,6 +741,17 @@ def _block_part_error(
             f.prng_bits,
             carrier,
         )
+    elif isinstance(f, OCPFloat):
+        error, warning = _ocp_findings(
+            f.man_bits,
+            f.exp_bits,
+            f.bias,
+            f.reserved_codes,
+            SaturationMode.SAT_FINITE,
+            Domain.FINITE,
+            f.prng_bits,
+            carrier,
+        )
     else:
         error, warning = _binaryK_findings(
             f.K,
@@ -736,18 +771,32 @@ def _block_part_error(
     return f"a BlockFormat's {role} must be a format that fits entirely in {name}, but {found}"
 
 
-def _part_label(f: BinaryK | SuperFP | FixedPoint | None) -> str:
+def _part_label(f: BinaryK | SuperFP | FixedPoint | OCPFloat | None) -> str:
     """A short label for an element or scale format, for messages: its preset
     name (``E4M3``) if it is one, and otherwise its constructor call."""
     from . import presets  # imported here, since `presets` imports this module
 
-    for name in ("E8M0", "E4M3", "E5M2", "E2M1", "E2M3", "E3M2"):
+    for name in (
+        "E8M0",
+        "E4M3",
+        "E5M2",
+        "E2M1",
+        "E2M3",
+        "E3M2",
+        "OFP8_E4M3",
+        "OFP8_E5M2",
+        "OCP_E2M3",
+        "OCP_E3M2",
+        "OCP_E2M1",
+    ):
         if f == getattr(presets, name):
             return name
     if isinstance(f, FixedPoint):
         return _fixedpoint_label(f.wl, f.fl, f.is_signed, f.symmetric)
     if isinstance(f, SuperFP):
         return _superfp_label(f.man_bits, f.exp_bits, f.normal_binades, f.bias, f.is_signed)
+    if isinstance(f, OCPFloat):
+        return _ocp_label(f.man_bits, f.exp_bits, f.bias, f.reserved_codes)
     if isinstance(f, BinaryK):
         return _binaryK_label(f.K, f.P, _bias(f), f.is_signed, f.subnormals)
     return repr(f)

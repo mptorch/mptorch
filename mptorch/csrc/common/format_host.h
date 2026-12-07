@@ -53,7 +53,8 @@ namespace mptorch
   {
     BinaryK,
     Superfp,
-    FixedPoint
+    FixedPoint,
+    Ocp
   };
 
   // A format's parameters, as the checks read them. `bits` is a binaryK or
@@ -78,9 +79,10 @@ namespace mptorch
     int64_t bias;            // binaryK and superfp
     int64_t normal_binades;  // superfp
     int64_t fl;              // fixed point: the last bit stands for 2^-fl
-    int64_t saturation_mode; // binaryK and superfp
+    int64_t saturation_mode; // binaryK, superfp, and ocp
     int64_t subnormals_mode; // binaryK
     bool narrowed = false;
+    int64_t reserved_codes = 0; // ocp
   };
 
   // Narrows a value computed in 128 bits to int64, saturating: a value past
@@ -113,6 +115,13 @@ namespace mptorch
   inline Format fixedpoint_format(int64_t mag_bits, int64_t fl)
   {
     return Format{FormatFamily::FixedPoint, mag_bits, 0, 0, 0, fl, 0, 0};
+  }
+
+  inline Format ocp_format(int64_t man_bits, int64_t exp_bits, int64_t bias,
+                           int64_t reserved_codes, int64_t saturation_mode)
+  {
+    return Format{FormatFamily::Ocp, man_bits, exp_bits, bias, 0, 0, saturation_mode, 0, false,
+                  reserved_codes};
   }
 
   // A parameter as a refusal prints it. A value narrowed with saturation

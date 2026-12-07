@@ -251,13 +251,17 @@ def test_uniform():
         (dict(input_quant=nn.Identity()), TypeError, "module"),
         (dict(input_quant=3), TypeError, "takes a format"),
         (dict(fwd_mac=Quant(P8)), TypeError, "takes a SplitMac"),
-        (dict(fwd_mac=SplitMac(Palette([P8, BinaryK(8, 3)]))), None, None),  # a palette layer
-        (dict(igrad_mac=SplitMac(Palette([P8, BinaryK(8, 3)]))), ValueError, "fwd_mac only"),
-        (dict(wgrad_mac=SplitMac(Palette([P8, BinaryK(8, 3)]))), ValueError, "fwd_mac only"),
+        (dict(fwd_mac=SplitMac(Palette([P8, BinaryK(8, 3)]), None)), None, None),  # a palette layer
+        (dict(igrad_mac=SplitMac(Palette([P8, BinaryK(8, 3)]), None)), ValueError, "fwd_mac only"),
+        (dict(wgrad_mac=SplitMac(Palette([P8, BinaryK(8, 3)]), None)), ValueError, "fwd_mac only"),
         (dict(output_quant=(Quant(P8), Quant(P8))), ValueError, "has no palette"),
         (dict(recompute_input=1), TypeError, "True, False or None"),
         (
-            dict(fwd_mac=SplitMac(P8, block_size=4, accumulate_algorithm=AccumulateAlgorithm.TREE)),
+            dict(
+                fwd_mac=SplitMac(
+                    P8, None, block_size=4, accumulate_algorithm=AccumulateAlgorithm.TREE
+                )
+            ),
             None,
             None,
         ),
@@ -280,7 +284,7 @@ def test_a_block_pass_has_no_convolution():
 def test_gemm_formats_is_frozen_and_keyword_only():
     gf = GemmFormats()
     with pytest.raises(dataclasses.FrozenInstanceError):
-        gf.fwd_mac = SplitMac(P8)  # ty: ignore[invalid-assignment]
+        gf.fwd_mac = SplitMac(P8, None)  # ty: ignore[invalid-assignment]
     with pytest.raises(TypeError):
         GemmFormats(Quant(P8))  # ty: ignore[too-many-positional-arguments]
 
@@ -301,8 +305,8 @@ def test_the_label():
 # --- rules and recipes --------------------------------------------------------------------
 
 
-A = GemmFormats(fwd_mac=SplitMac(P8))
-B = GemmFormats(fwd_mac=SplitMac(P16))
+A = GemmFormats(fwd_mac=SplitMac(P8, None))
+B = GemmFormats(fwd_mac=SplitMac(P16, None))
 C = GemmFormats(fwd_mac=FusedMac(P12))
 
 

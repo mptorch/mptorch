@@ -145,6 +145,8 @@ TORCH_LIBRARY_IMPL(mptorch, Autograd, m)
   m.impl("superfp_quant_", kernel());
   m.impl("fixedpoint_quant", kernel());
   m.impl("fixedpoint_quant_", kernel());
+  m.impl("ocp_quant", kernel());
+  m.impl("ocp_quant_", kernel());
   m.impl("narrow_float64", kernel());
   m.impl("_compute_scale", kernel());
   m.impl("custom_matmul_binaryK", kernel());
@@ -209,6 +211,11 @@ TORCH_LIBRARY_IMPL(mptorch, Autograd, m)
   m.impl("binaryK_quant_scaled", kernel());
   m.impl("superfp_quant_scaled", kernel());
   m.impl("fixedpoint_quant_scaled", kernel());
+  m.impl("ocp_quant_scaled", kernel());
+  m.impl("binaryK_quant_scaled_1pass", kernel());
+  m.impl("superfp_quant_scaled_1pass", kernel());
+  m.impl("fixedpoint_quant_scaled_1pass", kernel());
+  m.impl("ocp_quant_scaled_1pass", kernel());
   m.impl("block_project", kernel());
   m.impl("custom_matmul_fixedpoint", kernel());
   m.impl("custom_matmul_fixedpoint_fma", kernel());
@@ -217,9 +224,11 @@ TORCH_LIBRARY_IMPL(mptorch, Autograd, m)
   m.impl("binaryK_pointwise", kernel());
   m.impl("superfp_pointwise", kernel());
   m.impl("fixedpoint_pointwise", kernel());
+  m.impl("ocp_pointwise", kernel());
   m.impl("binaryK_pwl", kernel());
   m.impl("superfp_pwl", kernel());
   m.impl("fixedpoint_pwl", kernel());
+  m.impl("ocp_pwl", kernel());
   m.impl("custom_matmul_binaryK_counted", kernel());
   m.impl("custom_matmul_superfp_counted", kernel());
   m.impl("custom_matmul_binaryK_fma_counted", kernel());
@@ -251,4 +260,5 @@ TORCH_LIBRARY_IMPL(mptorch, ADInplaceOrView, m)
   m.impl("superfp_quant_", kernel());
   m.impl("block_quant_", kernel());
   m.impl("fixedpoint_quant_", kernel());
+  m.impl("ocp_quant_", kernel());
 }

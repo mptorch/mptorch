@@ -175,7 +175,7 @@ def test_the_macs_resolve_to_the_flat_wrappers_specs(carrier, overflow):
 @pytest.mark.parametrize(
     "build, error, match",
     [
-        (lambda: SplitMac(MUL), ValueError, "needs an accumulate format"),
+        (lambda: SplitMac(MUL, None), ValueError, "needs an accumulate format"),
         (lambda: SplitMac(MUL, BinaryK(16, 8)), TypeError, "fixed-point formats only"),
         (lambda: SplitMac(BinaryK(8, 4), ACC), TypeError, "fixed-point formats only"),
         (lambda: SplitMac([MUL, FixedPoint(16, 6)], ACC), ValueError, "one format per slot"),

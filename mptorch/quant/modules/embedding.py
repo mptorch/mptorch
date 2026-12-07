@@ -6,6 +6,7 @@ import torch
 from torch import nn
 
 from ..functional.embedding import qembedding
+from .format import _reject_positional_formats_args
 
 
 class QEmbedding(nn.Embedding):
@@ -39,6 +40,7 @@ class QEmbedding(nn.Embedding):
     _mptorch_owned = True
 
     def __init__(self, *args: Any, formats: Any = None, **kwargs: Any) -> None:
+        _reject_positional_formats_args(type(self).__name__, args)
         super().__init__(*args, **kwargs)
         self.formats = formats
 

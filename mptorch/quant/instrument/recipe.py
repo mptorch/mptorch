@@ -37,7 +37,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from mptorch.number import BinaryK, BlockFormat, FixedPoint, Number, RoundMode, SuperFP
+from mptorch.number import BinaryK, BlockFormat, FixedPoint, Number, OCPFloat, RoundMode, SuperFP
 
 from .._labels import _fmt_label, _mac_label, _quant_label, _slot_label
 from ..events import _CountedCall, _CountingQuant, _SiteTally
@@ -326,7 +326,11 @@ def _counting_quant(q: Any, tally: Any, slot: str, pass_: str | None = None) -> 
         return q
     if pass_ is None:
         pass_ = _SLOT_PASS[slot]
-    if isinstance(q, Quant) and not q.inplace and isinstance(q.fmt, BinaryK | SuperFP | FixedPoint):
+    if (
+        isinstance(q, Quant)
+        and not q.inplace
+        and isinstance(q.fmt, BinaryK | SuperFP | FixedPoint | OCPFloat)
+    ):
         return _CountingQuant(q, tally, pass_, slot, _fmt_label(q.fmt))
     what = "an in-place Quant" if isinstance(q, Quant) else f"a {type(q).__name__}"
     tally.gap(pass_, slot, f"{what} quantizer")

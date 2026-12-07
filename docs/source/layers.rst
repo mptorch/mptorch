@@ -72,6 +72,19 @@ automatically registered in the parent model's ``state_dict``. Three additional
 flags—``recompute_input``, ``recompute_weight``, and ``compact_saved``—control
 backward memory usage (`What a layer keeps for backward`_).
 
+Always pass ``formats=`` as a keyword argument to ``Q*`` modules (for example,
+``QLinear(128, 64, formats=f)``); passing a format object positionally raises a
+``TypeError`` rather than silently landing in ``bias`` or another PyTorch
+parameter.
+
+**``GemmFormats`` vs. ``QAffineFormats``:** :class:`~mptorch.quant.GemmFormats`
+is the frozen, reusable specification used in recipes (:doc:`instrument`), while
+``QAffineFormats`` is the per-layer ``nn.Module`` container holding resolved
+hooks and stateful quantizers. You can pass a ``GemmFormats`` directly to
+``QLinear``, ``QConv*d`` (or their ``from_float`` helpers), ``QMatmul``, or
+``QAttentionFormats``—each materializes a fresh layer container automatically
+via ``.affine()``, ``.conv()``, or ``.matmul()``.
+
 The snippet below quantizes all forward signals to ``Binary8p4`` and all
 gradients to ``Binary8p3``, then verifies all four outputs bit for bit against
 manual calculations:
@@ -118,6 +131,20 @@ Each factory returns a ``QAffineFormats`` with *only* the three math hooks set,
 resolving formats once at creation time and handling transposes and leading
 batch dimensions automatically. Assign your operand and gradient quantizers
 afterward so operand and in-kernel precision remain orthogonal.
+
+On CUDA when ``triton`` is installed, setting ``MPTORCH_TRITON_FUSE_GEMM=1``
+fuses deterministic RNE ``Quant`` operand casts directly into Triton carrier
+GEMM tile loads on ``FusedMac(None)`` passes in ``QLinear`` and ``QMatmul``
+whenever the quantized operand does not need to be saved materialized
+(inference / ``torch.no_grad()``, frozen weights, or recomputed operands),
+preserving exact bit-for-bit equality while eliminating intermediate operand
+buffers (~3× lower extra peak VRAM). By default this remains off so
+``FusedMac(None)`` uses the faster C++ carrier SGEMM kernel. For hardware
+FP8/MXFP8 Tensor Core acceleration on CUDA ``sm_89+`` (which uses hardware MMA
+accumulation order rather than sequential FP32 FMA), pass ``tensor_core=True``
+explicitly to ``FusedMac(None, tensor_core=True)`` (with
+``OFP8_E4M3``/``OFP8_E5M2`` quantizers) or
+``BlockMac(MXFP8_E4M3, acc=None, tensor_core=True)``.
 
 .. literalinclude:: ../snippets/layers_gemm_formats.py
    :language: python

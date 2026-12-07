@@ -154,7 +154,7 @@ namespace
                   rv = draws.word(static_cast<int>(i & 3));
               }
               const T q = block_cast<T, RM>(scaled_elem(v, s, p), IsSigned, rv, c);
-              code = encode_elem(v, q, p);
+              code = encode_elem(v, q, p, c.elem_overflow);
             }
             if (j.quant)
               out_row[cc - c0] = decode_value<T>(code, s.code, p);

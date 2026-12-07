@@ -54,6 +54,18 @@ at::Tensor fixedpoint_quantize_cpu(at::Tensor a, int64_t wl, int64_t fl, int64_t
 at::Tensor fixedpoint_quantize_mps(at::Tensor a, int64_t wl, int64_t fl, int64_t prng_bits,
                                    bool is_signed, bool symmetric, int64_t round_mode);
 
+at::Tensor ocp_quantize_cuda(at::Tensor a, int64_t man_bits, int64_t exp_bits, int64_t bias,
+                             int64_t reserved_codes, int64_t prng_bits, int64_t round_mode,
+                             int64_t saturation_mode, bool preserve_neg_zero);
+
+at::Tensor ocp_quantize_cpu(at::Tensor a, int64_t man_bits, int64_t exp_bits, int64_t bias,
+                            int64_t reserved_codes, int64_t prng_bits, int64_t round_mode,
+                            int64_t saturation_mode, bool preserve_neg_zero);
+
+at::Tensor ocp_quantize_mps(at::Tensor a, int64_t man_bits, int64_t exp_bits, int64_t bias,
+                            int64_t reserved_codes, int64_t prng_bits, int64_t round_mode,
+                            int64_t saturation_mode, bool preserve_neg_zero);
+
 // The in-place twins, mptorch::binaryK_quant_, mptorch::superfp_quant_ and
 // mptorch::fixedpoint_quant_: the same rounding, written over `a`. They
 // return nothing (quant_ops.cpp says why) and copy nothing, so each refuses
@@ -96,6 +108,18 @@ void fixedpoint_quantize_cpu_(at::Tensor &a, int64_t wl, int64_t fl, int64_t prn
 
 void fixedpoint_quantize_mps_(at::Tensor &a, int64_t wl, int64_t fl, int64_t prng_bits,
                               bool is_signed, bool symmetric, int64_t round_mode);
+
+void ocp_quantize_cuda_(at::Tensor &a, int64_t man_bits, int64_t exp_bits, int64_t bias,
+                        int64_t reserved_codes, int64_t prng_bits, int64_t round_mode,
+                        int64_t saturation_mode, bool preserve_neg_zero);
+
+void ocp_quantize_cpu_(at::Tensor &a, int64_t man_bits, int64_t exp_bits, int64_t bias,
+                       int64_t reserved_codes, int64_t prng_bits, int64_t round_mode,
+                       int64_t saturation_mode, bool preserve_neg_zero);
+
+void ocp_quantize_mps_(at::Tensor &a, int64_t man_bits, int64_t exp_bits, int64_t bias,
+                       int64_t reserved_codes, int64_t prng_bits, int64_t round_mode,
+                       int64_t saturation_mode, bool preserve_neg_zero);
 
 
 // A float64 tensor rounded once, to nearest even, onto float32, float16 or
@@ -931,6 +955,21 @@ at::Tensor fixedpoint_quantize_scaled_cuda(at::Tensor a, at::Tensor scale, int64
 at::Tensor binaryK_quantize_scaled_mps(at::Tensor a, at::Tensor scale, int64_t block_size, int64_t K, int64_t P, int64_t bias, int64_t prng_bits, bool is_signed, int64_t round_mode, int64_t saturation_mode, int64_t subnormals_mode);
 at::Tensor superfp_quantize_scaled_mps(at::Tensor a, at::Tensor scale, int64_t block_size, int64_t man_bits, int64_t exp_bits, int64_t normal_binades, int64_t bias, int64_t prng_bits, bool is_signed, int64_t round_mode, int64_t saturation_mode);
 at::Tensor fixedpoint_quantize_scaled_mps(at::Tensor a, at::Tensor scale, int64_t block_size, int64_t wl, int64_t fl, int64_t prng_bits, bool is_signed, bool symmetric, int64_t round_mode);
+at::Tensor ocp_quantize_scaled_cpu(at::Tensor a, at::Tensor scale, int64_t block_size, int64_t man_bits, int64_t exp_bits, int64_t bias, int64_t reserved_codes, int64_t prng_bits, int64_t round_mode, int64_t saturation_mode, bool preserve_neg_zero);
+at::Tensor ocp_quantize_scaled_cuda(at::Tensor a, at::Tensor scale, int64_t block_size, int64_t man_bits, int64_t exp_bits, int64_t bias, int64_t reserved_codes, int64_t prng_bits, int64_t round_mode, int64_t saturation_mode, bool preserve_neg_zero);
+at::Tensor ocp_quantize_scaled_mps(at::Tensor a, at::Tensor scale, int64_t block_size, int64_t man_bits, int64_t exp_bits, int64_t bias, int64_t reserved_codes, int64_t prng_bits, int64_t round_mode, int64_t saturation_mode, bool preserve_neg_zero);
+at::Tensor binaryK_quantize_scaled_1pass_cpu(at::Tensor a, int64_t block_size, double target, int64_t margin, double eps, bool pow2, int64_t K, int64_t P, int64_t bias, int64_t prng_bits, bool is_signed, int64_t round_mode, int64_t saturation_mode, int64_t subnormals_mode);
+at::Tensor binaryK_quantize_scaled_1pass_cuda(at::Tensor a, int64_t block_size, double target, int64_t margin, double eps, bool pow2, int64_t K, int64_t P, int64_t bias, int64_t prng_bits, bool is_signed, int64_t round_mode, int64_t saturation_mode, int64_t subnormals_mode);
+at::Tensor binaryK_quantize_scaled_1pass_mps(at::Tensor a, int64_t block_size, double target, int64_t margin, double eps, bool pow2, int64_t K, int64_t P, int64_t bias, int64_t prng_bits, bool is_signed, int64_t round_mode, int64_t saturation_mode, int64_t subnormals_mode);
+at::Tensor superfp_quantize_scaled_1pass_cpu(at::Tensor a, int64_t block_size, double target, int64_t margin, double eps, bool pow2, int64_t man_bits, int64_t exp_bits, int64_t normal_binades, int64_t bias, int64_t prng_bits, bool is_signed, int64_t round_mode, int64_t saturation_mode);
+at::Tensor superfp_quantize_scaled_1pass_cuda(at::Tensor a, int64_t block_size, double target, int64_t margin, double eps, bool pow2, int64_t man_bits, int64_t exp_bits, int64_t normal_binades, int64_t bias, int64_t prng_bits, bool is_signed, int64_t round_mode, int64_t saturation_mode);
+at::Tensor superfp_quantize_scaled_1pass_mps(at::Tensor a, int64_t block_size, double target, int64_t margin, double eps, bool pow2, int64_t man_bits, int64_t exp_bits, int64_t normal_binades, int64_t bias, int64_t prng_bits, bool is_signed, int64_t round_mode, int64_t saturation_mode);
+at::Tensor fixedpoint_quantize_scaled_1pass_cpu(at::Tensor a, int64_t block_size, double target, int64_t margin, double eps, bool pow2, int64_t wl, int64_t fl, int64_t prng_bits, bool is_signed, bool symmetric, int64_t round_mode);
+at::Tensor fixedpoint_quantize_scaled_1pass_cuda(at::Tensor a, int64_t block_size, double target, int64_t margin, double eps, bool pow2, int64_t wl, int64_t fl, int64_t prng_bits, bool is_signed, bool symmetric, int64_t round_mode);
+at::Tensor fixedpoint_quantize_scaled_1pass_mps(at::Tensor a, int64_t block_size, double target, int64_t margin, double eps, bool pow2, int64_t wl, int64_t fl, int64_t prng_bits, bool is_signed, bool symmetric, int64_t round_mode);
+at::Tensor ocp_quantize_scaled_1pass_cpu(at::Tensor a, int64_t block_size, double target, int64_t margin, double eps, bool pow2, int64_t man_bits, int64_t exp_bits, int64_t bias, int64_t reserved_codes, int64_t prng_bits, int64_t round_mode, int64_t saturation_mode, bool preserve_neg_zero);
+at::Tensor ocp_quantize_scaled_1pass_cuda(at::Tensor a, int64_t block_size, double target, int64_t margin, double eps, bool pow2, int64_t man_bits, int64_t exp_bits, int64_t bias, int64_t reserved_codes, int64_t prng_bits, int64_t round_mode, int64_t saturation_mode, bool preserve_neg_zero);
+at::Tensor ocp_quantize_scaled_1pass_mps(at::Tensor a, int64_t block_size, double target, int64_t margin, double eps, bool pow2, int64_t man_bits, int64_t exp_bits, int64_t bias, int64_t reserved_codes, int64_t prng_bits, int64_t round_mode, int64_t saturation_mode, bool preserve_neg_zero);
 
 // P3109's BlockProject: element codes under the caller's scale codes
 // (common/block_project.h). CPU in cpu/block_project.cpp, CUDA in
@@ -983,6 +1022,12 @@ at::Tensor fixedpoint_pointwise_mps(at::Tensor a, std::optional<at::Tensor> b, s
 at::Tensor binaryK_pwl_mps(at::Tensor x, at::Tensor entries, double lo, double hi, int64_t tails, bool rsqrt, int64_t K, int64_t P, int64_t bias, int64_t prng_bits, bool is_signed, int64_t round_mode, int64_t saturation_mode, int64_t subnormals_mode);
 at::Tensor superfp_pwl_mps(at::Tensor x, at::Tensor entries, double lo, double hi, int64_t tails, bool rsqrt, int64_t man_bits, int64_t exp_bits, int64_t normal_binades, int64_t bias, int64_t prng_bits, bool is_signed, int64_t round_mode, int64_t saturation_mode);
 at::Tensor fixedpoint_pwl_mps(at::Tensor x, at::Tensor entries, double lo, double hi, int64_t tails, bool rsqrt, int64_t wl, int64_t fl, int64_t prng_bits, bool is_signed, bool symmetric, int64_t round_mode);
+at::Tensor ocp_pointwise_cpu(at::Tensor a, std::optional<at::Tensor> b, std::optional<double> scalar, int64_t op, int64_t carrier_rounding, int64_t man_bits, int64_t exp_bits, int64_t bias, int64_t reserved_codes, int64_t prng_bits, int64_t round_mode, int64_t saturation_mode, bool preserve_neg_zero);
+at::Tensor ocp_pointwise_cuda(at::Tensor a, std::optional<at::Tensor> b, std::optional<double> scalar, int64_t op, int64_t carrier_rounding, int64_t man_bits, int64_t exp_bits, int64_t bias, int64_t reserved_codes, int64_t prng_bits, int64_t round_mode, int64_t saturation_mode, bool preserve_neg_zero);
+at::Tensor ocp_pointwise_mps(at::Tensor a, std::optional<at::Tensor> b, std::optional<double> scalar, int64_t op, int64_t carrier_rounding, int64_t man_bits, int64_t exp_bits, int64_t bias, int64_t reserved_codes, int64_t prng_bits, int64_t round_mode, int64_t saturation_mode, bool preserve_neg_zero);
+at::Tensor ocp_pwl_cpu(at::Tensor x, at::Tensor entries, double lo, double hi, int64_t tails, bool rsqrt, int64_t man_bits, int64_t exp_bits, int64_t bias, int64_t reserved_codes, int64_t prng_bits, int64_t round_mode, int64_t saturation_mode, bool preserve_neg_zero);
+at::Tensor ocp_pwl_cuda(at::Tensor x, at::Tensor entries, double lo, double hi, int64_t tails, bool rsqrt, int64_t man_bits, int64_t exp_bits, int64_t bias, int64_t reserved_codes, int64_t prng_bits, int64_t round_mode, int64_t saturation_mode, bool preserve_neg_zero);
+at::Tensor ocp_pwl_mps(at::Tensor x, at::Tensor entries, double lo, double hi, int64_t tails, bool rsqrt, int64_t man_bits, int64_t exp_bits, int64_t bias, int64_t reserved_codes, int64_t prng_bits, int64_t round_mode, int64_t saturation_mode, bool preserve_neg_zero);
 
 // The counted GEMM ops (common/gemm_counted.h): the *_accumulated ops'
 // arguments, every algorithm, the result and the counts. Defined in

@@ -37,7 +37,8 @@ both carriers, all three backends, and ``torch.compile`` / ``torch.export``.
 
 :func:`~mptorch.quant.qmean` computes the sum with ``qsum``, divides once by
 the element count in the carrier (avoiding premature rounding of :math:`1/n`),
-and rounds the quotient with ``quant``.
+and rounds the quotient with ``quant`` (a :class:`~mptorch.quant.Quant`, bare
+number format, or callable).
 
 .. literalinclude:: ../../snippets/reductions_sum.py
    :language: python

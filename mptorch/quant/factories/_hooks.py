@@ -26,6 +26,7 @@ arithmetic or leave a pass to PyTorch.
 from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
+from typing import Any, cast
 
 import torch
 
@@ -117,6 +118,39 @@ def _gemm_formats(
     )
 
 
+def _is_carrier_fma_matmul(matmul: _Matmul2D | _MatmulNd) -> bool:
+    """True when ``matmul`` is the binary32 NAIVE ``FusedMac(None)`` carrier GEMM."""
+    if isinstance(matmul, partial) and matmul.args:
+        spec = matmul.args[0]
+        if (
+            isinstance(spec, _GemmSpec)
+            and not spec.tensor_core
+            and spec.op is torch.ops.mptorch.custom_matmul_binaryK_fma.default
+            and spec.args[0] is False
+            and spec.args[5] == 0
+            and spec.carrier is not torch.float64
+        ):
+            return True
+    return False
+
+
+def _is_tensor_core_matmul(matmul: _Matmul2D | _MatmulNd) -> bool:
+    """True when ``matmul`` is opt-in ``FusedMac(None, tensor_core=True)``."""
+    if isinstance(matmul, partial) and matmul.args:
+        spec = matmul.args[0]
+        return isinstance(spec, _GemmSpec) and spec.tensor_core
+    return False
+
+
+def _tag_hook(fn: Callable, matmul: _Matmul2D | _MatmulNd) -> Callable:
+    """Attach dispatch tags for carrier-only FMA fusion or opt-in Tensor Core GEMM."""
+    if _is_tensor_core_matmul(matmul):
+        cast(Any, fn)._tensor_core_hook = True
+    elif _is_carrier_fma_matmul(matmul):
+        cast(Any, fn)._carrier_fma_hook = True
+    return fn
+
+
 def _linear_fwd(matmul: _Matmul2D) -> Callable:
     """A Linear layer's forward hook over a resolved 2D GEMM: ``x @ w^T + b``."""
 
@@ -125,7 +159,7 @@ def _linear_fwd(matmul: _Matmul2D) -> Callable:
     ) -> torch.Tensor:
         return _linear_forward(matmul, q_input, q_weight, q_bias)
 
-    return fwd
+    return _tag_hook(fwd, matmul)
 
 
 def _linear_forward(
@@ -156,7 +190,7 @@ def _linear_igrad(matmul: _Matmul2D) -> Callable:
         out = matmul(g_flat, q_weight, False, False)
         return out.reshape(*g_shape[:-1], q_weight.shape[1])
 
-    return bwd_igrad
+    return _tag_hook(bwd_igrad, matmul)
 
 
 def _linear_wgrad(matmul: _Matmul2D) -> Callable:
@@ -167,7 +201,7 @@ def _linear_wgrad(matmul: _Matmul2D) -> Callable:
         i_flat, _ = _flatten_leading(q_input)
         return matmul(g_flat, i_flat, True, False)
 
-    return bwd_wgrad
+    return _tag_hook(bwd_wgrad, matmul)
 
 
 def _with_output[FormatsT: (QAffineFormats, QMatmulFormats)](
@@ -262,7 +296,7 @@ def _matmul_fwd(matmul: _MatmulNd) -> Callable:
     def fwd(q_a: torch.Tensor, q_b: torch.Tensor) -> torch.Tensor:
         return matmul(q_a, q_b, False, False)
 
-    return fwd
+    return _tag_hook(fwd, matmul)
 
 
 def _matmul_agrad(matmul: _MatmulNd) -> Callable:
@@ -271,7 +305,7 @@ def _matmul_agrad(matmul: _MatmulNd) -> Callable:
     def bwd_agrad(q_grad: torch.Tensor, q_b: torch.Tensor) -> torch.Tensor:
         return matmul(q_grad, q_b, False, True)
 
-    return bwd_agrad
+    return _tag_hook(bwd_agrad, matmul)
 
 
 def _matmul_bgrad(matmul: _MatmulNd) -> Callable:
@@ -280,7 +314,7 @@ def _matmul_bgrad(matmul: _MatmulNd) -> Callable:
     def bwd_bgrad(q_grad: torch.Tensor, q_a: torch.Tensor) -> torch.Tensor:
         return matmul(q_a, q_grad, True, False)
 
-    return bwd_bgrad
+    return _tag_hook(bwd_bgrad, matmul)
 
 
 def _mixed_matmul(spec, prec_idx: torch.Tensor | None, pass_name: str, argument: str):

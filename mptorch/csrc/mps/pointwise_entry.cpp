@@ -92,6 +92,19 @@ namespace
             prng_bits};
   }
 
+  Format ocp(const char *name, const Tensor &x, int64_t man_bits, int64_t exp_bits, int64_t bias,
+             int64_t reserved_codes, int64_t prng_bits, int64_t round_mode, int64_t saturation_mode,
+             bool preserve_neg_zero)
+  {
+    mptorch::check_quantizer_format(
+        mptorch::ocp_format(man_bits, exp_bits, bias, reserved_codes, saturation_mode),
+        mptorch::carrier_bits(x.scalar_type() == at::kDouble), prng_bits, round_mode, name);
+    const RoundMode rm = canonical(round_mode, prng_bits, name);
+    return {mptorch_mps::ocp_format_lines(man_bits, exp_bits, bias, reserved_codes, saturation_mode,
+                                          preserve_neg_zero),
+            true, rm, prng_bits};
+  }
+
   // A call's tensors as the kernel indexes them: the result, and the
   // operands with the geometry, or copies of their broadcast contiguous when
   // the geometry is too wide for the device (make_geom). Nothing is indexed
@@ -257,5 +270,27 @@ Tensor fixedpoint_pwl_mps(Tensor x, Tensor entries, double lo, double hi, int64_
 {
   constexpr const char *name = "fixedpoint_pwl";
   const Format f = fixedpoint(name, x, wl, fl, prng_bits, is_signed, symmetric, round_mode);
+  return run_pwl(name, x, entries, lo, hi, tails, rsqrt, f);
+}
+
+Tensor ocp_pointwise_mps(Tensor a, std::optional<Tensor> b, std::optional<double> scalar,
+                         int64_t op, int64_t carrier_rounding, int64_t man_bits, int64_t exp_bits,
+                         int64_t bias, int64_t reserved_codes, int64_t prng_bits,
+                         int64_t round_mode, int64_t saturation_mode, bool preserve_neg_zero)
+{
+  constexpr const char *name = "ocp_pointwise";
+  const Format f = ocp(name, a, man_bits, exp_bits, bias, reserved_codes, prng_bits, round_mode,
+                       saturation_mode, preserve_neg_zero);
+  return run_pointwise(name, a, b, scalar, op, carrier_rounding, f);
+}
+
+Tensor ocp_pwl_mps(Tensor x, Tensor entries, double lo, double hi, int64_t tails, bool rsqrt,
+                   int64_t man_bits, int64_t exp_bits, int64_t bias, int64_t reserved_codes,
+                   int64_t prng_bits, int64_t round_mode, int64_t saturation_mode,
+                   bool preserve_neg_zero)
+{
+  constexpr const char *name = "ocp_pwl";
+  const Format f = ocp(name, x, man_bits, exp_bits, bias, reserved_codes, prng_bits, round_mode,
+                       saturation_mode, preserve_neg_zero);
   return run_pwl(name, x, entries, lo, hi, tails, rsqrt, f);
 }

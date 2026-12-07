@@ -714,7 +714,9 @@ def test_tier2_close_to_torch(device):
     # A real format: close to nn.Conv2d, not equal to it.
     torch.manual_seed(0)
     ref = nn.Conv2d(8, 16, 3, padding=1).to(device)
-    q = QConv2d(8, 16, 3, padding=1, formats=conv_formats(SplitMac(BinaryK(16, 11)))).to(device)
+    q = QConv2d(8, 16, 3, padding=1, formats=conv_formats(SplitMac(BinaryK(16, 11), None))).to(
+        device
+    )
     q.load_state_dict(ref.state_dict())
     x = torch.randn(4, 8, 12, 12, device=device)
     y, yq = ref(x), q(x)

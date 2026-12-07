@@ -111,6 +111,19 @@ def _flash_attention(
         # whole, so that their gradients are summed in the rotated basis over
         # the tiles and rotated back once
         q, k = _Rotation.apply(q, rotation, -1), _Rotation.apply(k, rotation, -1)
+    if q.is_cuda and mask is None:
+        from .._triton import triton_available
+
+        if triton_available():
+            from .._triton.flash_attn import triton_flash_attention, triton_flash_eligible
+
+            encoded = triton_flash_eligible(formats, q, k, v, mask)
+            if encoded is not None:
+                spec_ints, spec_floats = encoded
+                assert formats.flash is not None
+                return triton_flash_attention(
+                    q, k, v, scale, is_causal, formats.flash.block_kv, spec_ints, spec_floats
+                )
     return _FlashAttention.apply(q, k, v, mask, formats, scale, is_causal)
 
 

@@ -110,7 +110,8 @@ namespace mptorch::block
     }
     if (s.kind == ProjectedScale::ZERO)
       return 0u;
-    return encode_elem(v, block_cast<T, RM>(scaled_elem(v, s.s, p), is_signed, rbits, c), p);
+    return encode_elem(v, block_cast<T, RM>(scaled_elem(v, s.s, p), is_signed, rbits, c), p,
+                       c.elem_overflow);
   }
 
   // Whether a format can meet a NaN it cannot store: one with a scale and no

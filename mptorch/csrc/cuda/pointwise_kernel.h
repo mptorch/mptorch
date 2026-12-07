@@ -64,9 +64,17 @@ namespace mptorch::pointwise_cuda
     int wl, fl, spec;
     bool is_signed, symmetric;
   };
+  struct OcpFormat
+  {
+    int man_bits, exp_bits, bias, reserved_codes, spec;
+    SaturationMode saturation;
+    Domain domain;
+    bool preserve_neg_zero;
+  };
 
-  // Defined in cuda/pointwise_{binaryK,superfp,fixedpoint}.cu.
+  // Defined in cuda/pointwise_{binaryK,superfp,fixedpoint,ocp}.cu.
   void launch_binaryK(const Launch &l, const BinaryKFormat &f);
   void launch_superfp(const Launch &l, const SuperfpFormat &f);
   void launch_fixedpoint(const Launch &l, const FixedPointFormat &f);
+  void launch_ocp(const Launch &l, const OcpFormat &f);
 } // namespace mptorch::pointwise_cuda

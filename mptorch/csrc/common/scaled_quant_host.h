@@ -29,8 +29,12 @@
 // (meta/meta_ops.cpp) runs the same function with the same messages.
 
 #include <ATen/core/Tensor.h>
+#include <ATen/ops/abs.h>
+#include <ATen/ops/amax.h>
+#include <ATen/ops/cat.h>
 #include <c10/core/SymBool.h>
 #include <c10/core/SymInt.h>
+#include <cmath>
 #include <cstdint>
 
 namespace mptorch
@@ -83,6 +87,57 @@ namespace mptorch
     const int64_t cols = a.size(1);
     const int64_t block = block_size == 0 || block_size > cols ? cols : block_size;
     return ScaleLayout{cols, block, (cols + block - 1) / block};
+  }
+
+  // Check a 1-pass scaled quantizer's operand and scale parameters.
+  inline void check_scaled_1pass_operands(const at::Tensor &a, int64_t block_size, double target,
+                                          double eps, const char *op)
+  {
+    const at::ScalarType st = a.scalar_type();
+    TORCH_CHECK(st == at::kFloat || st == at::kDouble || st == at::kHalf || st == at::kBFloat16, op,
+                ": expected a float32, float64, float16 or bfloat16 tensor, got ", st);
+    TORCH_CHECK(a.dim() == 2, op, ": expected the tensor as a 2D tensor of rows, got ", a.dim(),
+                " dimensions");
+    TORCH_CHECK(block_size >= 0, op, ": block_size is 0 (one scale per row) or a block length, "
+                "got ", block_size);
+    TORCH_CHECK(std::isfinite(target) && target > 0.0, op,
+                ": target must be positive and finite, got ", target);
+    TORCH_CHECK(std::isfinite(eps) && eps > 0.0, op,
+                ": eps must be positive and finite, got ", eps);
+  }
+
+  // Compute the 2D scale tensor for a 2D contiguous tensor `a_c` using a
+  // backend's compute_scale implementation (fallback when 1-pass kernel does
+  // not cover the device or slice width).
+  template <class ComputeScaleFn>
+  inline at::Tensor fallback_1pass_scale(const at::Tensor &a_c, int64_t block_size, double target,
+                                         int64_t margin, double eps, bool pow2,
+                                         ComputeScaleFn &&compute_scale_fn)
+  {
+    const at::ScalarType carrier = a_c.scalar_type() == at::kDouble ? at::kDouble : at::kFloat;
+    at::Tensor amax;
+    const int64_t rows = a_c.size(0);
+    const int64_t cols = a_c.size(1);
+    if (block_size == 0 || block_size >= cols)
+    {
+      amax = at::amax(at::abs(a_c), 1, true);
+    }
+    else
+    {
+      const int64_t full = (cols / block_size) * block_size;
+      at::Tensor full_amax =
+          at::amax(at::abs(a_c.narrow(1, 0, full).view({rows, full / block_size, block_size})), 2);
+      if (full < cols)
+      {
+        at::Tensor tail_amax = at::amax(at::abs(a_c.narrow(1, full, cols - full)), 1, true);
+        amax = at::cat({full_amax, tail_amax}, 1);
+      }
+      else
+      {
+        amax = full_amax;
+      }
+    }
+    return compute_scale_fn(amax, target, margin, eps, pow2, carrier);
   }
 
 } // namespace mptorch

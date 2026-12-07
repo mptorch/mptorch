@@ -194,6 +194,27 @@ namespace
                        is_signed, symmetric},
                       rm};
   }
+
+  struct Ocp
+  {
+    mptorch::pointwise_cuda::OcpFormat f;
+    RoundMode rm;
+    void operator()(const Launch &l) const { mptorch::pointwise_cuda::launch_ocp(l, f); }
+  };
+  Ocp ocp(const char *name, const Tensor &x, int64_t man_bits, int64_t exp_bits, int64_t bias,
+          int64_t reserved_codes, int64_t prng_bits, int64_t round_mode, int64_t saturation_mode,
+          bool preserve_neg_zero)
+  {
+    mptorch::check_quantizer_format(
+        mptorch::ocp_format(man_bits, exp_bits, bias, reserved_codes, saturation_mode),
+        mptorch::carrier_bits(x.scalar_type() == at::kDouble), prng_bits, round_mode, name);
+    const RoundMode rm = canonical(round_mode, prng_bits, name);
+    return Ocp{{static_cast<int>(man_bits), static_cast<int>(exp_bits), static_cast<int>(bias),
+                static_cast<int>(reserved_codes), static_cast<int>(prng_bits),
+                saturation_of(static_cast<int>(saturation_mode)),
+                domain_of(static_cast<int>(saturation_mode)), preserve_neg_zero},
+               rm};
+  }
 } // namespace
 
 Tensor binaryK_pointwise_cuda(Tensor a, std::optional<Tensor> b, std::optional<double> scalar,
@@ -256,5 +277,27 @@ Tensor fixedpoint_pwl_cuda(Tensor x, Tensor entries, double lo, double hi, int64
 {
   constexpr const char *name = "fixedpoint_pwl";
   const auto f = fixedpoint(name, x, wl, fl, prng_bits, is_signed, symmetric, round_mode);
+  return run_pwl(name, x, entries, lo, hi, tails, rsqrt, f.rm, f);
+}
+
+Tensor ocp_pointwise_cuda(Tensor a, std::optional<Tensor> b, std::optional<double> scalar,
+                          int64_t op, int64_t carrier_rounding, int64_t man_bits, int64_t exp_bits,
+                          int64_t bias, int64_t reserved_codes, int64_t prng_bits,
+                          int64_t round_mode, int64_t saturation_mode, bool preserve_neg_zero)
+{
+  constexpr const char *name = "ocp_pointwise";
+  const auto f = ocp(name, a, man_bits, exp_bits, bias, reserved_codes, prng_bits, round_mode,
+                     saturation_mode, preserve_neg_zero);
+  return run_pointwise(name, a, b, scalar, op, carrier_rounding, f.rm, f);
+}
+
+Tensor ocp_pwl_cuda(Tensor x, Tensor entries, double lo, double hi, int64_t tails, bool rsqrt,
+                    int64_t man_bits, int64_t exp_bits, int64_t bias, int64_t reserved_codes,
+                    int64_t prng_bits, int64_t round_mode, int64_t saturation_mode,
+                    bool preserve_neg_zero)
+{
+  constexpr const char *name = "ocp_pwl";
+  const auto f = ocp(name, x, man_bits, exp_bits, bias, reserved_codes, prng_bits, round_mode,
+                     saturation_mode, preserve_neg_zero);
   return run_pwl(name, x, entries, lo, hi, tails, rsqrt, f.rm, f);
 }

@@ -158,3 +158,15 @@ select = [
 
 [tool.ty.environment]
 python-version = "3.14"
+
+[tool.ty.src]
+# Triton's @triton.jit / tl.constexpr DSL uses non-PEP-484 annotations that
+# static Python type checkers cannot model directly.
+exclude = [
+    "mptorch/quant/_triton/casts.py",
+    "mptorch/quant/_triton/flash_attn.py",
+    "mptorch/quant/_triton/fused_gemm.py",
+    "mptorch/quant/_triton/tensorcore_gemm.py",
+    "dev/benchmarks/sweeps/ocp_cast_sweep.py",
+    "dev/benchmarks/sweeps/triton_cast_sweep.py",
+]

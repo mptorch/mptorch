@@ -51,6 +51,10 @@ from .fixedpoint import check_fixedpoint as check_fixedpoint
 from .fixedpoint import check_fixedpoint_carrier as check_fixedpoint_carrier
 from .fixedpoint import check_fixedpoint_storage as check_fixedpoint_storage
 from .modes import AccumulateAlgorithm, Domain, Overflow, RoundMode, SaturationMode, SubnormalsMode
+from .ocp import OCPFloat
+from .ocp import check_ocp as check_ocp
+from .ocp import check_ocp_carrier as check_ocp_carrier
+from .ocp import check_ocp_storage as check_ocp_storage
 from .presets import (
     E2M1,
     E2M3,
@@ -64,6 +68,11 @@ from .presets import (
     MXFP8_E4M3,
     MXFP8_E5M2,
     NVFP4,
+    OCP_E2M1,
+    OCP_E2M3,
+    OCP_E3M2,
+    OFP8_E4M3,
+    OFP8_E5M2,
     bfp,
 )
 from .superfp import SuperFP
@@ -81,6 +90,7 @@ __all__ = [
     "Number",
     "FloatFormat",
     "BinaryK",
+    "OCPFloat",
     "SuperFP",
     "BlockFormat",
     "ScaleRounding",
@@ -92,6 +102,11 @@ __all__ = [
     "E2M1",
     "E2M3",
     "E3M2",
+    "OFP8_E4M3",
+    "OFP8_E5M2",
+    "OCP_E2M3",
+    "OCP_E3M2",
+    "OCP_E2M1",
     "MXFP8_E4M3",
     "MXFP8_E5M2",
     "MXFP6_E2M3",

@@ -13,16 +13,19 @@
 
 #include "../common/cast_binaryK.h"
 #include "../common/cast_fixedpoint.h"
+#include "../common/cast_ocp.h"
 #include "../common/cast_superfp.h"
 #include "../common/dispatch.h"
 #include "../common/modes.h"
 #include "../common/scaled_quant_host.h"
 #include "../common/stochastic_host.h"
+#include "../quant_ops.h"
 #include "binaryK_quant_vector.h"
 #include "fixedpoint_quant_vector.h"
 #include "utils.h"
 #include <ATen/ops/empty_like.h>
 #include <algorithm>
+#include <cstring>
 #include <type_traits>
 
 using namespace at;
@@ -451,6 +454,114 @@ namespace
                         { return cast_fixedpoint_stochastic(x, rv, prng_bits, IsSigned, p); });
   }
 
+  // --- ocp -------------------------------------------------------------------
+
+  template <typename T, class Cast>
+  void ocp_scaled_run(const void *a, void *o, mptorch::GemmDtype dt, int64_t size, const T *s,
+                      mptorch::ScaleLayout l, bool preserve_neg_zero, const BinaryKParamsT<T> &p,
+                      Cast cast)
+  {
+    scaled_kernel<T>(a, o, dt, size, s, l,
+                     [=](T x) -> T { return cast(x, preserve_neg_zero, p); });
+  }
+
+  template <typename T>
+  void ocp_scaled_impl(const void *a, void *o, mptorch::GemmDtype dt, int64_t size, const T *s,
+                       mptorch::ScaleLayout l, int man_bits, int exp_bits, int bias,
+                       int reserved_codes, RoundMode round_mode, SaturationMode saturation_mode,
+                       Domain domain, bool preserve_neg_zero)
+  {
+    const BinaryKParamsT<T> p =
+        make_ocp_params<T>(man_bits, exp_bits, bias, reserved_codes, saturation_mode, domain);
+    if constexpr (std::is_same_v<T, float>)
+    {
+      if (const mptorch_cpu::VectorQuantFn vfn =
+              mptorch_cpu::vector_quants.run[static_cast<int>(round_mode)])
+      {
+        if (mptorch_cpu::vector_quant_format(round_mode, SubnormalsMode::SUBNORMALS, p))
+        {
+          if (!preserve_neg_zero)
+          {
+            scaled_kernel_block<float>(a, o, dt, size, s, l,
+                                       [=](float *buf, int64_t n) { vfn(buf, buf, n, p); },
+                                       mptorch_cpu::simd_quant_grain_size);
+          }
+          else
+          {
+            scaled_kernel_block<float>(
+                a, o, dt, size, s, l,
+                [=](float *buf, int64_t n)
+                {
+                  alignas(64) float q[SCALED_BLOCK];
+                  vfn(buf, q, n, p);
+                  for (int64_t k = 0; k < n; ++k)
+                  {
+                    uint32_t sb, qb;
+                    std::memcpy(&sb, buf + k, sizeof(uint32_t));
+                    std::memcpy(&qb, q + k, sizeof(uint32_t));
+                    const uint32_t out = (qb & 0x7FFFFFFFu) | (sb & 0x80000000u);
+                    std::memcpy(buf + k, &out, sizeof(uint32_t));
+                  }
+                },
+                mptorch_cpu::simd_quant_grain_size);
+          }
+          return;
+        }
+      }
+    }
+    switch (round_mode)
+    {
+    case RoundMode::RNE:
+      ocp_scaled_run<T>(a, o, dt, size, s, l, preserve_neg_zero, p,
+                        [](auto v, bool pnz, const auto &q)
+                        { return cast_ocp_nearest_even(v, pnz, q); });
+      break;
+    case RoundMode::RNA:
+      ocp_scaled_run<T>(a, o, dt, size, s, l, preserve_neg_zero, p,
+                        [](auto v, bool pnz, const auto &q)
+                        { return cast_ocp_nearest_away(v, pnz, q); });
+      break;
+    case RoundMode::RU:
+      ocp_scaled_run<T>(a, o, dt, size, s, l, preserve_neg_zero, p,
+                        [](auto v, bool pnz, const auto &q)
+                        { return cast_ocp_up(v, pnz, q); });
+      break;
+    case RoundMode::RD:
+      ocp_scaled_run<T>(a, o, dt, size, s, l, preserve_neg_zero, p,
+                        [](auto v, bool pnz, const auto &q)
+                        { return cast_ocp_down(v, pnz, q); });
+      break;
+    case RoundMode::RZ:
+      ocp_scaled_run<T>(a, o, dt, size, s, l, preserve_neg_zero, p,
+                        [](auto v, bool pnz, const auto &q)
+                        { return cast_ocp_zero(v, pnz, q); });
+      break;
+    default: // RO
+      ocp_scaled_run<T>(a, o, dt, size, s, l, preserve_neg_zero, p,
+                        [](auto v, bool pnz, const auto &q)
+                        { return cast_ocp_odd(v, pnz, q); });
+      break;
+    }
+  }
+
+  template <typename T>
+  void ocp_scaled_sr_impl(const void *a, void *o, mptorch::GemmDtype dt, int64_t size, const T *s,
+                          mptorch::ScaleLayout l, int man_bits, int exp_bits, int bias,
+                          int reserved_codes, int prng_bits, uint64_t seed,
+                          SaturationMode saturation_mode, Domain domain, bool preserve_neg_zero)
+  {
+    const BinaryKParamsT<T> p =
+        make_ocp_params<T>(man_bits, exp_bits, bias, reserved_codes, saturation_mode, domain);
+    const StochasticT<T> st =
+        make_stochastic_binaryK<T>(p, SubnormalsMode::SUBNORMALS, true, prng_bits);
+    scaled_kernel_sr<T>(a, o, dt, size, s, l, seed, [=](T x, word_of<T> rv) -> T
+                        {
+                          const T y = cast_binaryK_stochastic(x, rv, st, true,
+                                                              SubnormalsMode::SUBNORMALS, p);
+                          return ocp_preserve_sign(y, x, preserve_neg_zero);
+                        });
+  }
+
   int64_t canonical_round_mode(int64_t round_mode, int64_t &prng_bits, const char *op)
   {
     int variant;
@@ -678,4 +789,125 @@ Tensor fixedpoint_quantize_scaled_cpu(Tensor a, Tensor scale, int64_t block_size
     }
   }
   return o;
+}
+
+Tensor ocp_quantize_scaled_cpu(Tensor a, Tensor scale, int64_t block_size, int64_t man_bits,
+                               int64_t exp_bits, int64_t bias, int64_t reserved_codes,
+                               int64_t prng_bits, int64_t round_mode, int64_t saturation_mode,
+                               bool preserve_neg_zero)
+{
+  const char *op = "ocp_quant_scaled";
+  mptorch::check_quantizer_format(
+      mptorch::ocp_format(man_bits, exp_bits, bias, reserved_codes, saturation_mode),
+      mptorch::carrier_bits(a.scalar_type() == at::kDouble), prng_bits, round_mode, op);
+  mptorch::check_scaled_operands(a, scale, block_size, op);
+  auto a_c = a.contiguous();
+  auto s_c = scale.contiguous();
+  auto o = empty_like(a_c);
+  const int64_t size = a_c.numel();
+  if (size == 0)
+    return o;
+  const mptorch::GemmDtype dt = scaled_dtype_of(a_c.scalar_type(), op);
+  const mptorch::ScaleLayout l = mptorch::scale_layout(a_c, block_size);
+  const RoundMode rm = static_cast<RoundMode>(canonical_round_mode(round_mode, prng_bits, op));
+  const SaturationMode sat = saturation_of(static_cast<int>(saturation_mode));
+  const Domain dom = domain_of(static_cast<int>(saturation_mode));
+  const int m = static_cast<int>(man_bits), e = static_cast<int>(exp_bits);
+  const int b = static_cast<int>(bias), res = static_cast<int>(reserved_codes);
+  if (rm != RoundMode::SR)
+  {
+    if (dt == mptorch::GemmDtype::Double)
+      ocp_scaled_impl<double>(a_c.data_ptr(), o.data_ptr(), dt, size, s_c.data_ptr<double>(), l, m,
+                              e, b, res, rm, sat, dom, preserve_neg_zero);
+    else
+      ocp_scaled_impl<float>(a_c.data_ptr(), o.data_ptr(), dt, size, s_c.data_ptr<float>(), l, m, e,
+                             b, res, rm, sat, dom, preserve_neg_zero);
+  }
+  else
+  {
+    const uint64_t seed = draw_cpu_seed();
+    const int prng = static_cast<int>(prng_bits);
+    if (dt == mptorch::GemmDtype::Double)
+      ocp_scaled_sr_impl<double>(a_c.data_ptr(), o.data_ptr(), dt, size, s_c.data_ptr<double>(), l,
+                                 m, e, b, res, prng, seed, sat, dom, preserve_neg_zero);
+    else
+      ocp_scaled_sr_impl<float>(a_c.data_ptr(), o.data_ptr(), dt, size, s_c.data_ptr<float>(), l, m,
+                                e, b, res, prng, seed, sat, dom, preserve_neg_zero);
+  }
+  return o;
+}
+
+Tensor binaryK_quantize_scaled_1pass_cpu(
+    Tensor a, int64_t block_size, double target, int64_t margin, double eps, bool pow2, int64_t K,
+    int64_t P, int64_t bias, int64_t prng_bits, bool is_signed, int64_t round_mode,
+    int64_t saturation_mode, int64_t subnormals_mode)
+{
+  const char *op = "binaryK_quant_scaled_1pass";
+  mptorch::check_quantizer_format(
+      mptorch::binaryK_format(K, P, bias, is_signed, saturation_mode, subnormals_mode),
+      mptorch::carrier_bits(a.scalar_type() == at::kDouble), prng_bits, round_mode, op);
+  mptorch::check_scaled_1pass_operands(a, block_size, target, eps, op);
+  auto a_c = a.contiguous();
+  if (a_c.numel() == 0)
+    return empty_like(a_c);
+  auto s =
+      mptorch::fallback_1pass_scale(a_c, block_size, target, margin, eps, pow2, compute_scale_cpu);
+  return binaryK_quantize_scaled_cpu(a_c, s, block_size, K, P, bias, prng_bits, is_signed,
+                                     round_mode, saturation_mode, subnormals_mode);
+}
+
+Tensor superfp_quantize_scaled_1pass_cpu(
+    Tensor a, int64_t block_size, double target, int64_t margin, double eps, bool pow2,
+    int64_t man_bits, int64_t exp_bits, int64_t normal_binades, int64_t bias, int64_t prng_bits,
+    bool is_signed, int64_t round_mode, int64_t saturation_mode)
+{
+  const char *op = "superfp_quant_scaled_1pass";
+  mptorch::check_quantizer_format(
+      mptorch::superfp_format(man_bits, exp_bits, normal_binades, bias, saturation_mode),
+      mptorch::carrier_bits(a.scalar_type() == at::kDouble), prng_bits, round_mode, op);
+  mptorch::check_scaled_1pass_operands(a, block_size, target, eps, op);
+  auto a_c = a.contiguous();
+  if (a_c.numel() == 0)
+    return empty_like(a_c);
+  auto s =
+      mptorch::fallback_1pass_scale(a_c, block_size, target, margin, eps, pow2, compute_scale_cpu);
+  return superfp_quantize_scaled_cpu(a_c, s, block_size, man_bits, exp_bits, normal_binades, bias,
+                                     prng_bits, is_signed, round_mode, saturation_mode);
+}
+
+Tensor fixedpoint_quantize_scaled_1pass_cpu(
+    Tensor a, int64_t block_size, double target, int64_t margin, double eps, bool pow2, int64_t wl,
+    int64_t fl, int64_t prng_bits, bool is_signed, bool symmetric, int64_t round_mode)
+{
+  const char *op = "fixedpoint_quant_scaled_1pass";
+  mptorch::check_quantizer_format(mptorch::fixedpoint_format(wl - (is_signed ? 1 : 0), fl),
+                                  mptorch::carrier_bits(a.scalar_type() == at::kDouble), prng_bits,
+                                  round_mode, op);
+  mptorch::check_scaled_1pass_operands(a, block_size, target, eps, op);
+  auto a_c = a.contiguous();
+  if (a_c.numel() == 0)
+    return empty_like(a_c);
+  auto s =
+      mptorch::fallback_1pass_scale(a_c, block_size, target, margin, eps, pow2, compute_scale_cpu);
+  return fixedpoint_quantize_scaled_cpu(a_c, s, block_size, wl, fl, prng_bits, is_signed, symmetric,
+                                        round_mode);
+}
+
+Tensor ocp_quantize_scaled_1pass_cpu(
+    Tensor a, int64_t block_size, double target, int64_t margin, double eps, bool pow2,
+    int64_t man_bits, int64_t exp_bits, int64_t bias, int64_t reserved_codes, int64_t prng_bits,
+    int64_t round_mode, int64_t saturation_mode, bool preserve_neg_zero)
+{
+  const char *op = "ocp_quant_scaled_1pass";
+  mptorch::check_quantizer_format(
+      mptorch::ocp_format(man_bits, exp_bits, bias, reserved_codes, saturation_mode),
+      mptorch::carrier_bits(a.scalar_type() == at::kDouble), prng_bits, round_mode, op);
+  mptorch::check_scaled_1pass_operands(a, block_size, target, eps, op);
+  auto a_c = a.contiguous();
+  if (a_c.numel() == 0)
+    return empty_like(a_c);
+  auto s =
+      mptorch::fallback_1pass_scale(a_c, block_size, target, margin, eps, pow2, compute_scale_cpu);
+  return ocp_quantize_scaled_cpu(a_c, s, block_size, man_bits, exp_bits, bias, reserved_codes,
+                                 prng_bits, round_mode, saturation_mode, preserve_neg_zero);
 }

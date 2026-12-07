@@ -254,8 +254,7 @@ def test_qpwl_on_a_function_of_your_own(device):
     bare = PWLTable(-1.0, 1.0, (-1.0, 0.0, 1.0))
     with pytest.raises(ValueError, match="neither fn nor derivative"):
         qpwl(x, bare).sum().backward()
-    with pytest.raises(TypeError, match="pass Quant"):
-        qpwl(x, t, quant=BinaryK(8, 4))
+    assert torch.equal(qpwl(x, t, quant=BinaryK(8, 4)), qpwl(x, t, quant=Quant(BinaryK(8, 4))))
 
 
 @pytest.mark.parametrize("device", available_devices)

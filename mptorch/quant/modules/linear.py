@@ -24,13 +24,17 @@ from torch import nn
 from mptorch.number.block import _block_label
 
 from .._opaque import _opaque_backward
+from .._triton import triton_fused_gemm_enabled
 from ..functional.rotation import Hadamard, _RotatedQuant, hadamard_rotate
-from ..mac import BlockQuant
+from ..mac import BlockQuant, Quant
 from ..ops import BlockPacked, block_unpack
 from ..ops._checks import _CARRIER, _call_carrier
 from ..ops.block import _block_format_ints
 from ._saved import load, quantize_operand, restore, save
-from .format import QAffineFormats
+from .format import (
+    _reject_positional_formats,
+    _resolve_affine_formats,
+)
 
 #: What a ``None`` recompute flag means in ``CustomArithLinear``, as
 #: (input, weight). The weight is quantized again in backward rather than
@@ -43,6 +47,35 @@ from .format import QAffineFormats
 #: of an autograd Function inside its forward: that read broke every layer's
 #: graph under ``torch.compile`` (graph break gb4841, torch 2.15).
 _LINEAR_RECOMPUTE_DEFAULT = (False, True)
+_TRITON_GEMM_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+
+
+def _fuseable_fwd_slot(q: Any, needed: bool, flag: bool | None, default: bool) -> bool:
+    """True when forward operand ``q`` is a deterministic RNE ``Quant`` that does
+    not need a materialized quantized copy saved for backward."""
+    if type(q) is not Quant or q.inplace:
+        return False
+    if not needed:
+        return True
+    return default if flag is None else bool(flag)
+
+
+def _replay_quant(replay: Any) -> Any:
+    """Extract a deterministic ``Quant`` from a backward recompute replay tuple."""
+    if isinstance(replay, tuple) and len(replay) == 2 and replay[1] is None:
+        q = replay[0]
+        if type(q) is Quant and not q.inplace:
+            return q
+    return None
+
+
+class _NoGradCtx:
+    """Lightweight context for running ``CustomArithLinear.forward`` under ``no_grad``."""
+
+    needs_input_grad = (False, False, False, False)
+
+    def save_for_backward(self, *args: Any) -> None:
+        pass
 
 
 class CustomArithLinear(torch.autograd.Function):
@@ -97,20 +130,157 @@ class CustomArithLinear(torch.autograd.Function):
             # operand that is read, what is saved is either its quantized value
             # or the raw operand, quantized again in backward (see _saved).
             compact_saved = getattr(formats, "compact_saved", True)
+            flag_in = getattr(formats, "recompute_input", None)
+            flag_w = getattr(formats, "recompute_weight", None)
+            need_in = ctx.needs_input_grad[1]
+            need_w = ctx.needs_input_grad[0]
+
+            if getattr(formats.fwd_math, "_tensor_core_hook", False):
+                from .._triton.tensorcore_gemm import fp8_format_code, triton_fp8_tc_gemm_2d
+
+                fmt_in = fp8_format_code(formats.input_quant)
+                fmt_w = fp8_format_code(formats.weight_quant)
+                if fmt_in is None or fmt_w is None:
+                    raise ValueError(
+                        "FusedMac(None, tensor_core=True) requires RNE OFP8_E4M3 or OFP8_E5M2 "
+                        "Quant slots for both input_quant and weight_quant"
+                    )
+                if _fuseable_fwd_slot(formats.input_quant, need_in, flag_in, recompute_input):
+                    q_input = input
+                    saved_input = input if need_in else None
+                    ctx.replay_input = (formats.input_quant, None) if need_in else None
+                else:
+                    q_input, saved_input, ctx.replay_input = quantize_operand(
+                        input,
+                        formats.input_quant,
+                        flag_in,
+                        recompute_input,
+                        need_in,
+                        compact=compact_saved,
+                    )
+                if _fuseable_fwd_slot(formats.weight_quant, need_w, flag_w, recompute_weight):
+                    q_weight = weight
+                    saved_weight = weight if need_w else None
+                    ctx.replay_weight = (formats.weight_quant, None) if need_w else None
+                else:
+                    q_weight, saved_weight, ctx.replay_weight = quantize_operand(
+                        weight,
+                        formats.weight_quant,
+                        flag_w,
+                        recompute_weight,
+                        need_w,
+                        compact=compact_saved,
+                    )
+                q_bias = (
+                    formats.bias_quant(bias) if formats.bias_quant and bias is not None else bias
+                )
+                x_shape = q_input.shape
+                x_flat = q_input.reshape(-1, x_shape[-1])
+                output = triton_fp8_tc_gemm_2d(
+                    x_flat,
+                    q_weight,
+                    trans_a=False,
+                    trans_b=True,
+                    bias=q_bias,
+                    fmt_a=fmt_in,
+                    fmt_b=fmt_w,
+                )
+                if q_input.dim() != 2:
+                    output = output.reshape(*x_shape[:-1], q_weight.shape[0]).detach()
+                save(ctx, saved_input, saved_weight)
+                ctx.needs_bias_grad = bias is not None
+                return output
+
+            if (
+                getattr(formats.fwd_math, "_carrier_fma_hook", False)
+                and isinstance(input, torch.Tensor)
+                and isinstance(weight, torch.Tensor)
+                and input.is_cuda
+                and weight.is_cuda
+                and input.dtype in _TRITON_GEMM_DTYPES
+                and weight.dtype is input.dtype
+                and triton_fused_gemm_enabled()
+            ):
+                fuse_in = (
+                    formats.input_quant
+                    if _fuseable_fwd_slot(formats.input_quant, need_in, flag_in, recompute_input)
+                    else None
+                )
+                fuse_w = (
+                    formats.weight_quant
+                    if _fuseable_fwd_slot(formats.weight_quant, need_w, flag_w, recompute_weight)
+                    else None
+                )
+                if fuse_in is not None or fuse_w is not None:
+                    from .._triton.fused_gemm import can_fuse_quant_gemm, triton_fused_quant_gemm_2d
+
+                    encoded = can_fuse_quant_gemm(input, weight, fuse_in, fuse_w)
+                    if encoded is not None:
+                        a_ints, a_floats, b_ints, b_floats = encoded
+                        if fuse_in is not None:
+                            q_input = input
+                            saved_input = input if need_in else None
+                            ctx.replay_input = (fuse_in, None) if need_in else None
+                        else:
+                            q_input, saved_input, ctx.replay_input = quantize_operand(
+                                input,
+                                formats.input_quant,
+                                flag_in,
+                                recompute_input,
+                                need_in,
+                                compact=compact_saved,
+                            )
+                        if fuse_w is not None:
+                            q_weight = weight
+                            saved_weight = weight if need_w else None
+                            ctx.replay_weight = (fuse_w, None) if need_w else None
+                        else:
+                            q_weight, saved_weight, ctx.replay_weight = quantize_operand(
+                                weight,
+                                formats.weight_quant,
+                                flag_w,
+                                recompute_weight,
+                                need_w,
+                                compact=compact_saved,
+                            )
+                        q_bias = (
+                            formats.bias_quant(bias)
+                            if formats.bias_quant and bias is not None
+                            else bias
+                        )
+                        x_shape = q_input.shape
+                        x_flat = q_input.reshape(-1, x_shape[-1])
+                        output = triton_fused_quant_gemm_2d(
+                            x_flat,
+                            q_weight,
+                            trans_a=False,
+                            trans_b=True,
+                            bias=q_bias,
+                            a_ints=a_ints,
+                            a_floats=a_floats,
+                            b_ints=b_ints,
+                            b_floats=b_floats,
+                        )
+                        if q_input.dim() != 2:
+                            output = output.reshape(*x_shape[:-1], q_weight.shape[0]).detach()
+                        save(ctx, saved_input, saved_weight)
+                        ctx.needs_bias_grad = bias is not None
+                        return output
+
             q_input, saved_input, ctx.replay_input = quantize_operand(
                 input,
                 formats.input_quant,
-                getattr(formats, "recompute_input", None),
+                flag_in,
                 recompute_input,
-                ctx.needs_input_grad[1],
+                need_in,
                 compact=compact_saved,
             )
             q_weight, saved_weight, ctx.replay_weight = quantize_operand(
                 weight,
                 formats.weight_quant,
-                getattr(formats, "recompute_weight", None),
+                flag_w,
                 recompute_weight,
-                ctx.needs_input_grad[0],
+                need_w,
                 compact=compact_saved,
             )
             q_bias = formats.bias_quant(bias) if formats.bias_quant and bias is not None else bias
@@ -136,6 +306,86 @@ class CustomArithLinear(torch.autograd.Function):
 
             grad_input = grad_weight = grad_bias = None
 
+            igrad_tc = None
+            wgrad_tc = None
+            if ctx.needs_input_grad[0] and getattr(
+                formats.bwd_igrad_math, "_tensor_core_hook", False
+            ):
+                from .._triton.tensorcore_gemm import fp8_format_code
+
+                fmt_g = fp8_format_code(formats.igrad_quant)
+                fmt_w = fp8_format_code(formats.weight_quant)
+                if fmt_g is None or fmt_w is None:
+                    raise ValueError(
+                        "FusedMac(None, tensor_core=True) requires RNE OFP8_E4M3 or OFP8_E5M2 "
+                        "Quant slots for both igrad_quant and weight_quant"
+                    )
+                igrad_tc = (fmt_g, fmt_w)
+            if ctx.needs_input_grad[1] and getattr(
+                formats.bwd_wgrad_math, "_tensor_core_hook", False
+            ):
+                from .._triton.tensorcore_gemm import fp8_format_code
+
+                fmt_g = fp8_format_code(formats.wgrad_quant)
+                fmt_x = fp8_format_code(formats.input_quant)
+                if fmt_g is None or fmt_x is None:
+                    raise ValueError(
+                        "FusedMac(None, tensor_core=True) requires RNE OFP8_E4M3 or OFP8_E5M2 "
+                        "Quant slots for both wgrad_quant and input_quant"
+                    )
+                wgrad_tc = (fmt_g, fmt_x)
+
+            # Check whether backward GEMMs can fuse deterministic RNE operand casts
+            # directly into Triton carrier GEMMs (skipping host temporaries without
+            # affecting any stochastic RNG stream).
+            igrad_fused = None
+            wgrad_fused = None
+            if (
+                grad_output.is_cuda
+                and grad_output.dtype in _TRITON_GEMM_DTYPES
+                and triton_fused_gemm_enabled()
+            ):
+                if (
+                    ctx.needs_input_grad[0]
+                    and getattr(formats.bwd_igrad_math, "_carrier_fma_hook", False)
+                    and isinstance(saved_weight, torch.Tensor)
+                    and saved_weight.is_cuda
+                ):
+                    w_dtype = (
+                        ctx.replay_weight
+                        if isinstance(ctx.replay_weight, torch.dtype)
+                        else saved_weight.dtype
+                    )
+                    if w_dtype is grad_output.dtype:
+                        fg = formats.igrad_quant if type(formats.igrad_quant) is Quant else None
+                        fw = _replay_quant(ctx.replay_weight)
+                        if fg is not None or fw is not None:
+                            from .._triton.fused_gemm import can_fuse_quant_gemm
+
+                            enc = can_fuse_quant_gemm(grad_output, grad_output, fg, fw)
+                            if enc is not None:
+                                igrad_fused = (fg, fw, enc)
+                if (
+                    ctx.needs_input_grad[1]
+                    and getattr(formats.bwd_wgrad_math, "_carrier_fma_hook", False)
+                    and isinstance(saved_input, torch.Tensor)
+                    and saved_input.is_cuda
+                ):
+                    x_dtype = (
+                        ctx.replay_input
+                        if isinstance(ctx.replay_input, torch.dtype)
+                        else saved_input.dtype
+                    )
+                    if x_dtype is grad_output.dtype:
+                        fg = formats.wgrad_quant if type(formats.wgrad_quant) is Quant else None
+                        fx = _replay_quant(ctx.replay_input)
+                        if fg is not None or fx is not None:
+                            from .._triton.fused_gemm import can_fuse_quant_gemm
+
+                            enc = can_fuse_quant_gemm(grad_output, grad_output, fg, fx)
+                            if enc is not None:
+                                wgrad_fused = (fg, fx, enc)
+
             # Quantize grad_output only for the paths that use it, so that a
             # frozen layer, or the first layer of a network, does not pay for
             # quantizing and allocating a grad_output-sized tensor it then
@@ -144,35 +394,127 @@ class CustomArithLinear(torch.autograd.Function):
             # generator in the same order whichever gradients are requested;
             # the *_math hooks may draw random numbers of their own afterwards.
             q_igrad_output = (
-                (formats.igrad_quant(grad_output) if formats.igrad_quant else grad_output)
+                (
+                    grad_output
+                    if (
+                        igrad_tc is not None
+                        or (igrad_fused is not None and igrad_fused[0] is not None)
+                    )
+                    else (formats.igrad_quant(grad_output) if formats.igrad_quant else grad_output)
+                )
                 if ctx.needs_input_grad[0]
                 else None
             )
             q_wgrad_output = (
-                (formats.wgrad_quant(grad_output) if formats.wgrad_quant else grad_output)
+                (
+                    grad_output
+                    if (
+                        wgrad_tc is not None
+                        or (wgrad_fused is not None and wgrad_fused[0] is not None)
+                    )
+                    else (formats.wgrad_quant(grad_output) if formats.wgrad_quant else grad_output)
+                )
                 if ctx.needs_input_grad[1]
                 else None
             )
 
             if q_igrad_output is not None:
-                bwd_igrad_math = (
-                    formats.bwd_igrad_math
-                    if formats.bwd_igrad_math
-                    else CustomArithLinear._default_bwd_igrad
-                )
-                # A recomputed operand is quantized again only here, so its
-                # quantized copy exists only for this one GEMM.
-                grad_input = bwd_igrad_math(
-                    q_igrad_output, restore(saved_weight, ctx.replay_weight)
-                )
+                if igrad_tc is not None:
+                    from .._triton.tensorcore_gemm import triton_fp8_tc_gemm_2d
+
+                    fmt_g, fmt_w = igrad_tc
+                    w_t = (
+                        saved_weight
+                        if _replay_quant(ctx.replay_weight) is not None
+                        else restore(saved_weight, ctx.replay_weight)
+                    )
+                    g_shape = q_igrad_output.shape
+                    g_flat = q_igrad_output.reshape(-1, g_shape[-1])
+                    grad_input = triton_fp8_tc_gemm_2d(
+                        g_flat,
+                        w_t,
+                        trans_a=False,
+                        trans_b=False,
+                        fmt_a=fmt_g,
+                        fmt_b=fmt_w,
+                    ).reshape(*g_shape[:-1], w_t.shape[1])
+                elif igrad_fused is not None:
+                    from .._triton.fused_gemm import triton_fused_quant_gemm_2d
+
+                    _, fw, (a_ints, a_floats, b_ints, b_floats) = igrad_fused
+                    w_t = (
+                        saved_weight if fw is not None else restore(saved_weight, ctx.replay_weight)
+                    )
+                    g_shape = q_igrad_output.shape
+                    g_flat = q_igrad_output.reshape(-1, g_shape[-1])
+                    grad_input = triton_fused_quant_gemm_2d(
+                        g_flat,
+                        w_t,
+                        trans_a=False,
+                        trans_b=False,
+                        a_ints=a_ints,
+                        a_floats=a_floats,
+                        b_ints=b_ints,
+                        b_floats=b_floats,
+                    ).reshape(*g_shape[:-1], w_t.shape[1])
+                else:
+                    bwd_igrad_math = (
+                        formats.bwd_igrad_math
+                        if formats.bwd_igrad_math
+                        else CustomArithLinear._default_bwd_igrad
+                    )
+                    # A recomputed operand is quantized again only here, so its
+                    # quantized copy exists only for this one GEMM.
+                    grad_input = bwd_igrad_math(
+                        q_igrad_output, restore(saved_weight, ctx.replay_weight)
+                    )
 
             if q_wgrad_output is not None:
-                bwd_wgrad_math = (
-                    formats.bwd_wgrad_math
-                    if formats.bwd_wgrad_math
-                    else CustomArithLinear._default_bwd_wgrad
-                )
-                grad_weight = bwd_wgrad_math(q_wgrad_output, restore(saved_input, ctx.replay_input))
+                if wgrad_tc is not None:
+                    from .._triton.tensorcore_gemm import triton_fp8_tc_gemm_2d
+
+                    fmt_g, fmt_x = wgrad_tc
+                    x_t = (
+                        saved_input
+                        if _replay_quant(ctx.replay_input) is not None
+                        else restore(saved_input, ctx.replay_input)
+                    )
+                    g_flat = q_wgrad_output.reshape(-1, q_wgrad_output.shape[-1])
+                    i_flat = x_t.reshape(-1, x_t.shape[-1])
+                    grad_weight = triton_fp8_tc_gemm_2d(
+                        g_flat,
+                        i_flat,
+                        trans_a=True,
+                        trans_b=False,
+                        fmt_a=fmt_g,
+                        fmt_b=fmt_x,
+                    )
+                elif wgrad_fused is not None:
+                    from .._triton.fused_gemm import triton_fused_quant_gemm_2d
+
+                    _, fx, (a_ints, a_floats, b_ints, b_floats) = wgrad_fused
+                    x_t = saved_input if fx is not None else restore(saved_input, ctx.replay_input)
+                    g_flat = q_wgrad_output.reshape(-1, q_wgrad_output.shape[-1])
+                    i_flat = x_t.reshape(-1, x_t.shape[-1])
+                    grad_weight = triton_fused_quant_gemm_2d(
+                        g_flat,
+                        i_flat,
+                        trans_a=True,
+                        trans_b=False,
+                        a_ints=a_ints,
+                        a_floats=a_floats,
+                        b_ints=b_ints,
+                        b_floats=b_floats,
+                    )
+                else:
+                    bwd_wgrad_math = (
+                        formats.bwd_wgrad_math
+                        if formats.bwd_wgrad_math
+                        else CustomArithLinear._default_bwd_wgrad
+                    )
+                    grad_weight = bwd_wgrad_math(
+                        q_wgrad_output, restore(saved_input, ctx.replay_input)
+                    )
 
             if ctx.needs_bias_grad and ctx.needs_input_grad[2]:
                 q_bgrad_output = (
@@ -213,8 +555,10 @@ class QLinear(nn.Linear):
             ``nn.Linear``. Default: ``None``
         dtype: Parameter data type (``torch.dtype`` or ``None``), as for
             ``nn.Linear``. Default: ``None``
-        formats: Quantizers and math hooks. ``None`` constructs an empty
-            ``QAffineFormats()``. Default: ``None``
+        formats: Quantizers and math hooks (:class:`QAffineFormats`,
+            :class:`~mptorch.quant.GemmFormats`, or ``None``). A
+            ``GemmFormats`` is converted via :meth:`~mptorch.quant.GemmFormats.affine`;
+            ``None`` constructs an empty ``QAffineFormats()``. Default: ``None``
 
     Shape:
         - Input: ``(*, in_features)``, any number of leading dimensions.
@@ -244,20 +588,25 @@ class QLinear(nn.Linear):
         bias: bool = True,
         device=None,
         dtype=None,
-        formats: QAffineFormats | None = None,
+        formats: Any = None,
     ):
+        _reject_positional_formats(
+            type(self).__name__,
+            (("bias", bias), ("device", device), ("dtype", dtype)),
+        )
         super().__init__(in_features, out_features, bias, device, dtype)
-        if formats is None:
-            self.formats = QAffineFormats()
-        else:
-            self.formats = formats
+        self.formats = _resolve_affine_formats(formats, "affine")
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         """Apply the layer to ``input``, quantizing and computing as ``formats`` says."""
+        if not torch.is_grad_enabled():
+            return CustomArithLinear.forward(
+                _NoGradCtx(), input, self.weight, self.bias, self.formats
+            )
         return CustomArithLinear.apply(input, self.weight, self.bias, self.formats)
 
     @classmethod
-    def from_float(cls, linear: nn.Linear, formats: QAffineFormats | None = None) -> QLinear:
+    def from_float(cls, linear: nn.Linear, formats: Any = None) -> QLinear:
         """Wrap an ``nn.Linear`` as a ``QLinear`` sharing its parameters.
 
         The new layer shares the original ``weight`` and ``bias`` parameters
@@ -378,7 +727,7 @@ def _from_float(module: nn.Module, qcls: type, base: type, formats: Any) -> Any:
         if isinstance(value, dict | set):
             vars(q)[key] = copy.copy(value)
     _switch_class(q, qcls)
-    q.formats = QAffineFormats() if formats is None else formats
+    q.formats = _resolve_affine_formats(formats, "affine" if base is nn.Linear else "conv")
     return q
 
 

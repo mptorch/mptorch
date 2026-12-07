@@ -32,7 +32,8 @@ to different formats:
    s_k = Q_{\text{acc}}\Big(s_{k-1} + Q_{\text{mul}}(a_{ik}\, b_{kj})\Big), \qquad
    c_{ij} = s_K .
 
-Setting ``acc=None`` leaves the running sum unrounded in the carrier:
+``SplitMac(mul, acc)`` requires ``acc`` explicitly; passing ``acc=None`` leaves
+the running sum unrounded in the carrier:
 :math:`s_k = s_{k-1} + Q_{\text{mul}}(a_{ik} b_{kj})`.
 
 **FusedMac:** Each step performs a single fused multiply-add rounded once,

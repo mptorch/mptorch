@@ -36,6 +36,15 @@ namespace mptorch
       TORCH_CHECK(f.normal_binades >= 1 && f.normal_binades <= top_field, op, ": the format has ",
                   shown(f.normal_binades), " normal binades, but a superfp format with ", f.exp_bits,
                   " exponent bits has 1 to ", top_field);
+    if (f.family == FormatFamily::Ocp)
+    {
+      TORCH_CHECK(f.exp_bits >= 1, op, ": an OCP format needs at least 1 exponent bit, got ",
+                  shown(f.exp_bits));
+      const int64_t top_binade_codes = int64_t(1) << f.bits;
+      TORCH_CHECK(f.reserved_codes >= 0 && f.reserved_codes <= top_binade_codes, op,
+                  ": reserved_codes must be in [0, ", top_binade_codes, "] for a ", f.bits,
+                  "-bit mantissa, got ", shown(f.reserved_codes));
+    }
     // the saturation code (modes.h): a SaturationMode, plus 4 for the domain
     // that is not the mode's default
     const int64_t sat_none_finite = saturation_code(SaturationMode::SAT_NONE, Domain::FINITE);

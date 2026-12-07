@@ -90,3 +90,23 @@ Tensor fixedpoint_pwl_meta(Tensor x, Tensor entries, double lo, double hi, int64
                   mptorch::fixedpoint_format(wl - (is_signed ? 1 : 0), fl), prng_bits, round_mode,
                   "fixedpoint_pwl");
 }
+
+Tensor ocp_pointwise_meta(Tensor a, std::optional<Tensor> b, std::optional<double> scalar,
+                          int64_t op, int64_t carrier_rounding, int64_t man_bits, int64_t exp_bits,
+                          int64_t bias, int64_t reserved_codes, int64_t prng_bits,
+                          int64_t round_mode, int64_t saturation_mode, bool)
+{
+  return pointwise_meta(
+      a, b, scalar, op, carrier_rounding,
+      mptorch::ocp_format(man_bits, exp_bits, bias, reserved_codes, saturation_mode), prng_bits,
+      round_mode, "ocp_pointwise");
+}
+
+Tensor ocp_pwl_meta(Tensor x, Tensor entries, double lo, double hi, int64_t tails, bool,
+                    int64_t man_bits, int64_t exp_bits, int64_t bias, int64_t reserved_codes,
+                    int64_t prng_bits, int64_t round_mode, int64_t saturation_mode, bool)
+{
+  return pwl_meta(x, entries, lo, hi, tails,
+                  mptorch::ocp_format(man_bits, exp_bits, bias, reserved_codes, saturation_mode),
+                  prng_bits, round_mode, "ocp_pwl");
+}

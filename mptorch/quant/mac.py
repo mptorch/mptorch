@@ -19,6 +19,7 @@ resolution (:func:`spec_for_mac`) caches on the MAC object itself to avoid
 paying format-validation overhead on every call.
 """
 
+import warnings
 import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
@@ -35,10 +36,12 @@ from mptorch.number import (
     BlockFormat,
     FixedPoint,
     Number,
+    OCPFloat,
     Overflow,
     RoundMode,
     SuperFP,
 )
+from mptorch.number.base import _library_frames
 
 from .ops import (
     BlockPacked,
@@ -75,6 +78,7 @@ from .ops.cross import (
     _superfp_binaryK_spec,
 )
 from .ops.fixedpoint import _fixedpoint_fma_spec, _fixedpoint_quant_spec, _fixedpoint_spec
+from .ops.ocp import _ocp_quant_spec
 from .ops.superfp import (
     _superfp_accumulated_odd_spec,
     _superfp_accumulated_spec,
@@ -176,7 +180,16 @@ class Palette:
             )
         first = self.formats[0]
         if type(first) not in _SHARED_FIELDS:
-            hint = ": a block format's GEMM is BlockMac's" if isinstance(first, BlockFormat) else ""
+            if isinstance(first, BlockFormat):
+                hint = ": a block format's GEMM is BlockMac's"
+            elif isinstance(first, OCPFloat):
+                hint = (
+                    ": OCPFloat is an operand/elementwise format (use Quant, ScaledQuant, or "
+                    "BlockFormat); pass a BinaryK, SuperFP, FixedPoint, or None for MAC "
+                    "accumulation"
+                )
+            else:
+                hint = ""
             raise TypeError(
                 "a mac slot takes BinaryK, SuperFP or FixedPoint formats, got "
                 f"{type(first).__name__}{hint}"
@@ -220,6 +233,40 @@ def _varies(slot: Palette | None) -> bool:
 # --- an elementwise quantizer ------------------------------------------------
 
 
+def _apply_prng_bits(fmt: Number, prng_bits: int | None) -> Number:
+    """Return ``fmt`` with its ``prng_bits`` replaced when ``prng_bits`` is given."""
+    if prng_bits is None:
+        return fmt
+    if isinstance(prng_bits, bool) or not isinstance(prng_bits, int):
+        raise TypeError(f"prng_bits must be an int or None, got {type(prng_bits).__name__}")
+    if isinstance(fmt, BinaryK | SuperFP | FixedPoint | OCPFloat):
+        return replace(fmt, prng_bits=prng_bits)
+    if isinstance(fmt, BlockFormat):
+        return replace(fmt, elem=replace(fmt.elem, prng_bits=prng_bits))
+    raise TypeError(f"prng_bits is not supported for {type(fmt).__name__}")
+
+
+def _warn_zero_prng_bits(fmt: Number | None, rounding: RoundMode, *, role: str = "") -> None:
+    """Warn when a stochastic rounding mode meets a format with ``prng_bits=0``.
+
+    IEEE P3109 defines 0-bit stochastic rounding as truncation toward zero (RZ),
+    which is rarely what a caller asking for ``RoundMode.SR`` on a default
+    format preset (such as ``E4M3`` or ``BinaryK(8, 4)``) intended.
+    """
+    if fmt is None or not rounding.is_stochastic:
+        return
+    target = fmt.elem if isinstance(fmt, BlockFormat) else fmt
+    if getattr(target, "prng_bits", None) == 0:
+        where = f" in {role}" if role else ""
+        warnings.warn(
+            f"RoundMode.{rounding.name} with prng_bits=0{where} ({fmt!r}) draws 0 random bits "
+            "and always rounds toward zero (RZ); set prng_bits > 0 on the format (or pass "
+            "prng_bits=... to Quant / ScaledQuant) for stochastic rounding",
+            UserWarning,
+            skip_file_prefixes=(*_library_frames(), "<string>"),
+        )
+
+
 @dataclass(frozen=True)
 class Quant:
     """A simulated format plus a rounding mode, as a callable ``Tensor -> Tensor``.
@@ -256,6 +303,11 @@ class Quant:
             never inside a layer's ``*_quant`` slot. Enforces the same
             contiguity, CUDA 16-byte alignment, and carrier constraints as the
             underlying in-place op. Defaults to ``False``.
+        prng_bits: Optional override for ``fmt.prng_bits`` (useful with preset
+            formats such as ``Quant(E4M3, RoundMode.SR, prng_bits=8)``). When
+            given, ``self.fmt`` is stored with that ``prng_bits`` so equality
+            and hashing match ``Quant(dataclasses.replace(fmt, prng_bits=...))``.
+            Defaults to ``None`` (keep ``fmt``'s own ``prng_bits``).
 
     Raises:
         TypeError: If ``fmt`` has no elementwise quantizer or ``carrier`` is
@@ -279,6 +331,7 @@ class Quant:
     _: KW_ONLY
     carrier: torch.dtype | None = None
     inplace: bool = False
+    prng_bits: int | None = field(default=None, repr=False, compare=False)
     _call: Callable[[torch.Tensor], torch.Tensor] = field(init=False, repr=False, compare=False)
     # the resolved call of an elementwise family (None for a block format),
     # which a pointwise op reads to round its own result (ops/_spec.py's
@@ -286,8 +339,11 @@ class Quant:
     _spec: _QuantSpec | None = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        fmt, rm, carrier = self.fmt, self.rounding, _checked_carrier(self.carrier)
+        fmt = _apply_prng_bits(self.fmt, self.prng_bits)
+        object.__setattr__(self, "fmt", fmt)
+        rm, carrier = self.rounding, _checked_carrier(self.carrier)
         inplace = self.inplace
+        _warn_zero_prng_bits(fmt, rm)
         spec: _QuantSpec | None = None
         if isinstance(fmt, BinaryK):
             assert fmt.bias is not None and fmt.domain is not None  # resolved by __post_init__
@@ -331,6 +387,22 @@ class Quant:
                 rm,
                 carrier=carrier,
                 in_place=inplace,
+            )
+            call = partial(_run_quant, spec)
+        elif isinstance(fmt, OCPFloat):
+            assert fmt.domain is not None  # resolved by OCPFloat.__post_init__
+            spec = _ocp_quant_spec(
+                fmt.man_bits,
+                fmt.exp_bits,
+                fmt.bias,
+                fmt.reserved_codes,
+                fmt.prng_bits,
+                rm,
+                fmt.saturation,
+                fmt.preserve_neg_zero,
+                carrier=carrier,
+                in_place=inplace,
+                domain=fmt.domain,
             )
             call = partial(_run_quant, spec)
         elif isinstance(fmt, BlockFormat):
@@ -414,6 +486,7 @@ class BlockQuant:
         if not isinstance(self.fmt, BlockFormat):
             raise TypeError(f"BlockQuant takes a BlockFormat, got {type(self.fmt).__name__}")
         _checked_carrier(self.carrier)
+        _warn_zero_prng_bits(self.fmt, self.rounding)
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         return block_quantize(
@@ -552,6 +625,11 @@ class BlockMac:
         tensor_scale_epilogue: Apply operands' per-tensor scales once to the
             output (as NVIDIA NVFP4 GEMMs do) instead of per decoded element
             (see :func:`mptorch.quant.block_matmul`). Defaults to ``False``.
+        tensor_core: Opt-in hardware FP8 Tensor Core execution via Triton on
+            CUDA ``sm_89+`` for ``MXFP8_E4M3`` / ``MXFP8_E5M2`` with
+            ``acc=None`` and ``AccumulateAlgorithm.NAIVE``. Hardware MMA
+            accumulation order differs from sequential IEEE FP32 FMA; never
+            enabled by default. Defaults to ``False``.
 
     Example::
 
@@ -574,8 +652,12 @@ class BlockMac:
     block_size: int | None = None
     outer: BinaryK | None = None
     tensor_scale_epilogue: bool = False
+    tensor_core: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.tensor_core, bool):
+            raise TypeError(f"tensor_core must be a bool, got {type(self.tensor_core).__name__}")
+
         def operand(slot: BlockFormat | BlockQuant, name: str) -> BlockQuant:
             q = _as_block_quant(slot, name)
             # the mac's carrier=torch.float64 applies to packing too, unless the
@@ -588,7 +670,26 @@ class BlockMac:
         b = a if self.b is None else operand(self.b, "BlockMac's b")
         object.__setattr__(self, "a", a)
         object.__setattr__(self, "b", b)
+        if self.tensor_core:
+            if self.acc is not None:
+                raise ValueError("BlockMac(..., tensor_core=True) requires acc=None")
+            if self.accumulate_algorithm is not AccumulateAlgorithm.NAIVE:
+                raise ValueError(
+                    "BlockMac(..., tensor_core=True) requires AccumulateAlgorithm.NAIVE"
+                )
+            if self.carrier is torch.float64:
+                raise ValueError("BlockMac(..., tensor_core=True) does not support float64 carrier")
+            from ._triton.tensorcore_gemm import mxfp8_format_is_e5m2
+
+            if mxfp8_format_is_e5m2(a.fmt) is None or mxfp8_format_is_e5m2(b.fmt) is None:
+                raise ValueError(
+                    "BlockMac(..., tensor_core=True) requires MXFP8_E4M3 or MXFP8_E5M2 formats "
+                    "(block_size=32, block_rows=1, E8M0 scale)"
+                )
         spec_for_block_mac(self)  # raise now any error the arithmetic would raise later
+        if self.rounding.is_stochastic:
+            _warn_zero_prng_bits(self.acc, self.rounding, role="acc")
+            _warn_zero_prng_bits(self.outer, self.rounding, role="outer")
 
 
 def cast_quant(slot: BlockFormat | BlockQuant | None) -> BlockQuant:
@@ -609,6 +710,7 @@ def spec_for_block_mac(mac: BlockMac) -> _BlockGemmSpec:
         mac.outer,
         mac.carrier,
         mac.tensor_scale_epilogue,
+        mac.tensor_core,
     )
 
 
@@ -777,8 +879,10 @@ class SplitMac:
 
     Args:
         mul: Multiply format, or a palette of formats.
-        acc: Accumulate format, or a palette of formats. ``None`` leaves the
-            running sum in the carrier. Defaults to ``None``.
+        acc: Accumulate format, or a palette of formats, or ``None`` to leave
+            the running sum in the carrier. Required so callers explicitly
+            choose between carrier accumulation (``SplitMac(fmt, None)``) and
+            rounded accumulation (``SplitMac(fmt, acc)``).
         rounding: Rounding mode shared by multiply and accumulate casts.
             Defaults to ``RoundMode.RNE``.
         accumulate_algorithm: Summation order (``NAIVE``, ``KAHAN``,
@@ -848,7 +952,7 @@ class SplitMac:
     """
 
     mul: Number | Sequence[Number] | Palette
-    acc: Number | Sequence[Number] | Palette | None = None
+    acc: Number | Sequence[Number] | Palette | None
     _: KW_ONLY
     rounding: RoundMode = RoundMode.RNE
     accumulate_algorithm: AccumulateAlgorithm = AccumulateAlgorithm.NAIVE
@@ -867,6 +971,10 @@ class SplitMac:
             object.__setattr__(self, "mul", mul)
             object.__setattr__(self, "acc", acc)
             _checked_accumulation(self, (mul, acc), has_product=True)
+            if self.rounding.is_stochastic:
+                _warn_zero_prng_bits(mul[0], self.rounding, role="mul")
+                if acc is not None:
+                    _warn_zero_prng_bits(acc[0], self.rounding, role="acc")
             return
         if acc is not None:
             if type(acc[0]) is not type(mul[0]) and (_varies(mul) or _varies(acc)):
@@ -884,6 +992,11 @@ class SplitMac:
         _checked_carrier_rounding(self, (mul, acc))
         object.__setattr__(self, "mul", mul)
         object.__setattr__(self, "acc", acc)
+        if self.rounding.is_stochastic:
+            _warn_zero_prng_bits(mul[0], self.rounding, role="mul")
+            if acc is not None:
+                _warn_zero_prng_bits(acc[0], self.rounding, role="acc")
+            _warn_zero_prng_bits(self.outer, self.rounding, role="outer")
 
 
 @dataclass(frozen=True)
@@ -919,6 +1032,11 @@ class FusedMac:
         overflow: Overflow policy for a fixed-point ``fma`` (see
             :func:`mptorch.quant.fixedpoint_matmul_fma`). Defaults to
             ``Overflow.SATURATE``.
+        tensor_core: Opt-in hardware FP8 Tensor Core execution via Triton on
+            CUDA ``sm_89+`` when ``fma=None``, ``AccumulateAlgorithm.NAIVE``,
+            and both operand quantizers are RNE ``OFP8_E4M3`` or ``OFP8_E5M2``.
+            Hardware MMA accumulation order differs from sequential IEEE FP32
+            FMA; never enabled by default. Defaults to ``False``.
 
     Raises:
         ValueError: If ``carrier``, a palette, ``block_size``, ``outer``, or
@@ -945,14 +1063,34 @@ class FusedMac:
     outer: Number | None = None
     carrier_rounding: RoundMode = RoundMode.RNE
     overflow: Overflow = Overflow.SATURATE
+    tensor_core: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.tensor_core, bool):
+            raise TypeError(f"tensor_core must be a bool, got {type(self.tensor_core).__name__}")
         _checked_carrier(self.carrier)
         fma = _as_palette(self.fma)
         _checked_fixedpoint(self, (fma,))
         _checked_accumulation(self, (fma,), has_product=False)
         _checked_carrier_rounding(self, (fma,))
+        if self.tensor_core:
+            if fma is not None:
+                raise ValueError("FusedMac(..., tensor_core=True) requires fma=None")
+            if self.accumulate_algorithm is not AccumulateAlgorithm.NAIVE:
+                raise ValueError(
+                    "FusedMac(None, tensor_core=True) requires AccumulateAlgorithm.NAIVE"
+                )
+            if self.carrier is torch.float64:
+                raise ValueError(
+                    "FusedMac(None, tensor_core=True) does not support float64 carrier"
+                )
+            if self.rounding is not RoundMode.RNE:
+                raise ValueError("FusedMac(None, tensor_core=True) requires RoundMode.RNE")
         object.__setattr__(self, "fma", fma)
+        if self.rounding.is_stochastic:
+            if fma is not None:
+                _warn_zero_prng_bits(fma[0], self.rounding, role="fma")
+            _warn_zero_prng_bits(self.outer, self.rounding, role="outer")
 
 
 Mac = SplitMac | FusedMac
@@ -1079,7 +1217,8 @@ def spec_for_mac(mac: Mac) -> _GemmSpec:
             # if there is one; without one the family does not matter, and the
             # binaryK op serves.
             if naive:
-                return _binaryK_fma_spec(fma_K=2, fma_P=1, fma_quant=False, **fields)
+                spec = _binaryK_fma_spec(fma_K=2, fma_P=1, fma_quant=False, **fields)
+                return spec._replace(tensor_core=True) if mac.tensor_core else spec
             if isinstance(mac.outer, SuperFP):
                 return _superfp_fma_accumulated_spec(
                     fma_man_bits=1,

@@ -272,7 +272,7 @@ namespace mptorch::block_cuda
                             rv = philox_block(seed, static_cast<uint64_t>(idx >> 2), offset).word(static_cast<int>(idx & 3));
                     }
                     const T q = block_cast<T, RM>(scaled_elem(v[e], s, p), c.elem_signed, rv, c);
-                    code = encode_elem(v[e], q, p);
+                    code = encode_elem(v[e], q, p, c.elem_overflow);
                     if (j.quant)
                         store_from<T>(j.o, b * j.os0 + r * j.os1 + cc * j.os2,
                                       decode_value<T>(code, s.code, p), j.dt);

@@ -43,7 +43,23 @@ inline float quantize_one(float x, uint32_t draw)
     const auto p = mpt_params();
     constexpr RoundMode RM = MPT_ROUND_MODE;
     constexpr bool S = MPT_IS_SIGNED;
-#if MPT_FORMATS == 2
+#if MPT_FORMATS == 3
+    constexpr bool PNZ = MPT_PRESERVE_NEG_ZERO;
+    if constexpr (RM == RoundMode::SR)
+        return cast_ocp_stochastic(x, draw, MPT_PRNG_BITS, PNZ, p);
+    else if constexpr (RM == RoundMode::RNA)
+        return cast_ocp_nearest_away(x, PNZ, p);
+    else if constexpr (RM == RoundMode::RU)
+        return cast_ocp_up(x, PNZ, p);
+    else if constexpr (RM == RoundMode::RD)
+        return cast_ocp_down(x, PNZ, p);
+    else if constexpr (RM == RoundMode::RZ)
+        return cast_ocp_zero(x, PNZ, p);
+    else if constexpr (RM == RoundMode::RO)
+        return cast_ocp_odd(x, PNZ, p);
+    else
+        return cast_ocp_nearest_even(x, PNZ, p);
+#elif MPT_FORMATS == 2
     if constexpr (RM == RoundMode::SR)
         return cast_fixedpoint_stochastic(x, draw, MPT_PRNG_BITS, S, p);
     else if constexpr (RM == RoundMode::RNA)

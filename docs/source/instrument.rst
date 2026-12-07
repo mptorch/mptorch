@@ -39,7 +39,10 @@ kind to ``None`` leaves matching modules in standard PyTorch.
   ``igrad_mac``, ``wgrad_mac``; ``None`` uses PyTorch), and backward-memory
   flags (``recompute_input``, ``recompute_weight``, and ``compact_saved``,
   defaulting to ``True``). Use ``GemmFormats.uniform(mac, quant)`` to populate
-  all slots at once.
+  all slots at once. As a frozen specification, a ``GemmFormats`` can be
+  converted to a per-layer container with ``.affine()``, ``.conv()``, or
+  ``.matmul()``, or passed directly to ``QLinear``, ``QConv*d``, ``QMatmul``,
+  and ``qmatmul`` (which materialize a fresh container automatically).
 - **Opt-in non-GEMM kinds:** Left completely untouched (and unreported) unless
   explicitly named in the recipe:
 

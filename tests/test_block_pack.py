@@ -1334,7 +1334,7 @@ def test_format_validation():
         BlockFormat(BinaryK(16, 3), E8M0, 32)  # 13 exponent bits: no carrier holds them
     with pytest.raises(ValueError, match="unsigned"):
         BlockFormat(E4M3, BinaryK(8, 1, bias=127), 32)
-    with pytest.raises(TypeError, match="a BinaryK, a SuperFP or a FixedPoint"):
+    with pytest.raises(TypeError, match="a BinaryK, a SuperFP, a FixedPoint or an OCPFloat"):
         BlockFormat(1, E8M0, 32)  # type: ignore
     # a fixed-point element: sign-magnitude, so signed and symmetric, and every
     # code a value (an unsigned element would lose its top code to the

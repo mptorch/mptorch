@@ -546,10 +546,11 @@ def test_the_call_runs_the_fused_op_where_it_can(device, fmt, monkeypatch):
     import mptorch.quant.scaled as scaled
 
     calls = []
-    for name, op in list(scaled._FUSED.items()):
-        monkeypatch.setitem(
-            scaled._FUSED, name, lambda *a, _op=op, **k: calls.append(_op) or _op(*a, **k)
-        )
+    for table in (scaled._FUSED, scaled._FUSED_1PASS):
+        for name, op in list(table.items()):
+            monkeypatch.setitem(
+                table, name, lambda *a, _op=op, **k: calls.append(_op) or _op(*a, **k)
+            )
     sq_tensor, sq_block = ScaledQuant(fmt), ScaledQuant(fmt, granularity="block", block_size=4)
     x = _data(device, shape=(4, 16))
     sq_tensor(x)

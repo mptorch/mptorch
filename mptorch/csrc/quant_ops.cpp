@@ -73,6 +73,9 @@ TORCH_LIBRARY(mptorch, m)
   m.def("fixedpoint_quant(Tensor a, int wl, int fl, "
         "int prng_bits, bool is_signed, bool symmetric, "
         "int round_mode) -> Tensor", seeded);
+  m.def("ocp_quant(Tensor a, int man_bits, int exp_bits, int bias, int reserved_codes, "
+        "int prng_bits, int round_mode, int saturation_mode, bool preserve_neg_zero) -> Tensor",
+        seeded);
   m.def("binaryK_quant_(Tensor(a!) a, int K, int P, "
         "int bias, int prng_bits, bool is_signed, "
         "int round_mode, int saturation_mode, int subnormals_mode) -> ()", seeded);
@@ -82,6 +85,9 @@ TORCH_LIBRARY(mptorch, m)
   m.def("fixedpoint_quant_(Tensor(a!) a, int wl, int fl, "
         "int prng_bits, bool is_signed, bool symmetric, "
         "int round_mode) -> ()", seeded);
+  m.def("ocp_quant_(Tensor(a!) a, int man_bits, int exp_bits, int bias, int reserved_codes, "
+        "int prng_bits, int round_mode, int saturation_mode, bool preserve_neg_zero) -> ()",
+        seeded);
   m.def("narrow_float64(Tensor a, ScalarType dtype) -> Tensor", plain);
   m.def("_compute_scale(Tensor amax, float target, int margin, float eps, bool pow2, "
         "ScalarType out_dtype) -> Tensor", plain);
@@ -525,6 +531,22 @@ TORCH_LIBRARY(mptorch, m)
   m.def("fixedpoint_quant_scaled(Tensor a, Tensor scale, int block_size, int wl, int fl, "
         "int prng_bits, bool is_signed, bool symmetric, "
         "int round_mode) -> Tensor", seeded);
+  m.def("ocp_quant_scaled(Tensor a, Tensor scale, int block_size, int man_bits, int exp_bits, "
+        "int bias, int reserved_codes, int prng_bits, int round_mode, int saturation_mode, "
+        "bool preserve_neg_zero) -> Tensor", seeded);
+  m.def("binaryK_quant_scaled_1pass(Tensor a, int block_size, float target, int margin, "
+        "float eps, bool pow2, int K, int P, int bias, int prng_bits, bool is_signed, "
+        "int round_mode, int saturation_mode, int subnormals_mode) -> Tensor", seeded);
+  m.def("superfp_quant_scaled_1pass(Tensor a, int block_size, float target, int margin, "
+        "float eps, bool pow2, int man_bits, int exp_bits, int normal_binades, int bias, "
+        "int prng_bits, bool is_signed, int round_mode, int saturation_mode) -> Tensor", seeded);
+  m.def("fixedpoint_quant_scaled_1pass(Tensor a, int block_size, float target, int margin, "
+        "float eps, bool pow2, int wl, int fl, int prng_bits, bool is_signed, bool symmetric, "
+        "int round_mode) -> Tensor", seeded);
+  m.def("ocp_quant_scaled_1pass(Tensor a, int block_size, float target, int margin, "
+        "float eps, bool pow2, int man_bits, int exp_bits, int bias, int reserved_codes, "
+        "int prng_bits, int round_mode, int saturation_mode, bool preserve_neg_zero) -> Tensor",
+        seeded);
   // P3109's BlockProject (common/block_project.h): x's element codes under
   // the scale codes given, shaped as block_pack writes its scales, in
   // block_pack's format arguments; the result is block_pack's data.
@@ -573,6 +595,9 @@ TORCH_LIBRARY(mptorch, m)
   m.def("fixedpoint_pointwise(Tensor a, Tensor? b, float? scalar, int op, int carrier_rounding, "
         "int wl, int fl, int prng_bits, bool is_signed, bool symmetric, "
         "int round_mode) -> Tensor", seeded);
+  m.def("ocp_pointwise(Tensor a, Tensor? b, float? scalar, int op, int carrier_rounding, "
+        "int man_bits, int exp_bits, int bias, int reserved_codes, int prng_bits, "
+        "int round_mode, int saturation_mode, bool preserve_neg_zero) -> Tensor", seeded);
   // The fused table ops (common/pointwise.h's PwlStep): a PWLTable at x in
   // the carrier, `entries` its values at the knots of [lo, hi] in x's
   // carrier, tails 0 (extend), 1 (clamp) or 2 (relu), and `rsqrt` for a
@@ -587,6 +612,9 @@ TORCH_LIBRARY(mptorch, m)
   m.def("fixedpoint_pwl(Tensor x, Tensor entries, float lo, float hi, int tails, bool rsqrt, "
         "int wl, int fl, int prng_bits, bool is_signed, bool symmetric, "
         "int round_mode) -> Tensor", seeded);
+  m.def("ocp_pwl(Tensor x, Tensor entries, float lo, float hi, int tails, bool rsqrt, "
+        "int man_bits, int exp_bits, int bias, int reserved_codes, int prng_bits, "
+        "int round_mode, int saturation_mode, bool preserve_neg_zero) -> Tensor", seeded);
   // The counted GEMMs (common/gemm_counted.h): each *_accumulated op's
   // schema, under every algorithm, NAIVE included, returning the result
   // and an int64 [3, 6] tensor of its casts' numeric events (roles mul,

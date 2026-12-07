@@ -319,7 +319,7 @@ def test_reduction_formats():
         (lambda x: qsum(x.long(), -1, P8), TypeError, "float tensor"),
         (lambda x: qsum(x, 3, P8), IndexError, "out of range"),
         (lambda x: qsum(x, (1, -2), P8), RuntimeError, "more than once"),
-        (lambda x: qsum(x, -1, P8, grad_quant=P8), TypeError, "Quant"),
+        (lambda x: qsum(x, -1, P8, grad_quant="fp8"), TypeError, "Quant"),
         (
             lambda x: qsum(x, -1, P8, grad_quant=Quant(P8, carrier=torch.float64)),
             ValueError,

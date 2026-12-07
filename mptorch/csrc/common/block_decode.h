@@ -561,6 +561,7 @@ namespace mptorch::block
   {
     int32_t elem_family;
     bool elem_signed;
+    bool elem_overflow;
     SubnormalsMode elem_sub;
     int prng_bits;
     BinaryKParamsT<T> elem_bk;
@@ -805,7 +806,8 @@ namespace mptorch::block
   // code; without one, code 0 if the scale is a NaN, and elem_max's code if
   // the format has no scale.
   template <class T>
-  CUDA_HOST_DEVICE_INLINE uint32_t encode_elem(T v, T rounded, const MPTORCH_THREAD BlockFormatParamsT<T> &p)
+  CUDA_HOST_DEVICE_INLINE uint32_t encode_elem(T v, T rounded, const MPTORCH_THREAD BlockFormatParamsT<T> &p,
+                                               bool elem_overflow = false)
   {
     using F = FloatTraits<T>;
     using W = typename F::word_t;
@@ -820,6 +822,15 @@ namespace mptorch::block
                               p.elem_super_codes, p.elem_super_cutoff);
     }
     const W w = block_word(rounded);
+    const bool ovf = (w & F::ABS_MASK) > max_w || (block_word(v) & F::ABS_MASK) == F::INF_BITS;
+    if (elem_overflow && ovf)
+    {
+      const uint32_t sign = (w & F::SIGN_MASK) != 0 ? p.elem_sign_bit : 0u;
+      if (p.elem_inf_code != NO_CODE)
+        return p.elem_inf_code | sign;
+      if (p.elem_nan_code != NO_CODE)
+        return p.elem_nan_code | sign;
+    }
     const W mag = (w & F::ABS_MASK) > max_w ? max_w : (w & F::ABS_MASK);
     const uint32_t code = encode_minifloat(block_float<T>(mag), p.elem_man_bits, p.elem_bias, p.elem_extended,
                                            p.elem_super_codes, p.elem_super_cutoff);
@@ -907,7 +918,7 @@ namespace mptorch::block
     using F = FloatTraits<T>;
     const bool nan = block_isnan(v);
     const T q = nan ? T(0) : block_cast<T, RM>(scaled_elem(v, s, p), is_signed, rbits, c);
-    code = encode_elem(v, q, p);
+    code = encode_elem(v, q, p, c.elem_overflow);
     if (nan)
       return 0u;
     return block_error_units(MPTORCH_BLOCK_SUB(F, decode_value<T>(code, s.code, p), v), amax_exp);
@@ -1054,6 +1065,7 @@ namespace mptorch::block
     BlockCastT<T> c{};
     c.elem_family = at(BlockFmtField::ELEM_FAMILY);
     c.elem_signed = at(BlockFmtField::ELEM_SIGNED) != 0;
+    c.elem_overflow = f[static_cast<int>(BlockFmtField::COUNT)] != 0;
     c.elem_sub = static_cast<SubnormalsMode>(at(BlockFmtField::ELEM_SUBNORMALS));
     c.prng_bits = at(BlockFmtField::ELEM_PRNG_BITS);
     if (c.elem_family == static_cast<int>(BlockFamily::SUPERFP))

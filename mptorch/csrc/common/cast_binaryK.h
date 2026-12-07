@@ -252,15 +252,33 @@ CUDA_HOST_DEVICE_INLINE float cast_binaryK_rne_fast(float origin_float, const MP
     // and overflow selects.
 #if defined(__CUDA_ARCH__)
     {
+        // Compute the 3-op Veltkamp split once across the whole warp (avoiding
+        // duplicate split work when a warp mixes normals and subnormals), then
+        // handle subnormals (< min_num) in 2 ops and overflow/NaN (> max_num)
+        // only when triggered.
         const uint32_t target = reinterpret_cast<const uint32_t &>(origin_float);
         const uint32_t ax_bits = target & F::ABS_MASK;
-        if ((ax_bits - p.min_num) <= (p.max_num - p.min_num))
+        float t = F::rn_mul(p.fast_split_c, origin_float);
+        float y = F::rn_sub(t, F::rn_sub(t, origin_float));
+        if (ax_bits < p.min_num)
         {
-            float t = F::rn_mul(p.fast_split_c, origin_float);
-            return F::rn_sub(t, F::rn_sub(t, origin_float));
+            return F::rn_sub(F::rn_add(origin_float, p.fast_magic), p.fast_magic);
         }
+        if (ax_bits > p.max_num)
+        {
+            float ax = fabsf(origin_float);
+            float xc = copysignf(F::fmin_nonneg(ax, p.fast_clamp_hi), origin_float);
+            float t2 = F::rn_mul(p.fast_split_c, xc);
+            y = F::rn_sub(t2, F::rn_sub(t2, xc));
+            if (fabsf(y) > p.fast_max_finite)
+                y = copysignf(p.fast_ovf, origin_float);
+            const uint32_t inf_bits = F::INF_BITS;
+            if (!(ax <= reinterpret_cast<const MPTORCH_THREAD float &>(inf_bits)))
+                y = origin_float;
+        }
+        return y;
     }
-#endif
+#else
     float ax = fabsf(origin_float);
     // Clamp before rounding, so that the Veltkamp product cannot overflow;
     // anything at or above the clamp is out of the format's range anyway.
@@ -285,6 +303,7 @@ CUDA_HOST_DEVICE_INLINE float cast_binaryK_rne_fast(float origin_float, const MP
     // for a -0.0 input too.
     const uint32_t inf_bits = F::INF_BITS;
     return (ax <= reinterpret_cast<const MPTORCH_THREAD float &>(inf_bits)) ? y : origin_float;
+#endif
 }
 #endif
 

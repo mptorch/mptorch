@@ -9,15 +9,25 @@ any ``*_quant`` slot.
 """
 
 import math
+import warnings
 from collections.abc import Callable
 from dataclasses import KW_ONLY, dataclass, field
 
 import torch
 
-from mptorch.number import BinaryK, BlockFormat, FixedPoint, Number, RoundMode, SuperFP
-from mptorch.number.base import _report_per_call
+from mptorch.number import (
+    BinaryK,
+    BlockFormat,
+    FixedPoint,
+    Number,
+    OCPFloat,
+    RoundMode,
+    SaturationMode,
+    SuperFP,
+)
+from mptorch.number.base import _library_frames, _report_per_call
 
-from .mac import Quant
+from .mac import Quant, _apply_prng_bits
 from .ops._checks import _call_carrier, _checked_carrier, _narrowed
 from .ops._spec import _QuantSpec
 from .ops.block import _amax
@@ -107,6 +117,9 @@ class ScaledQuant:
             inputs. Defaults to ``None`` (the input's default carrier).
         eps: Lower floor on ``max|x|`` when computing the scale, bounding the
             scale of near-zero tensors. Defaults to ``1e-30``.
+        prng_bits: Optional override for ``fmt.prng_bits``, as in :class:`Quant`
+            (e.g., ``ScaledQuant(e4m3, RoundMode.SR, prng_bits=8)``). Defaults
+            to ``None``.
 
     Raises:
         TypeError: If ``fmt`` is not a ``BinaryK``, ``SuperFP``, or
@@ -139,6 +152,7 @@ class ScaledQuant:
     pow2: bool = False
     carrier: torch.dtype | None = None
     eps: float = 1e-30
+    prng_bits: int | None = field(default=None, repr=False, compare=False)
     _quant: Quant = field(init=False, repr=False, compare=False)
     _fused: tuple[Callable[..., torch.Tensor], _QuantSpec] = field(
         init=False, repr=False, compare=False
@@ -148,14 +162,17 @@ class ScaledQuant:
         fmt = self.fmt
         if isinstance(fmt, BlockFormat):
             raise TypeError(
-                "ScaledQuant takes a BinaryK, SuperFP or FixedPoint format, and a block format "
-                "scales each of its blocks itself: use Quant(fmt) or BlockQuant(fmt)"
+                "ScaledQuant takes a BinaryK, SuperFP, FixedPoint or OCPFloat format, and a block "
+                "format scales each of its blocks itself: use Quant(fmt) or BlockQuant(fmt)"
             )
-        if not isinstance(fmt, BinaryK | SuperFP | FixedPoint):
+        if not isinstance(fmt, BinaryK | SuperFP | FixedPoint | OCPFloat):
             raise TypeError(
-                "ScaledQuant takes a BinaryK, SuperFP or FixedPoint format, "
+                "ScaledQuant takes a BinaryK, SuperFP, FixedPoint or OCPFloat format, "
                 f"got {type(fmt).__name__}"
             )
+        fmt = _apply_prng_bits(fmt, self.prng_bits)
+        assert isinstance(fmt, BinaryK | SuperFP | FixedPoint | OCPFloat)
+        object.__setattr__(self, "fmt", fmt)
         target = self.target
         if target is None:
             target = fmt.max_value if isinstance(fmt, FixedPoint) else fmt.max_finite
@@ -181,6 +198,29 @@ class ScaledQuant:
                 f"block_size belongs to granularity='block', and this one is {self.granularity!r}"
             )
         _checked_carrier(self.carrier)
+        if (
+            isinstance(fmt, BinaryK | SuperFP | OCPFloat)
+            and fmt.saturation is SaturationMode.SAT_NONE
+            and self.margin == 0
+            and target >= fmt.max_finite
+            and self.rounding
+            in (
+                RoundMode.RU,
+                RoundMode.RD,
+                RoundMode.RO,
+                RoundMode.SR,
+                RoundMode.SR_B,
+                RoundMode.SR_C,
+            )
+        ):
+            warnings.warn(
+                f"ScaledQuant with SaturationMode.SAT_NONE, margin=0, and "
+                f"RoundMode.{self.rounding.name} can push the scaled peak past "
+                f"max_finite ({fmt.max_finite:g}) to infinity (or NaN in Domain.FINITE); "
+                "use SaturationMode.SAT_FINITE or margin >= 1 to prevent peak overflow",
+                UserWarning,
+                skip_file_prefixes=(*_library_frames(), "<string>"),
+            )
         # The tensor the format rounds is already in the carrier, so the inner
         # quantizer names none, and it rounds that tensor in place.
         object.__setattr__(self, "_quant", Quant(fmt, self.rounding, inplace=True))
@@ -282,11 +322,35 @@ class ScaledQuant:
         else:
             rows = src.reshape(-1, src.shape[-1])
             if self.granularity == "row":
-                scale = self._scale(_maxabs(rows), carrier)
                 block_size = 0
+                if src.is_cuda and rows.shape[1] <= (2048 if wide else 4096):
+                    assert self.target is not None
+                    out = _FUSED_1PASS[spec.name](
+                        rows,
+                        0,
+                        self.target,
+                        self.margin,
+                        self.eps,
+                        self.pow2,
+                        *spec.args,
+                    ).view(x.shape)
+                    return _narrowed(out, x.dtype) if widen else out
+                scale = self._scale(_maxabs(rows), carrier)
             else:
                 block_size = self.block_size
                 assert block_size is not None  # checked by __post_init__
+                if src.is_cuda and block_size <= 256:
+                    assert self.target is not None
+                    out = _FUSED_1PASS[spec.name](
+                        rows,
+                        block_size,
+                        self.target,
+                        self.margin,
+                        self.eps,
+                        self.pow2,
+                        *spec.args,
+                    ).view(x.shape)
+                    return _narrowed(out, x.dtype) if widen else out
                 scale = self._scale(_block_maxabs(rows, block_size), carrier)
         out = op(rows, scale, block_size, *spec.args).view(x.shape)
         return _narrowed(out, x.dtype) if widen else out
@@ -345,6 +409,13 @@ _FUSED: dict[str, Callable[..., torch.Tensor]] = {
     "binaryK_quantize": torch.ops.mptorch.binaryK_quant_scaled.default,
     "superfp_quantize": torch.ops.mptorch.superfp_quant_scaled.default,
     "fixedpoint_quantize": torch.ops.mptorch.fixedpoint_quant_scaled.default,
+    "ocp_quantize": torch.ops.mptorch.ocp_quant_scaled.default,
+}
+_FUSED_1PASS: dict[str, Callable[..., torch.Tensor]] = {
+    "binaryK_quantize": torch.ops.mptorch.binaryK_quant_scaled_1pass.default,
+    "superfp_quantize": torch.ops.mptorch.superfp_quant_scaled_1pass.default,
+    "fixedpoint_quantize": torch.ops.mptorch.fixedpoint_quant_scaled_1pass.default,
+    "ocp_quantize": torch.ops.mptorch.ocp_quant_scaled_1pass.default,
 }
 _FUSED_DEVICES = frozenset(("cpu", "cuda", "mps"))
 

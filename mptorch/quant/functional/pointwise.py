@@ -45,7 +45,7 @@ from typing import Any
 
 import torch
 
-from mptorch.number import BinaryK, FixedPoint, Number, RoundMode, SuperFP
+from mptorch.number import BinaryK, FixedPoint, Number, OCPFloat, RoundMode, SuperFP
 from mptorch.number.base import _report_per_call
 
 from .._labels import _quant_label
@@ -73,7 +73,33 @@ _RNE, _RO = RoundMode.RNE, RoundMode.RO
 # The default of the `uniform` constructors' gradient arguments: the forward's.
 _SAME: Any = object()
 
-Slot = Callable[[torch.Tensor], torch.Tensor] | None
+Slot = Callable[[torch.Tensor], torch.Tensor] | Number | None
+
+# Plain-dict cache for bare ``Number`` formats passed directly to pointwise,
+# PWL, and reduction functional ops (avoiding ``lru_cache``, which triggers a
+# Dynamo trace notice, while keeping repeated calls as fast as passing a
+# pre-built ``Quant``).
+_QUANT_CACHE: dict[Number, Quant] = {}
+
+
+def _cached_quant(fmt: Number) -> Quant:
+    q = _QUANT_CACHE.get(fmt)
+    if q is None:
+        q = Quant(fmt)
+        if len(_QUANT_CACHE) >= 256:
+            _QUANT_CACHE.clear()
+        _QUANT_CACHE[fmt] = q
+    return q
+
+
+def _resolve_slot(q: Any, carrier: torch.dtype | None, name: str) -> Any:
+    """Resolve and check one slot of a functional call: ``None``, a bare
+    ``Number`` (cached as ``Quant(fmt)``), a ``Quant`` with compatible
+    ``carrier``, or a callable."""
+    if isinstance(q, Number):
+        q = _cached_quant(q)
+    _checked_slot(q, carrier, name)
+    return q
 
 
 # --- the formats ---------------------------------------------------------------
@@ -108,7 +134,9 @@ def _checked_slot(q: Any, carrier: torch.dtype | None, name: str) -> None:
             "format in a PointwiseFormats, which turns it into one when it is built"
         )
     if not callable(q):
-        raise TypeError(f"{name} takes a Quant, a callable or None, got {type(q).__name__}")
+        raise TypeError(
+            f"{name} takes a Quant, a format, a callable or None, got {type(q).__name__}"
+        )
 
 
 def _label(q: Any) -> str:
@@ -248,6 +276,8 @@ def _precision(fmt: Any) -> int | None:
     """The precision of a format whose rounding boundaries the round-to-odd
     step's bounds can be checked against, or ``None``."""
     if isinstance(fmt, BinaryK):
+        return fmt.P
+    if isinstance(fmt, OCPFloat):
         return fmt.P
     if isinstance(fmt, SuperFP):
         return fmt.man_bits + 1
@@ -431,6 +461,7 @@ _FUSED: dict[str, Callable[..., torch.Tensor]] = {
     "binaryK_quantize": torch.ops.mptorch.binaryK_pointwise.default,
     "superfp_quantize": torch.ops.mptorch.superfp_pointwise.default,
     "fixedpoint_quantize": torch.ops.mptorch.fixedpoint_pointwise.default,
+    "ocp_quantize": torch.ops.mptorch.ocp_pointwise.default,
 }
 _FUSED_DEVICES = frozenset(("cpu", "cuda", "mps"))
 # The op codes: the tensor first, and, for a number first, the op with its
@@ -669,6 +700,8 @@ def _binary(op: str, a, b, quant, grad_quant, carrier, carrier_rounding) -> torc
     # as for the Functions
     with torch._C.DisableTorchFunction():
         ref = _checked_operands(op, a, b)
+        quant = _resolve_slot(quant, carrier, "quant")
+        grad_quant = _resolve_slot(grad_quant, carrier, "grad_quant")
         fused = _fused_op(quant, a, b) is not None
         odd = _checked_call(op, quant, grad_quant, carrier, carrier_rounding, ref.dtype, fused)
         if quant is None and grad_quant is None:
@@ -679,11 +712,13 @@ def _binary(op: str, a, b, quant, grad_quant, carrier, carrier_rounding) -> torc
 _SLOTS_DOC = """
     Args:
         quant: Rounds the forward-pass result. Accepts a
-            :class:`~mptorch.quant.Quant` (with its own ``carrier`` unset), another
+            :class:`~mptorch.quant.Quant` (with its own ``carrier`` unset), a
+            :class:`~mptorch.Number` (cached as ``Quant(fmt)``), another
             callable, or ``None``. Default: ``None``.
         grad_quant: Rounds the gradient of each tensor operand, computed in the
             carrier with PyTorch's formula. Accepts a :class:`~mptorch.quant.Quant`,
-            another callable, or ``None``. Default: ``None``.
+            a :class:`~mptorch.Number`, another callable, or ``None``.
+            Default: ``None``.
         carrier: Carrier dtype for computation and rounding. ``None`` uses binary32
             for float32, float16, and bfloat16 tensors (widened first) or binary64
             for float64 tensors. ``torch.float64`` forces binary64 for all dtypes,
@@ -695,8 +730,8 @@ _SLOTS_DOC = """
             elsewhere). Default: ``RoundMode.RNE``.
 
     Raises:
-        TypeError: For operands of two dtypes or of no float dtype, or a bare format
-            in a slot (pass ``Quant(fmt)``).
+        TypeError: For operands of two dtypes or of no float dtype, or a non-callable
+            slot value.
         ValueError: For a slot ``Quant`` with a conflicting carrier, or a format
             outside the round-to-odd bounds.
 """
@@ -922,6 +957,8 @@ def _unary(op: str, x, exponent, quant, grad_quant, carrier, carrier_rounding) -
             isinstance(exponent, bool) or not isinstance(exponent, int | float)
         ):
             raise TypeError(f"qpow's exponent is a Python number, got {type(exponent).__name__}")
+        quant = _resolve_slot(quant, carrier, "quant")
+        grad_quant = _resolve_slot(grad_quant, carrier, "grad_quant")
         fused = op == "sqrt" and _fused_op(quant, x) is not None
         odd = _checked_call(op, quant, grad_quant, carrier, carrier_rounding, x.dtype, fused)
         if quant is None and grad_quant is None:

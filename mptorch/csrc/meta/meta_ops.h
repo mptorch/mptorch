@@ -29,6 +29,12 @@ Tensor fixedpoint_quantize_meta(Tensor a, int64_t wl, int64_t fl, int64_t prng_b
                                 bool is_signed, bool symmetric, int64_t round_mode);
 void fixedpoint_quantize_meta_(Tensor &a, int64_t wl, int64_t fl, int64_t prng_bits,
                                bool is_signed, bool symmetric, int64_t round_mode);
+Tensor ocp_quantize_meta(Tensor a, int64_t man_bits, int64_t exp_bits, int64_t bias,
+                         int64_t reserved_codes, int64_t prng_bits, int64_t round_mode,
+                         int64_t saturation_mode, bool preserve_neg_zero);
+void ocp_quantize_meta_(Tensor &a, int64_t man_bits, int64_t exp_bits, int64_t bias,
+                        int64_t reserved_codes, int64_t prng_bits, int64_t round_mode,
+                        int64_t saturation_mode, bool preserve_neg_zero);
 Tensor narrow_float64_meta(Tensor a, c10::ScalarType dtype);
 Tensor compute_scale_meta(Tensor amax, double target, int64_t margin, double eps, bool pow2,
                           c10::ScalarType out_dtype);
@@ -518,6 +524,11 @@ Tensor superfp_binaryK_matmul_accumulated_odd_meta(Tensor a, Tensor b, bool tran
 Tensor binaryK_quantize_scaled_meta(Tensor a, Tensor scale, int64_t block_size, int64_t K, int64_t P, int64_t bias, int64_t prng_bits, bool is_signed, int64_t round_mode, int64_t saturation_mode, int64_t subnormals_mode);
 Tensor superfp_quantize_scaled_meta(Tensor a, Tensor scale, int64_t block_size, int64_t man_bits, int64_t exp_bits, int64_t normal_binades, int64_t bias, int64_t prng_bits, bool is_signed, int64_t round_mode, int64_t saturation_mode);
 Tensor fixedpoint_quantize_scaled_meta(Tensor a, Tensor scale, int64_t block_size, int64_t wl, int64_t fl, int64_t prng_bits, bool is_signed, bool symmetric, int64_t round_mode);
+Tensor ocp_quantize_scaled_meta(Tensor a, Tensor scale, int64_t block_size, int64_t man_bits, int64_t exp_bits, int64_t bias, int64_t reserved_codes, int64_t prng_bits, int64_t round_mode, int64_t saturation_mode, bool preserve_neg_zero);
+Tensor binaryK_quantize_scaled_1pass_meta(Tensor a, int64_t block_size, double target, int64_t margin, double eps, bool pow2, int64_t K, int64_t P, int64_t bias, int64_t prng_bits, bool is_signed, int64_t round_mode, int64_t saturation_mode, int64_t subnormals_mode);
+Tensor superfp_quantize_scaled_1pass_meta(Tensor a, int64_t block_size, double target, int64_t margin, double eps, bool pow2, int64_t man_bits, int64_t exp_bits, int64_t normal_binades, int64_t bias, int64_t prng_bits, bool is_signed, int64_t round_mode, int64_t saturation_mode);
+Tensor fixedpoint_quantize_scaled_1pass_meta(Tensor a, int64_t block_size, double target, int64_t margin, double eps, bool pow2, int64_t wl, int64_t fl, int64_t prng_bits, bool is_signed, bool symmetric, int64_t round_mode);
+Tensor ocp_quantize_scaled_1pass_meta(Tensor a, int64_t block_size, double target, int64_t margin, double eps, bool pow2, int64_t man_bits, int64_t exp_bits, int64_t bias, int64_t reserved_codes, int64_t prng_bits, int64_t round_mode, int64_t saturation_mode, bool preserve_neg_zero);
 
 // Defined in block_project_meta.cpp: P3109's BlockProject (common/block_project.h).
 Tensor block_project_meta(Tensor x, Tensor scales, c10::IntArrayRef fmt, double elem_max, double scale_max, double tensor_scale, int64_t round_mode);
@@ -538,6 +549,8 @@ Tensor fixedpoint_pointwise_meta(Tensor a, std::optional<Tensor> b, std::optiona
 Tensor binaryK_pwl_meta(Tensor x, Tensor entries, double lo, double hi, int64_t tails, bool rsqrt, int64_t K, int64_t P, int64_t bias, int64_t prng_bits, bool is_signed, int64_t round_mode, int64_t saturation_mode, int64_t subnormals_mode);
 Tensor superfp_pwl_meta(Tensor x, Tensor entries, double lo, double hi, int64_t tails, bool rsqrt, int64_t man_bits, int64_t exp_bits, int64_t normal_binades, int64_t bias, int64_t prng_bits, bool is_signed, int64_t round_mode, int64_t saturation_mode);
 Tensor fixedpoint_pwl_meta(Tensor x, Tensor entries, double lo, double hi, int64_t tails, bool rsqrt, int64_t wl, int64_t fl, int64_t prng_bits, bool is_signed, bool symmetric, int64_t round_mode);
+Tensor ocp_pointwise_meta(Tensor a, std::optional<Tensor> b, std::optional<double> scalar, int64_t op, int64_t carrier_rounding, int64_t man_bits, int64_t exp_bits, int64_t bias, int64_t reserved_codes, int64_t prng_bits, int64_t round_mode, int64_t saturation_mode, bool preserve_neg_zero);
+Tensor ocp_pwl_meta(Tensor x, Tensor entries, double lo, double hi, int64_t tails, bool rsqrt, int64_t man_bits, int64_t exp_bits, int64_t bias, int64_t reserved_codes, int64_t prng_bits, int64_t round_mode, int64_t saturation_mode, bool preserve_neg_zero);
 
 // Defined in custom_matmul_counted_entry.cpp: the counted GEMM ops (common/gemm_counted.h).
 std::tuple<Tensor, Tensor> binaryK_matmul_counted_meta(Tensor a, Tensor b, bool trans_a, bool trans_b, int64_t mul_K, int64_t mul_P, int64_t mul_bias, bool mul_is_signed, bool accumulate_quant, int64_t acc_K, int64_t acc_P, int64_t acc_bias, bool acc_is_signed, int64_t accumulate_algorithm, int64_t round_mode, int64_t mul_saturation_mode, int64_t mul_subnormals_mode, int64_t acc_saturation_mode, int64_t acc_subnormals_mode, int64_t mul_prng_bits, int64_t acc_prng_bits, int64_t block_size, bool outer_quant, int64_t outer_K, int64_t outer_P, int64_t outer_bias, bool outer_is_signed, int64_t outer_saturation_mode, int64_t outer_subnormals_mode, int64_t outer_prng_bits);

@@ -68,4 +68,22 @@ namespace mptorch_mps
            ", " + (is_signed ? "true" : "false") + ", " + (symmetric ? "true" : "false") +
            ");\n}\n";
   }
+
+  inline std::string ocp_format_lines(int64_t man_bits, int64_t exp_bits, int64_t bias,
+                                      int64_t reserved_codes, int64_t saturation_mode,
+                                      bool preserve_neg_zero)
+  {
+    return "#define MPT_FORMATS 3\n#define MPT_SUBNORMALS SubnormalsMode::SUBNORMALS\n"
+           "#define MPT_PRESERVE_NEG_ZERO " +
+           std::string(preserve_neg_zero ? "true" : "false") +
+           "\ninline BinaryKParams mpt_params()\n{\n    return make_ocp_params<float>(" +
+           std::to_string(static_cast<int>(man_bits)) + ", " +
+           std::to_string(static_cast<int>(exp_bits)) + ", " +
+           std::to_string(static_cast<int>(bias)) + ", " +
+           std::to_string(static_cast<int>(reserved_codes)) + ", SaturationMode(" +
+           std::to_string(static_cast<int>(saturation_of(static_cast<int>(saturation_mode)))) +
+           "), Domain(" +
+           std::to_string(static_cast<int>(domain_of(static_cast<int>(saturation_mode)))) +
+           "));\n}\n";
+  }
 } // namespace mptorch_mps

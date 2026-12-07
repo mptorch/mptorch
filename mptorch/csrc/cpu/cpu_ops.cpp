@@ -19,6 +19,8 @@ TORCH_LIBRARY_IMPL(mptorch, CPU, m)
   m.impl("superfp_quant_", TORCH_FN(superfp_quantize_cpu_));
   m.impl("fixedpoint_quant", TORCH_FN(fixedpoint_quantize_cpu));
   m.impl("fixedpoint_quant_", TORCH_FN(fixedpoint_quantize_cpu_));
+  m.impl("ocp_quant", TORCH_FN(ocp_quantize_cpu));
+  m.impl("ocp_quant_", TORCH_FN(ocp_quantize_cpu_));
   m.impl("narrow_float64", TORCH_FN(narrow_float64_cpu));
   m.impl("_compute_scale", TORCH_FN(compute_scale_cpu));
   m.impl("custom_matmul_binaryK", TORCH_FN(binaryK_matmul_cpu));
@@ -83,6 +85,11 @@ TORCH_LIBRARY_IMPL(mptorch, CPU, m)
   m.impl("binaryK_quant_scaled", TORCH_FN(binaryK_quantize_scaled_cpu));
   m.impl("superfp_quant_scaled", TORCH_FN(superfp_quantize_scaled_cpu));
   m.impl("fixedpoint_quant_scaled", TORCH_FN(fixedpoint_quantize_scaled_cpu));
+  m.impl("ocp_quant_scaled", TORCH_FN(ocp_quantize_scaled_cpu));
+  m.impl("binaryK_quant_scaled_1pass", TORCH_FN(binaryK_quantize_scaled_1pass_cpu));
+  m.impl("superfp_quant_scaled_1pass", TORCH_FN(superfp_quantize_scaled_1pass_cpu));
+  m.impl("fixedpoint_quant_scaled_1pass", TORCH_FN(fixedpoint_quantize_scaled_1pass_cpu));
+  m.impl("ocp_quant_scaled_1pass", TORCH_FN(ocp_quantize_scaled_1pass_cpu));
   m.impl("block_project", TORCH_FN(block_project_cpu));
   m.impl("custom_matmul_fixedpoint", TORCH_FN(fixedpoint_matmul_cpu));
   m.impl("custom_matmul_fixedpoint_fma", TORCH_FN(fixedpoint_matmul_fma_cpu));
@@ -91,9 +98,11 @@ TORCH_LIBRARY_IMPL(mptorch, CPU, m)
   m.impl("binaryK_pointwise", TORCH_FN(binaryK_pointwise_cpu));
   m.impl("superfp_pointwise", TORCH_FN(superfp_pointwise_cpu));
   m.impl("fixedpoint_pointwise", TORCH_FN(fixedpoint_pointwise_cpu));
+  m.impl("ocp_pointwise", TORCH_FN(ocp_pointwise_cpu));
   m.impl("binaryK_pwl", TORCH_FN(binaryK_pwl_cpu));
   m.impl("superfp_pwl", TORCH_FN(superfp_pwl_cpu));
   m.impl("fixedpoint_pwl", TORCH_FN(fixedpoint_pwl_cpu));
+  m.impl("ocp_pwl", TORCH_FN(ocp_pwl_cpu));
   m.impl("custom_matmul_binaryK_counted", TORCH_FN(binaryK_matmul_counted_cpu));
   m.impl("custom_matmul_superfp_counted", TORCH_FN(superfp_matmul_counted_cpu));
   m.impl("custom_matmul_binaryK_fma_counted", TORCH_FN(binaryK_matmul_fma_counted_cpu));

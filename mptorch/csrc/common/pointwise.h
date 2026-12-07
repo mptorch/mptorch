@@ -46,6 +46,7 @@
 #include "carrier_odd_div_sqrt.h"
 #include "cast_binaryK.h"
 #include "cast_fixedpoint.h"
+#include "cast_ocp.h"
 #include "cast_superfp.h"
 #include "gemm_gather.h"
 #include "modes.h"
@@ -547,6 +548,55 @@ namespace mptorch::pointwise
     r.p = make_fixedpoint_params<T>(wl, fl, is_signed, symmetric);
     r.spec = spec;
     r.is_signed = is_signed;
+    return r;
+  }
+
+  template <class T, RoundMode RM>
+  struct OcpRound
+  {
+    using word_t = typename FloatTraits<T>::word_t;
+    BinaryKParamsT<T> p;
+    StochasticT<T> st;
+    bool preserve_neg_zero;
+    bool is_signed = true;
+
+    CUDA_HOST_DEVICE_INLINE T operator()(T x, bool /*sg*/) const
+    {
+      T y;
+      if constexpr (RM == RoundMode::RNE)
+        y = cast_binaryK_nearest_even(x, true, SubnormalsMode::SUBNORMALS, p);
+      else if constexpr (RM == RoundMode::RNA)
+        y = cast_binaryK_nearest_away(x, true, SubnormalsMode::SUBNORMALS, p);
+      else if constexpr (RM == RoundMode::RU)
+        y = cast_binaryK_up(x, true, SubnormalsMode::SUBNORMALS, p);
+      else if constexpr (RM == RoundMode::RD)
+        y = cast_binaryK_down(x, true, SubnormalsMode::SUBNORMALS, p);
+      else if constexpr (RM == RoundMode::RZ)
+        y = cast_binaryK_zero(x, true, SubnormalsMode::SUBNORMALS, p);
+      else
+        y = cast_binaryK_odd(x, true, SubnormalsMode::SUBNORMALS, p);
+      return ocp_preserve_sign(y, x, preserve_neg_zero);
+    }
+    CUDA_HOST_DEVICE_INLINE T operator()(T x, word_t rv, bool /*sg*/) const
+    {
+      return ocp_preserve_sign(
+          cast_binaryK_stochastic(x, rv, st, true, SubnormalsMode::SUBNORMALS, p),
+          x, preserve_neg_zero);
+    }
+  };
+
+  template <class T, RoundMode RM>
+  CUDA_HOST_DEVICE_INLINE OcpRound<T, RM> make_ocp_round(int man_bits, int exp_bits, int bias,
+                                                         int reserved_codes, int spec,
+                                                         SaturationMode saturation_mode,
+                                                         Domain domain, bool preserve_neg_zero)
+  {
+    OcpRound<T, RM> r{};
+    r.p = make_ocp_params<T>(man_bits, exp_bits, bias, reserved_codes, saturation_mode, domain);
+    if constexpr (RM == RoundMode::SR)
+      r.st = make_stochastic_binaryK<T>(r.p, SubnormalsMode::SUBNORMALS, true, spec);
+    r.preserve_neg_zero = preserve_neg_zero;
+    r.is_signed = true;
     return r;
   }
 } // namespace mptorch::pointwise

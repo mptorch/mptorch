@@ -10,9 +10,11 @@ container (``CustomArithLinear``, ``CustomArithConvNd``, or
 """
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from torch import nn
+
+from mptorch.number import Number
 
 if TYPE_CHECKING:
     from ..functional.rotation import Hadamard
@@ -260,3 +262,62 @@ class QMatmulFormats(nn.Module):
         self.recompute_a = recompute_a
         self.recompute_b = recompute_b
         self.compact_saved = compact_saved
+
+
+def _is_format_object(value: object) -> bool:
+    """Whether ``value`` is an MPTorch format, MAC, or ``*Formats`` container."""
+    if value is None or isinstance(value, bool | int | float | str | bytes):
+        return False
+    if isinstance(value, QAffineFormats | QMatmulFormats | Number):
+        return True
+    cls = type(value)
+    if not cls.__module__.startswith("mptorch."):
+        return False
+    return cls.__name__.endswith("Formats") or cls.__name__ in (
+        "SplitMac",
+        "FusedMac",
+        "BlockMac",
+        "Quant",
+        "ScaledQuant",
+        "BlockQuant",
+        "Palette",
+    )
+
+
+def _reject_positional_formats(cls_name: str, values: tuple[tuple[str, object], ...]) -> None:
+    """Raise a clear ``TypeError`` if a format object was passed positionally
+    into a PyTorch constructor parameter (such as ``bias`` or ``inplace``)."""
+    for param_name, val in values:
+        if _is_format_object(val):
+            raise TypeError(
+                f"{cls_name} received {type(val).__name__} positionally for {param_name!r}; "
+                "pass formats=... by keyword"
+            )
+
+
+def _reject_positional_formats_args(cls_name: str, args: tuple[object, ...]) -> None:
+    """Raise a clear ``TypeError`` if any positional argument forwarded via
+    ``*args`` is an MPTorch format object."""
+    for i, val in enumerate(args):
+        if _is_format_object(val):
+            raise TypeError(
+                f"{cls_name} received {type(val).__name__} as positional argument {i}; "
+                "pass formats=... by keyword"
+            )
+
+
+def _resolve_affine_formats(formats: Any, kind: str) -> QAffineFormats:
+    """Resolve ``formats`` for ``QLinear`` (``kind='affine'``) or ``QConv*d``
+    (``kind='conv'``): ``None`` gives an empty container, ``QAffineFormats`` is
+    kept as-is, and ``GemmFormats`` is converted into a fresh container."""
+    if formats is None:
+        return QAffineFormats()
+    if isinstance(formats, QAffineFormats):
+        return formats
+    from ..instrument.recipe import GemmFormats
+
+    if isinstance(formats, GemmFormats):
+        return formats.affine() if kind == "affine" else formats.conv()
+    raise TypeError(
+        f"formats must be QAffineFormats, GemmFormats, or None, got {type(formats).__name__}"
+    )

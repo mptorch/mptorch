@@ -14,13 +14,13 @@ Saying which arithmetic
 Four frozen, hashable dataclasses describe dot-product arithmetic. Construct
 them once and reuse them so MPTorch can cache the resolved kernel calls:
 
-:class:`~mptorch.quant.SplitMac` ``(mul, acc=None, *, rounding=RNE, accumulate_algorithm=NAIVE, carrier=None, block_size=None, outer=None, carrier_rounding=RNE, overflow=SATURATE)``
-   Rounds each product to ``mul`` and each partial sum to ``acc``. Each slot
-   accepts a single format or a :class:`~mptorch.quant.Palette`. Setting
-   ``acc=None`` leaves sums unrounded in the carrier. ``mul`` and ``acc`` may
-   mix ``BinaryK`` and ``SuperFP`` (one format per slot), or both hold
-   ``FixedPoint`` formats for exact-sum fixed-point GEMMs (:doc:`arithmetic`,
-   "Fixed-point macs").
+:class:`~mptorch.quant.SplitMac` ``(mul, acc, *, rounding=RNE, accumulate_algorithm=NAIVE, carrier=None, block_size=None, outer=None, carrier_rounding=RNE, overflow=SATURATE)``
+   Rounds each product to ``mul`` and each partial sum to ``acc``. Both
+   arguments are required; pass ``acc=None`` explicitly to leave sums unrounded
+   in the carrier. Each slot accepts a single format or a
+   :class:`~mptorch.quant.Palette`. ``mul`` and ``acc`` may mix ``BinaryK`` and
+   ``SuperFP`` (one format per slot), or both hold ``FixedPoint`` formats for
+   exact-sum fixed-point GEMMs (:doc:`arithmetic`, "Fixed-point macs").
 
 :class:`~mptorch.quant.FusedMac` ``(fma, *, rounding=RNE, accumulate_algorithm=NAIVE, carrier=None, block_size=None, outer=None, carrier_rounding=RNE, overflow=SATURATE)``
    Rounds each fused multiply-add to ``fma`` (a format, a palette, or ``None``
@@ -59,7 +59,8 @@ qmatmul, qmm and qbmm
 ---------------------
 
 :func:`~mptorch.quant.qmatmul` is a differentiable drop-in replacement for
-``torch.matmul``. Its ``formats`` argument accepts five levels of specificity:
+``torch.matmul``. Its ``formats`` argument accepts formats at increasing levels
+of specificity:
 
 - ``None``: plain ``torch.matmul`` (useful as a reference baseline);
 - a bare :class:`~mptorch.BinaryK`, :class:`~mptorch.SuperFP`, or
@@ -67,8 +68,9 @@ qmatmul, qmm and qbmm
 - a :class:`~mptorch.quant.SplitMac` or :class:`~mptorch.quant.FusedMac`;
 - a :class:`~mptorch.quant.BlockMac` (or bare :class:`~mptorch.BlockFormat`):
   packs both operands and runs the block product (`Block products`_);
-- a :class:`~mptorch.quant.QMatmulFormats`: independent operand/gradient
-  quantizers and per-pass arithmetic.
+- a :class:`~mptorch.quant.GemmFormats` (automatically converted via
+  ``.matmul()``) or :class:`~mptorch.quant.QMatmulFormats`: independent
+  operand/gradient quantizers and per-pass arithmetic.
 
 ``qmatmul`` supports every operand shape ``torch.matmul`` accepts—1D vectors,
 2D matrices, batched matrices, and broadcast leading dimensions—and avoids
@@ -133,8 +135,9 @@ keeps for backward").
 :func:`~mptorch.quant.matmul_formats` constructs a ``QMatmulFormats`` with all
 three math hooks populated from a ``SplitMac`` or ``FusedMac``; assign operand
 and gradient quantizers afterward. :class:`~mptorch.quant.QMatmul` wraps a
-``QMatmulFormats`` as an ``nn.Module`` so stateful quantizers register in the
-parent model's ``state_dict``—for example, in an attention head:
+``QMatmulFormats`` (or a ``GemmFormats``, converted via ``.matmul()``) as an
+``nn.Module`` so stateful quantizers register in the parent model's
+``state_dict``—for example, in an attention head:
 
 .. literalinclude:: ../../snippets/qmatmul_module.py
    :language: python

@@ -35,15 +35,16 @@ import torch
 from mptorch.number import BlockFormat, Number
 
 from ..factories.matmul import block_matmul_formats, matmul_formats
-from ..mac import BlockMac, FusedMac, Mac, SplitMac
+from ..mac import BlockMac, FusedMac, SplitMac
 from ..modules.format import QMatmulFormats
+from ..modules.linear import _NoGradCtx
 from ..modules.matmul import CustomArithMatmul
 
 __all__ = ["qmm", "qbmm", "qmatmul", "as_matmul_formats"]
 
 
 @lru_cache(maxsize=128)
-def _formats_for(spelling: Number | Mac | BlockMac, prec_idx: Any = None) -> QMatmulFormats:
+def _formats_for(spelling: Any, prec_idx: Any = None) -> QMatmulFormats:
     """Return the ``QMatmulFormats`` for a format object and ``prec_idx``, built once.
 
     Cached for the same reason ``spec_for_mac`` is: a call such as
@@ -65,8 +66,9 @@ def _formats_for(spelling: Number | Mac | BlockMac, prec_idx: Any = None) -> QMa
         if prec_idx is not None:
             raise ValueError("prec_idx selects a palette entry, and a block format has none")
         return block_matmul_formats(spelling)
-    assert isinstance(spelling, SplitMac | FusedMac)
-    return matmul_formats(spelling, prec_idx=prec_idx)
+    if isinstance(spelling, SplitMac | FusedMac):
+        return matmul_formats(spelling, prec_idx=prec_idx)
+    return spelling.matmul()
 
 
 def as_matmul_formats(formats: Any, prec_idx: torch.Tensor | None = None) -> QMatmulFormats:
@@ -106,10 +108,20 @@ def as_matmul_formats(formats: Any, prec_idx: torch.Tensor | None = None) -> QMa
                 "factory that built it (mptorch.quant.matmul_formats) rather than to the call"
             )
         return formats
+    from ..instrument.recipe import GemmFormats
+
+    if isinstance(formats, GemmFormats):
+        if prec_idx is not None:
+            raise ValueError(
+                "GemmFormats builds its own matmul container: pass prec_idx via "
+                "set_palette_maps_ on a QMatmul(formats) module, or pass SplitMac/FusedMac "
+                "directly with prec_idx"
+            )
+        return _formats_for(formats, None)
     if not isinstance(formats, Number | SplitMac | FusedMac | BlockMac):
         raise TypeError(
-            "formats must be None, a Number, a SplitMac/FusedMac/BlockMac or a QMatmulFormats, "
-            f"got {type(formats).__name__}"
+            "formats must be None, a Number, a SplitMac/FusedMac/BlockMac, a GemmFormats "
+            f"or a QMatmulFormats, got {type(formats).__name__}"
         )
     return _formats_for(formats, prec_idx)
 
@@ -177,7 +189,10 @@ def qmatmul(
         >>> qmatmul(a, b, SplitMac(BinaryK(8, 4), acc=None)).shape
         torch.Size([5, 2, 4, 3])
     """
-    return CustomArithMatmul.apply(a, b, as_matmul_formats(formats, prec_idx))
+    fmts = as_matmul_formats(formats, prec_idx)
+    if not torch.is_grad_enabled():
+        return CustomArithMatmul.forward(_NoGradCtx(), a, b, fmts)
+    return CustomArithMatmul.apply(a, b, fmts)
 
 
 def qmm(

@@ -46,6 +46,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from mptorch import (
     MXFP8_E4M3,
     NVFP4,
+    OFP8_E4M3,
     AccumulateAlgorithm,
     BinaryK,
     FixedPoint,
@@ -84,6 +85,8 @@ from mptorch.quant import (
     fixedpoint_matmul_fma,
     fixedpoint_quantize,
     fixedpoint_quantize_,
+    ocp_quantize,
+    ocp_quantize_,
     qadd,
     qlayernorm,
     qmatmul,
@@ -234,7 +237,9 @@ CALLS_PER_OP = 3
 
 def _op_names() -> list[str]:
     return sorted(
-        n.split("::")[1] for n in torch._C._dispatch_get_all_op_names() if n.startswith("mptorch::")
+        n.split("::")[1]
+        for n in torch._C._dispatch_get_all_op_names()
+        if n.startswith("mptorch::") and not n.startswith("mptorch::triton_")
     )
 
 
@@ -282,24 +287,42 @@ def _workload():
     binaryK_quantize(x, 8, 4, prng_bits=8, rounding_mode=SR)
     superfp_quantize(x, 3, 4, 2, 7, prng_bits=8, rounding_mode=SR)
     fixedpoint_quantize(x, 8, 5, prng_bits=8, rounding_mode=SR)
+    ocp_quantize(x, 3, 4, 7, 1, prng_bits=8, rounding_mode=SR, preserve_neg_zero=True)
     binaryK_quantize_(x.clone(), 8, 4, prng_bits=8, rounding_mode=SR)
     superfp_quantize_(x.clone(), 3, 4, 2, 7, prng_bits=8, rounding_mode=SR)
     fixedpoint_quantize_(x.clone(), 8, 5, prng_bits=8, rounding_mode=SR)
+    ocp_quantize_(x.clone(), 3, 4, 7, 1, prng_bits=8, rounding_mode=SR, preserve_neg_zero=True)
     binaryK_quantize(x.bfloat16(), 8, 4, carrier=torch.float64)  # reaches narrow_float64
     # the scaled quantizers' fused ops: one scale, per row, per block
     ScaledQuant(BinaryK(8, 4, prng_bits=8), SR)(x)
     ScaledQuant(SuperFP(3, 4, 2, 7), granularity="row")(x)
     ScaledQuant(FixedPoint(8, 5), granularity="block", block_size=5)(x)
+    ScaledQuant(OFP8_E4M3, granularity="row")(x)
+    # 1-pass fused scaled ops (CUDA fast path, CPU/Meta fallback)
+    torch.ops.mptorch.binaryK_quant_scaled_1pass.default(
+        x, 0, 224.0, 0, 1e-12, False, 8, 4, 8, 8, True, SR.value, 2, 0
+    )
+    torch.ops.mptorch.superfp_quant_scaled_1pass.default(
+        x, 0, 224.0, 0, 1e-12, False, 3, 4, 2, 7, 0, True, R.RNE.value, 2
+    )
+    torch.ops.mptorch.fixedpoint_quant_scaled_1pass.default(
+        x, 5, 3.0, 0, 1e-12, False, 8, 5, 0, True, False, R.RNE.value
+    )
+    torch.ops.mptorch.ocp_quant_scaled_1pass.default(
+        x, 0, 448.0, 0, 1e-12, False, 3, 4, 7, 1, 0, R.RNE.value, 4, True
+    )
     # the fused pointwise ops: a broadcast operand, a number first, a root
     # rounded to odd
     qadd(x, x[0], Quant(BinaryK(8, 4, prng_bits=8), SR))
     qsub(0.5, x, Quant(SuperFP(3, 4, 2, 7)))
     qsqrt(x.abs(), Quant(FixedPoint(8, 5)), carrier_rounding=R.RO)
+    qadd(x, x[0], Quant(OFP8_E4M3, SR, prng_bits=8))
     # the fused table ops: ReLU tails under SR, clamped tails, and the 1/sqrt
     # table's reduction in a norm
     qpwl(x, silu_table(), quant=Quant(BinaryK(8, 4, prng_bits=8), SR))
     clamped = PWLTable(-1.0, 1.0, (0.0, 1.0, 0.5), tails="clamp")
     qpwl(x.t(), clamped, quant=Quant(SuperFP(3, 4, 2, 7)))
+    qpwl(x, silu_table(), quant=Quant(OFP8_E4M3, SR, prng_bits=8))
     inverse = NormFormats(rsqrt=Quant(FixedPoint(8, 5)), inverse=PWLTable.rsqrt())
     qlayernorm(x, (16,), formats=inverse)
     xb = _rnd(gen, 4, 64)
@@ -418,7 +441,7 @@ def _on_meta(args):
 
 def test_every_op_has_a_meta_and_an_autograd_kernel():
     names = _op_names()
-    assert len(names) == 93
+    assert len(names) == 102
     for key in ("Meta", "Autograd"):
         missing = [
             n

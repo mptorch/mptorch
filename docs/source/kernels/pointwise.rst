@@ -30,7 +30,8 @@ Slots
 -----
 
 Each rounding point is configured by a **slot**: a :class:`~mptorch.quant.Quant`,
-any callable ``Tensor -> Tensor``, or ``None`` (plain PyTorch).
+a bare number format (shorthand for ``Quant(fmt)`` under ``RNE``), any callable
+``Tensor -> Tensor``, or ``None`` (plain PyTorch).
 
 - **Elementary ops** take ``quant`` (forward output) and ``grad_quant``
   (gradient for each tensor operand):

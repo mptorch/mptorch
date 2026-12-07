@@ -65,6 +65,7 @@ namespace
 
   using mptorch_mps::binaryK_format_lines;
   using mptorch_mps::fixedpoint_format_lines;
+  using mptorch_mps::ocp_format_lines;
   using mptorch_mps::quantize_tail;
   using mptorch_mps::superfp_format_lines;
 
@@ -171,6 +172,17 @@ Tensor fixedpoint_quantize_mps(Tensor a, int64_t wl, int64_t fl, int64_t prng_bi
                   fixedpoint_format_lines(wl, fl, is_signed, symmetric));
 }
 
+Tensor ocp_quantize_mps(Tensor a, int64_t man_bits, int64_t exp_bits, int64_t bias,
+                        int64_t reserved_codes, int64_t prng_bits, int64_t round_mode,
+                        int64_t saturation_mode, bool preserve_neg_zero)
+{
+  check_quant_format(a, mptorch::ocp_format(man_bits, exp_bits, bias, reserved_codes, saturation_mode),
+                     prng_bits, round_mode, "ocp_quant");
+  return quantize("ocp_quant", a, round_mode, true, prng_bits,
+                  ocp_format_lines(man_bits, exp_bits, bias, reserved_codes, saturation_mode,
+                                   preserve_neg_zero));
+}
+
 // mptorch::binaryK_quant_, mptorch::superfp_quant_ and
 // mptorch::fixedpoint_quant_ on an MPS tensor: the kernel above, run over `a`
 // in place, after the CPU's contiguity check, worded as the CPU words it.
@@ -213,6 +225,20 @@ void fixedpoint_quantize_mps_(Tensor &a, int64_t wl, int64_t fl, int64_t prng_bi
                 fixedpoint_format_lines(wl, fl, is_signed, symmetric));
 }
 
+void ocp_quantize_mps_(Tensor &a, int64_t man_bits, int64_t exp_bits, int64_t bias,
+                       int64_t reserved_codes, int64_t prng_bits, int64_t round_mode,
+                       int64_t saturation_mode, bool preserve_neg_zero)
+{
+  TORCH_CHECK(a.is_contiguous(), "ocp_quant_ writes its argument in place and needs a "
+              "contiguous tensor, got strides ", a.strides(), " for sizes ", a.sizes(),
+              ": use ocp_quant, which copies a strided input");
+  check_quant_format(a, mptorch::ocp_format(man_bits, exp_bits, bias, reserved_codes, saturation_mode),
+                     prng_bits, round_mode, "ocp_quant");
+  quantize_into("ocp_quant", a, a, round_mode, true, prng_bits,
+                ocp_format_lines(man_bits, exp_bits, bias, reserved_codes, saturation_mode,
+                                 preserve_neg_zero));
+}
+
 // mptorch::binaryK_quant_scaled, superfp_quant_scaled and
 // fixedpoint_quant_scaled on an MPS tensor: the format checked as the
 // elementwise twin checks it, then quantize_scaled above.
@@ -249,6 +275,19 @@ Tensor fixedpoint_quantize_scaled_mps(Tensor a, Tensor scale, int64_t block_size
                          fixedpoint_format_lines(wl, fl, is_signed, symmetric));
 }
 
+Tensor ocp_quantize_scaled_mps(Tensor a, Tensor scale, int64_t block_size, int64_t man_bits,
+                               int64_t exp_bits, int64_t bias, int64_t reserved_codes,
+                               int64_t prng_bits, int64_t round_mode, int64_t saturation_mode,
+                               bool preserve_neg_zero)
+{
+  const char *op = "ocp_quant_scaled";
+  check_quant_format(a, mptorch::ocp_format(man_bits, exp_bits, bias, reserved_codes, saturation_mode),
+                     prng_bits, round_mode, op);
+  return quantize_scaled(op, a, scale, block_size, round_mode, true, prng_bits,
+                         ocp_format_lines(man_bits, exp_bits, bias, reserved_codes, saturation_mode,
+                                          preserve_neg_zero));
+}
+
 Tensor compute_scale_mps(Tensor amax, double target, int64_t margin, double eps, bool pow2,
                          c10::ScalarType out_dtype)
 {
@@ -274,4 +313,75 @@ Tensor compute_scale_mps(Tensor amax, double target, int64_t margin, double eps,
                       {a_c, out, mptorch_mps::KernelArg::params(q)},
                       static_cast<uint64_t>(n));
   return out;
+}
+
+Tensor binaryK_quantize_scaled_1pass_mps(
+    Tensor a, int64_t block_size, double target, int64_t margin, double eps, bool pow2, int64_t K,
+    int64_t P, int64_t bias, int64_t prng_bits, bool is_signed, int64_t round_mode,
+    int64_t saturation_mode, int64_t subnormals_mode)
+{
+  const char *op = "binaryK_quant_scaled_1pass";
+  check_quant_format(a, mptorch::binaryK_format(K, P, bias, is_signed, saturation_mode, subnormals_mode),
+                     prng_bits, round_mode, op);
+  mptorch::check_scaled_1pass_operands(a, block_size, target, eps, op);
+  auto a_c = a.contiguous();
+  if (a_c.numel() == 0)
+    return at::empty_like(a_c);
+  auto s =
+      mptorch::fallback_1pass_scale(a_c, block_size, target, margin, eps, pow2, compute_scale_mps);
+  return binaryK_quantize_scaled_mps(a_c, s, block_size, K, P, bias, prng_bits, is_signed,
+                                     round_mode, saturation_mode, subnormals_mode);
+}
+
+Tensor superfp_quantize_scaled_1pass_mps(
+    Tensor a, int64_t block_size, double target, int64_t margin, double eps, bool pow2,
+    int64_t man_bits, int64_t exp_bits, int64_t normal_binades, int64_t bias, int64_t prng_bits,
+    bool is_signed, int64_t round_mode, int64_t saturation_mode)
+{
+  const char *op = "superfp_quant_scaled_1pass";
+  check_quant_format(a, mptorch::superfp_format(man_bits, exp_bits, normal_binades, bias, saturation_mode),
+                     prng_bits, round_mode, op);
+  mptorch::check_scaled_1pass_operands(a, block_size, target, eps, op);
+  auto a_c = a.contiguous();
+  if (a_c.numel() == 0)
+    return at::empty_like(a_c);
+  auto s =
+      mptorch::fallback_1pass_scale(a_c, block_size, target, margin, eps, pow2, compute_scale_mps);
+  return superfp_quantize_scaled_mps(a_c, s, block_size, man_bits, exp_bits, normal_binades, bias,
+                                     prng_bits, is_signed, round_mode, saturation_mode);
+}
+
+Tensor fixedpoint_quantize_scaled_1pass_mps(
+    Tensor a, int64_t block_size, double target, int64_t margin, double eps, bool pow2, int64_t wl,
+    int64_t fl, int64_t prng_bits, bool is_signed, bool symmetric, int64_t round_mode)
+{
+  const char *op = "fixedpoint_quant_scaled_1pass";
+  check_quant_format(a, mptorch::fixedpoint_format(wl - (is_signed ? 1 : 0), fl), prng_bits,
+                     round_mode, op);
+  mptorch::check_scaled_1pass_operands(a, block_size, target, eps, op);
+  auto a_c = a.contiguous();
+  if (a_c.numel() == 0)
+    return at::empty_like(a_c);
+  auto s =
+      mptorch::fallback_1pass_scale(a_c, block_size, target, margin, eps, pow2, compute_scale_mps);
+  return fixedpoint_quantize_scaled_mps(a_c, s, block_size, wl, fl, prng_bits, is_signed, symmetric,
+                                        round_mode);
+}
+
+Tensor ocp_quantize_scaled_1pass_mps(
+    Tensor a, int64_t block_size, double target, int64_t margin, double eps, bool pow2,
+    int64_t man_bits, int64_t exp_bits, int64_t bias, int64_t reserved_codes, int64_t prng_bits,
+    int64_t round_mode, int64_t saturation_mode, bool preserve_neg_zero)
+{
+  const char *op = "ocp_quant_scaled_1pass";
+  check_quant_format(a, mptorch::ocp_format(man_bits, exp_bits, bias, reserved_codes, saturation_mode),
+                     prng_bits, round_mode, op);
+  mptorch::check_scaled_1pass_operands(a, block_size, target, eps, op);
+  auto a_c = a.contiguous();
+  if (a_c.numel() == 0)
+    return at::empty_like(a_c);
+  auto s =
+      mptorch::fallback_1pass_scale(a_c, block_size, target, margin, eps, pow2, compute_scale_mps);
+  return ocp_quantize_scaled_mps(a_c, s, block_size, man_bits, exp_bits, bias, reserved_codes,
+                                 prng_bits, round_mode, saturation_mode, preserve_neg_zero);
 }

@@ -158,7 +158,11 @@ reusable callable ``Tensor -> Tensor``—the standard object to place in a
 layer's ``*_quant`` slots. It accepts :class:`~mptorch.BinaryK`,
 :class:`~mptorch.SuperFP`, :class:`~mptorch.FixedPoint`, and
 :class:`~mptorch.BlockFormat` (quantizing along the last axis), along with
-optional ``carrier`` and ``inplace`` keywords.
+optional ``carrier``, ``inplace``, and ``prng_bits`` keywords. Passing
+``prng_bits`` overrides the format's ``prng_bits`` cleanly (for example,
+``Quant(Binary8p4, RoundMode.SR, prng_bits=16)``); pairing a stochastic
+rounding mode (``SR``, ``SR_B``, ``SR_C``) with ``prng_bits=0`` emits a
+``UserWarning`` because zero random bits always rounds toward zero.
 
 .. literalinclude:: ../snippets/quantizers_quant.py
    :language: python
@@ -243,6 +247,18 @@ quantizer usable in any ``*_quant`` slot. Its main options are:
 - ``granularity``: ``"tensor"`` (one scale for the whole tensor), ``"row"``
   (one scale per slice along ``axis``), or ``"block"`` (one scale per
   ``block_size`` elements along ``axis``).
+- ``prng_bits``: optional override for the format's ``prng_bits`` when using a
+  stochastic rounding mode.
+
+.. note::
+
+   Under ``SaturationMode.SAT_NONE`` with ``margin=0`` and
+   ``target >= max_finite``, away-from-zero rounding modes (``RU``, ``RD``,
+   ``RO``, ``SR``, ``SR_B``, ``SR_C``) can push the peak element slightly above
+   ``max_finite`` and overflow it to ``±inf`` (or ``NaN`` under
+   ``Domain.FINITE``). ``ScaledQuant`` emits a ``UserWarning`` for this
+   combination; use ``SaturationMode.SAT_FINITE``, ``margin >= 1``, or
+   ``pow2=True`` to avoid peak overflow.
 
 .. literalinclude:: ../snippets/quantizers_scaled.py
    :language: python

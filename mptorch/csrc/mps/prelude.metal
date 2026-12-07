@@ -51,6 +51,7 @@ inline float copysignf(float x, float y) { return metal::copysign(x, y); }
 // GEMM header includes them. An #include line must carry no trailing
 // comment, or setup.py's embed_metal_sources would not inline it.
 #include "../common/cast_fixedpoint.h"
+#include "../common/cast_ocp.h"
 #include "../common/gemm_args.h"
 #include "../common/gemm_accumulate.h"
 #include "../common/gemm_cross.h"

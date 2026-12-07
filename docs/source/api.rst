@@ -17,15 +17,18 @@ Number formats and modes
 See :doc:`concepts`. Every format object is immutable (frozen), hashable, and
 compared by value:
 
-- :class:`~mptorch.BinaryK` and :class:`~mptorch.SuperFP`: binary
-  floating-point families;
+- :class:`~mptorch.BinaryK`, :class:`~mptorch.SuperFP`, and
+  :class:`~mptorch.OCPFloat`: binary floating-point families (IEEE P3109,
+  SuperFP, and exact OCP OFP8/MXFP6/MXFP4);
 - :class:`~mptorch.FixedPoint`: uniformly spaced fixed-point numbers;
 - :class:`~mptorch.BlockFormat`: narrow element codes sharing a scale per block
   or 2D tile.
 
-Named presets importable directly from ``mptorch`` include element/scale
-formats (``E8M0``, ``E4M3``, ``E5M2``, ``E2M1``, ``E2M3``, ``E3M2``, each a
-:class:`~mptorch.BinaryK`) and block formats (``MXFP8_E4M3``, ``MXFP8_E5M2``,
+Named presets importable directly from ``mptorch`` include IEEE P3109 layouts
+(``E8M0``, ``E4M3``, ``E5M2``, ``E2M1``, ``E2M3``, ``E3M2``, each a
+:class:`~mptorch.BinaryK`), exact OCP floating-point formats (``OFP8_E4M3``,
+``OFP8_E5M2``, ``OCP_E2M3``, ``OCP_E3M2``, ``OCP_E2M1``, each an
+:class:`~mptorch.OCPFloat`), and block formats (``MXFP8_E4M3``, ``MXFP8_E5M2``,
 ``MXFP6_E2M3``, ``MXFP6_E3M2``, ``MXFP4_E2M1``, ``NVFP4``, each a
 :class:`~mptorch.BlockFormat`). :func:`~mptorch.bfp` builds block
 floating-point formats.
@@ -48,6 +51,9 @@ Formats
    :undoc-members:
 
 .. autoclass:: FixedPoint
+   :undoc-members:
+
+.. autoclass:: OCPFloat
    :undoc-members:
 
 .. autoclass:: BlockFormat
@@ -122,6 +128,12 @@ from ``mptorch.number``.
 
 .. autofunction:: check_fixedpoint_storage
 
+.. autofunction:: check_ocp
+
+.. autofunction:: check_ocp_carrier
+
+.. autofunction:: check_ocp_storage
+
 .. autofunction:: check_block_carrier
 
 .. autofunction:: check_block_storage
@@ -139,11 +151,15 @@ See :doc:`quantizers`.
 
 .. autofunction:: fixedpoint_quantize
 
+.. autofunction:: ocp_quantize
+
 .. autofunction:: binaryK_quantize_
 
 .. autofunction:: superfp_quantize_
 
 .. autofunction:: fixedpoint_quantize_
+
+.. autofunction:: ocp_quantize_
 
 .. autoclass:: Quant
    :special-members: __call__

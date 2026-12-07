@@ -19,6 +19,7 @@ from torch import nn
 
 from ..functional.activation import qgelu, qhardsigmoid, qhardswish, qrelu, qsigmoid, qsilu, qtanh
 from ..functional.pwl import qpwl
+from .format import _reject_positional_formats
 
 
 class QGELU(nn.GELU):
@@ -47,6 +48,7 @@ class QGELU(nn.GELU):
     _mptorch_owned = True
 
     def __init__(self, approximate: str = "none", formats: Any = None) -> None:
+        _reject_positional_formats(type(self).__name__, (("approximate", approximate),))
         super().__init__(approximate)
         self.formats = formats
 
@@ -75,6 +77,7 @@ class QSiLU(nn.SiLU):
     _mptorch_owned = True
 
     def __init__(self, inplace: bool = False, formats: Any = None) -> None:
+        _reject_positional_formats(type(self).__name__, (("inplace", inplace),))
         super().__init__(inplace)
         self.formats = formats
 
@@ -154,6 +157,7 @@ class QHardswish(nn.Hardswish):
     _mptorch_owned = True
 
     def __init__(self, inplace: bool = False, formats: Any = None) -> None:
+        _reject_positional_formats(type(self).__name__, (("inplace", inplace),))
         super().__init__(inplace)
         self.formats = formats
 
@@ -183,6 +187,7 @@ class QHardsigmoid(nn.Hardsigmoid):
     _mptorch_owned = True
 
     def __init__(self, inplace: bool = False, formats: Any = None) -> None:
+        _reject_positional_formats(type(self).__name__, (("inplace", inplace),))
         super().__init__(inplace)
         self.formats = formats
 
@@ -211,6 +216,7 @@ class QReLU(nn.ReLU):
     _mptorch_owned = True
 
     def __init__(self, inplace: bool = False, formats: Any = None) -> None:
+        _reject_positional_formats(type(self).__name__, (("inplace", inplace),))
         super().__init__(inplace)
         self.formats = formats
 

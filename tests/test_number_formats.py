@@ -134,7 +134,7 @@ def test_binaryK_split_mac_resolves_to_flat_spec(K, P, is_signed, rm, sat, sub):
 def test_binaryK_split_mac_without_accumulate_format():
     """``acc=None`` is the unrounded sum: it resolves to ``accumulate_quant=False``
     rather than needing a flag beside the format."""
-    assert spec_for_mac(SplitMac(BinaryK(8, 4))) == _binaryK_spec(
+    assert spec_for_mac(SplitMac(BinaryK(8, 4), None)) == _binaryK_spec(
         mul_K=8, mul_P=4, accumulate_quant=False
     )
 
@@ -602,7 +602,7 @@ def test_the_spec_memo_tells_carriers_apart():
     ("build", "error", "match"),
     [
         (
-            lambda: SplitMac(BinaryK(8, 4), carrier=torch.float16),
+            lambda: SplitMac(BinaryK(8, 4), None, carrier=torch.float16),
             ValueError,
             "torch.float32 .binary32.",
         ),
@@ -659,7 +659,16 @@ _NUMBER_ALL = (
     "bfp",
 )
 # The names ``__all__`` gained after the split.
-_NUMBER_SINCE = ("Overflow", "ScaleRounding")
+_NUMBER_SINCE = (
+    "Overflow",
+    "ScaleRounding",
+    "OCPFloat",
+    "OFP8_E4M3",
+    "OFP8_E5M2",
+    "OCP_E2M3",
+    "OCP_E3M2",
+    "OCP_E2M1",
+)
 _NUMBER_BESIDE_ALL = (
     "check_binaryK",
     "check_superfp",
@@ -722,8 +731,9 @@ _OPS_ALL = (
     "binaryK_superfp_matmul",
     "superfp_binaryK_matmul",
 )
-# The fixed-point GEMMs, which the package gained after the split.
+# The ops the package gained after the split.
 _FIXEDPOINT_GEMMS = ("fixedpoint_matmul", "fixedpoint_matmul_fma")
+_OCP_QUANTS = ("ocp_quantize", "ocp_quantize_")
 _BLOCK_PUBLIC = (
     "BlockPacked",
     "block_matmul",
@@ -748,8 +758,11 @@ def test_the_ops_package_keeps_every_public_name():
     import mptorch.quant.ops as ops
     from mptorch.quant.ops import binaryk, block
 
-    assert tuple(ops.__all__) == _OPS_ALL + _FIXEDPOINT_GEMMS + _BLOCK_PUBLIC
-    for name in _OPS_ALL + _FIXEDPOINT_GEMMS + _BLOCK_PUBLIC:
+    assert tuple(n for n in ops.__all__ if n not in _OCP_QUANTS) == (
+        _OPS_ALL + _FIXEDPOINT_GEMMS + _BLOCK_PUBLIC
+    )
+    assert set(_OCP_QUANTS) <= set(ops.__all__)
+    for name in _OPS_ALL + _FIXEDPOINT_GEMMS + _OCP_QUANTS + _BLOCK_PUBLIC:
         assert getattr(ops, name) is getattr(quant, name), name
     assert ops.binaryK_matmul is binaryk.binaryK_matmul
     assert quant.BlockPacked is block.BlockPacked

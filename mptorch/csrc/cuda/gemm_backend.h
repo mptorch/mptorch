@@ -24,6 +24,11 @@
 #include <cuda_runtime_api.h>
 #include <cstdint>
 
+namespace mptorch::gemm
+{
+  struct FixedPointSplitArgs;
+}
+
 namespace mptorch::gemm_cuda
 {
 
@@ -77,6 +82,28 @@ namespace mptorch::gemm_cuda
       return false;
   }
 
+  // Dedicated 2D register-blocked binary32 carrier SGEMM launchers
+  // (defined in cuda/inst/carrier_sgemm.cu). Return true if handled, false to
+  // fall through to the 16x16 custom_matmul_kernel.
+  bool launch_carrier_sgemm_dense(const mptorch::gemm::GemmShape &s, cudaStream_t stream);
+  bool launch_carrier_sgemm_block(const mptorch::gemm::GemmShape &s,
+                                  const mptorch::gemm::BlockOperandT<float> &ba,
+                                  const mptorch::gemm::BlockOperandT<float> &bb,
+                                  bool fused, cudaStream_t stream);
+  bool launch_carrier_sgemm_block_acc_binaryK(
+      const mptorch::gemm::GemmShape &s,
+      const mptorch::gemm::AccumulateArgs<mptorch::gemm::BinaryKFusedArgs> &args,
+      cudaStream_t stream);
+  bool launch_fast_rne_binaryK_split(const mptorch::gemm::GemmShape &s,
+                                     const mptorch::gemm::BinaryKSplitArgs &args,
+                                     cudaStream_t stream);
+  bool launch_fast_rne_binaryK_fused(const mptorch::gemm::GemmShape &s,
+                                     const mptorch::gemm::BinaryKFusedArgs &args,
+                                     cudaStream_t stream);
+  bool launch_fast_rne_fixedpoint_split(const mptorch::gemm::GemmShape &s,
+                                        const mptorch::gemm::FixedPointSplitArgs &args,
+                                        cudaStream_t stream);
+
   struct CudaBackend
   {
     // What the kernel needs beyond the shape. The Philox state is there even
@@ -116,6 +143,35 @@ namespace mptorch::gemm_cuda
       if (s.dt == mptorch::GemmDtype::Double)
         return launch_as<double>(s, args, ctx);
 #endif
+      if constexpr (std::is_same_v<Args, mptorch::gemm::BinaryKFusedArgs>)
+      {
+        if (ctx.tile_src.kind == TileKind::Dense)
+        {
+          if (!args.fma_quant && launch_carrier_sgemm_dense(s, ctx.stream))
+            return;
+          if (args.fma_quant && s.rm == RoundMode::RNE &&
+              launch_fast_rne_binaryK_fused(s, args, ctx.stream))
+            return;
+        }
+      }
+      else if constexpr (std::is_same_v<Args, mptorch::gemm::SuperfpFusedArgs>)
+      {
+        if (!args.fma_quant && ctx.tile_src.kind == TileKind::Dense &&
+            launch_carrier_sgemm_dense(s, ctx.stream))
+          return;
+      }
+      else if constexpr (std::is_same_v<Args, mptorch::gemm::BinaryKSplitArgs>)
+      {
+        if (ctx.tile_src.kind == TileKind::Dense && s.rm == RoundMode::RNE &&
+            launch_fast_rne_binaryK_split(s, args, ctx.stream))
+          return;
+      }
+      else if constexpr (std::is_same_v<Args, mptorch::gemm::FixedPointSplitArgs>)
+      {
+        if (ctx.tile_src.kind == TileKind::Dense && s.rm == RoundMode::RNE &&
+            launch_fast_rne_fixedpoint_split(s, args, ctx.stream))
+          return;
+      }
       launch_as<float>(s, args, ctx);
     }
 
@@ -142,6 +198,13 @@ namespace mptorch::gemm_cuda
       case AccumulateAlgorithm::KAHAN:
         return launch_accumulated_as<T, AccumulateAlgorithm::KAHAN>(s, args, ctx);
       case AccumulateAlgorithm::BLOCK:
+        if constexpr (std::is_same_v<T, float> &&
+                      std::is_same_v<Base, mptorch::gemm::BinaryKFusedArgs>)
+        {
+          if (ctx.tile_src.kind == TileKind::Dense &&
+              launch_carrier_sgemm_block_acc_binaryK(s, args, ctx.stream))
+            return;
+        }
         return launch_accumulated_as<T, AccumulateAlgorithm::BLOCK>(s, args, ctx);
       case AccumulateAlgorithm::TREE:
         // TREE sums products, and a fused mac has no separate product to sum:
@@ -237,6 +300,20 @@ namespace mptorch::gemm_cuda
       }
       else
       {
+        if constexpr (std::is_same_v<T, float> &&
+                      std::is_same_v<Inner, mptorch::gemm::BinaryKFusedArgs>)
+        {
+          if (!args.inner.fma_quant &&
+              launch_carrier_sgemm_block(s, ba, bb, true, ctx.stream))
+            return;
+        }
+        else if constexpr (std::is_same_v<T, float> &&
+                           std::is_same_v<Inner, mptorch::gemm::BlockSplitArgs>)
+        {
+          if (!args.inner.accumulate_quant &&
+              launch_carrier_sgemm_block(s, ba, bb, false, ctx.stream))
+            return;
+        }
         launch_block_as<T, AccumulateAlgorithm::NAIVE>(s, args, ctx);
       }
     }

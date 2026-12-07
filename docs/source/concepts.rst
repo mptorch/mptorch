@@ -19,6 +19,9 @@ This guide covers the foundations used throughout MPTorch:
    * - :class:`~mptorch.BinaryK`
      - IEEE P3109 binary floats (*K* bits, *P* precision bits)
      - FP8 / FP6 / FP4, P3109 formats, custom-bias floats
+   * - :class:`~mptorch.OCPFloat`
+     - Exact OCP OFP8 / MXFP6 / MXFP4 formats (``OFP8_E4M3``, ``OFP8_E5M2``, ``OCP_E2M3``, ``OCP_E3M2``, ``OCP_E2M1``)
+     - Exact OCP rev 1.0 / MX v1.0 elementwise, pointwise, and scaled quantization
    * - :class:`~mptorch.SuperFP`
      - Mantissa in top binades; powers of two below
      - Ultra-wide dynamic range at narrow bit widths

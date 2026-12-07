@@ -66,6 +66,7 @@ namespace
     std::string s = "inline mptorch::block::BlockCastT<float> mpt_block_cast()\n{\n    mptorch::block::BlockCastT<float> c{};\n";
     s += "    c.elem_family = " + i(host.elem_family) + ";\n";
     s += "    c.elem_signed = " + b(host.elem_signed) + ";\n";
+    s += "    c.elem_overflow = " + b(host.elem_overflow) + ";\n";
     s += "    c.elem_sub = SubnormalsMode(" + i(static_cast<int>(host.elem_sub)) + ");\n";
     s += "    c.prng_bits = " + i(host.prng_bits) + ";\n";
     if (host.elem_family == static_cast<int>(BlockFamily::SUPERFP))

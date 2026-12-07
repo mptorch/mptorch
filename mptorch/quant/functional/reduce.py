@@ -28,7 +28,7 @@ from .._opaque import _opaque_backward
 from ..mac import BlockMac, FusedMac, SplitMac, _as_quant, spec_for_mac
 from ..ops._checks import _call_carrier, _checked_carrier
 from ..ops._spec import _GemmSpec, _round_result, _run_gemm
-from .pointwise import _checked_slot
+from .pointwise import _checked_slot, _resolve_slot
 
 __all__ = ["ReductionFormats", "qsum", "qmean"]
 
@@ -71,16 +71,9 @@ def _checked_quant_slot(q: Any, carrier: torch.dtype | None, name: str) -> Any:
 
 
 def _checked_keyword_slot(q: Any, carrier: torch.dtype | None, name: str) -> Any:
-    """A rounding slot given to :func:`qsum` or :func:`qmean`: a ``Quant`` or a
-    callable, as ``functional/pointwise.py``'s keyword slots, so that nothing is
-    built per call."""
-    if isinstance(q, Number):
-        raise TypeError(
-            f"{name} is a format, {q!r}: pass Quant(fmt), which rounds to it, or put the format "
-            "in a ReductionFormats, which turns it into one when it is built"
-        )
-    _checked_slot(q, carrier, name)
-    return q
+    """A rounding slot given to :func:`qsum` or :func:`qmean`: a ``Quant``, a
+    bare ``Number`` (cached as ``Quant(fmt)``), or a callable."""
+    return _resolve_slot(q, carrier, name)
 
 
 # --- the sum ---------------------------------------------------------------------------

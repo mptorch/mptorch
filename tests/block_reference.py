@@ -32,6 +32,7 @@ from mptorch import (
     BinaryK,
     BlockFormat,
     FixedPoint,
+    OCPFloat,
     RoundMode,
     ScaleRounding,
     SubnormalsMode,
@@ -49,7 +50,7 @@ class Layout:
     with the zero's. A ``FixedPoint`` has no exponent field: its magnitude
     code ``c`` is the integer ``c`` times its step, ``2^-fl``."""
 
-    def __init__(self, f: BinaryK | SuperFP | FixedPoint):
+    def __init__(self, f: BinaryK | SuperFP | FixedPoint | OCPFloat):
         self.signed = f.is_signed
         self.fl = None  # FixedPoint only
         if isinstance(f, FixedPoint):
@@ -69,6 +70,11 @@ class Layout:
             lowest_normal_field = (1 << self.e) - f.normal_binades
             self.normal_exp = lowest_normal_field - self.bias
             self.n_super = lowest_normal_field << self.m
+        elif isinstance(f, OCPFloat):
+            self.e, self.m = f.exp_bits, f.man_bits
+            self.sub = SubnormalsMode.SUBNORMALS
+            self.normal_exp = None
+            self.n_super = 0
         else:
             self.e = f.K - f.P + (0 if f.is_signed else 1)
             self.m = f.P - 1

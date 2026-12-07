@@ -42,9 +42,11 @@ TORCH_LIBRARY_IMPL(mptorch, MPS, m)
   m.impl("binaryK_quant", TORCH_FN(binaryK_quantize_mps));
   m.impl("superfp_quant", TORCH_FN(superfp_quantize_mps));
   m.impl("fixedpoint_quant", TORCH_FN(fixedpoint_quantize_mps));
+  m.impl("ocp_quant", TORCH_FN(ocp_quantize_mps));
   m.impl("binaryK_quant_", TORCH_FN(binaryK_quantize_mps_));
   m.impl("superfp_quant_", TORCH_FN(superfp_quantize_mps_));
   m.impl("fixedpoint_quant_", TORCH_FN(fixedpoint_quantize_mps_));
+  m.impl("ocp_quant_", TORCH_FN(ocp_quantize_mps_));
   m.impl("narrow_float64", torch::CppFunction::makeFromBoxedFunction<&mps_via_cpu>());
   m.impl("_compute_scale", TORCH_FN(compute_scale_mps));
   m.impl("custom_matmul_binaryK", TORCH_FN(binaryK_matmul_mps));
@@ -86,9 +88,11 @@ TORCH_LIBRARY_IMPL(mptorch, MPS, m)
   m.impl("binaryK_pointwise", TORCH_FN(binaryK_pointwise_mps));
   m.impl("superfp_pointwise", TORCH_FN(superfp_pointwise_mps));
   m.impl("fixedpoint_pointwise", TORCH_FN(fixedpoint_pointwise_mps));
+  m.impl("ocp_pointwise", TORCH_FN(ocp_pointwise_mps));
   m.impl("binaryK_pwl", TORCH_FN(binaryK_pwl_mps));
   m.impl("superfp_pwl", TORCH_FN(superfp_pwl_mps));
   m.impl("fixedpoint_pwl", TORCH_FN(fixedpoint_pwl_mps));
+  m.impl("ocp_pwl", TORCH_FN(ocp_pwl_mps));
   m.impl("_stochastic_cast", TORCH_FN(stochastic_cast_mps));
   m.impl("custom_matmul_binaryK_mixed_odd", TORCH_FN(binaryK_matmul_mixed_odd_mps));
   m.impl("custom_matmul_superfp_mixed_odd", TORCH_FN(superfp_matmul_mixed_odd_mps));
@@ -115,6 +119,11 @@ TORCH_LIBRARY_IMPL(mptorch, MPS, m)
   m.impl("binaryK_quant_scaled", TORCH_FN(binaryK_quantize_scaled_mps));
   m.impl("superfp_quant_scaled", TORCH_FN(superfp_quantize_scaled_mps));
   m.impl("fixedpoint_quant_scaled", TORCH_FN(fixedpoint_quantize_scaled_mps));
+  m.impl("ocp_quant_scaled", TORCH_FN(ocp_quantize_scaled_mps));
+  m.impl("binaryK_quant_scaled_1pass", TORCH_FN(binaryK_quantize_scaled_1pass_mps));
+  m.impl("superfp_quant_scaled_1pass", TORCH_FN(superfp_quantize_scaled_1pass_mps));
+  m.impl("fixedpoint_quant_scaled_1pass", TORCH_FN(fixedpoint_quantize_scaled_1pass_mps));
+  m.impl("ocp_quant_scaled_1pass", TORCH_FN(ocp_quantize_scaled_1pass_mps));
   m.impl("block_project", TORCH_FN(block_project_mps));
   m.impl("custom_matmul_fixedpoint", TORCH_FN(fixedpoint_matmul_mps));
   m.impl("custom_matmul_fixedpoint_fma", TORCH_FN(fixedpoint_matmul_fma_mps));

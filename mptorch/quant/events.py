@@ -45,7 +45,7 @@ from typing import Any, NamedTuple
 
 import torch
 
-from mptorch.number import BinaryK, FixedPoint, SubnormalsMode, SuperFP
+from mptorch.number import BinaryK, FixedPoint, OCPFloat, SubnormalsMode, SuperFP
 
 __all__ = ["EVENTS", "ROLES", "EventCounts", "EventReport", "EventRow"]
 
@@ -97,7 +97,9 @@ def _pow2(e: int) -> float:
 
 
 @lru_cache(maxsize=256)
-def _thresholds(fmt: BinaryK | SuperFP | FixedPoint, carrier: torch.dtype) -> _Thresholds:
+def _thresholds(
+    fmt: BinaryK | SuperFP | FixedPoint | OCPFloat, carrier: torch.dtype
+) -> _Thresholds:
     """The thresholds of ``fmt``'s casts in ``carrier``, from the format's
     own fields, as the kernels build them (``event_counts.h``)."""
     if isinstance(fmt, FixedPoint):
@@ -111,6 +113,8 @@ def _thresholds(fmt: BinaryK | SuperFP | FixedPoint, carrier: torch.dtype) -> _T
     if isinstance(fmt, BinaryK):
         assert fmt.bias is not None  # set by __post_init__
         floor = _pow2(1 - fmt.bias) if fmt.subnormals is SubnormalsMode.SUBNORMALS else 0.0
+    elif isinstance(fmt, OCPFloat):
+        floor = _pow2(1 - fmt.bias)
     else:
         floor = _pow2((1 << fmt.exp_bits) - fmt.bias - fmt.normal_binades)
     top = _in_carrier(top, carrier)
@@ -128,7 +132,7 @@ def _carrier_of(x: torch.Tensor, carrier: torch.dtype | None) -> torch.dtype:
 def _recount(
     x: torch.Tensor,
     q: torch.Tensor,
-    fmt: BinaryK | SuperFP | FixedPoint,
+    fmt: BinaryK | SuperFP | FixedPoint | OCPFloat,
     carrier: torch.dtype | None = None,
 ) -> torch.Tensor:
     """The events of the casts ``x -> q`` of a format, as an int64 tensor of

@@ -93,6 +93,59 @@ namespace
         }
     }
 
+    template <typename scalar_t>
+    void binaryK_scaled_1pass_impl(const void *a_raw, void *o_raw, int64_t rows, int64_t cols,
+                                   int64_t block_size, double target, int64_t margin, double eps,
+                                   bool pow2, int K, int P, int bias, int prng_bits, bool is_signed,
+                                   RoundMode rm, SaturationMode sat, Domain dom, SubnormalsMode sub,
+                                   cudaStream_t stream, at::PhiloxCudaState rng_args)
+    {
+        using T = carrier_t<scalar_t>;
+        const auto *a = static_cast<const scalar_t *>(a_raw);
+        auto *o = static_cast<scalar_t *>(o_raw);
+        const BinaryKParamsT<T> p = make_binaryK_params<T>(
+            P - 1, is_signed ? K - P : K - P + 1, bias, is_signed, sat, dom,
+            sub == SubnormalsMode::EXTENDED_NORMALS);
+        switch (rm)
+        {
+        case RoundMode::RNE:
+            launch_scaled_1pass(a, o, rows, cols, block_size, target, margin, eps, pow2,
+                                BinaryKScaled<scalar_t, RoundMode::RNE>{p, is_signed, sub, 0},
+                                stream);
+            break;
+        case RoundMode::RNA:
+            launch_scaled_1pass(a, o, rows, cols, block_size, target, margin, eps, pow2,
+                                BinaryKScaled<scalar_t, RoundMode::RNA>{p, is_signed, sub, 0},
+                                stream);
+            break;
+        case RoundMode::RU:
+            launch_scaled_1pass(a, o, rows, cols, block_size, target, margin, eps, pow2,
+                                BinaryKScaled<scalar_t, RoundMode::RU>{p, is_signed, sub, 0},
+                                stream);
+            break;
+        case RoundMode::RD:
+            launch_scaled_1pass(a, o, rows, cols, block_size, target, margin, eps, pow2,
+                                BinaryKScaled<scalar_t, RoundMode::RD>{p, is_signed, sub, 0},
+                                stream);
+            break;
+        case RoundMode::RZ:
+            launch_scaled_1pass(a, o, rows, cols, block_size, target, margin, eps, pow2,
+                                BinaryKScaled<scalar_t, RoundMode::RZ>{p, is_signed, sub, 0},
+                                stream);
+            break;
+        case RoundMode::RO:
+            launch_scaled_1pass(a, o, rows, cols, block_size, target, margin, eps, pow2,
+                                BinaryKScaled<scalar_t, RoundMode::RO>{p, is_signed, sub, 0},
+                                stream);
+            break;
+        default: // SR
+            launch_scaled_1pass_sr(a, o, rows, cols, block_size, target, margin, eps, pow2,
+                                   BinaryKScaled<scalar_t, RoundMode::SR>{p, is_signed, sub, prng_bits},
+                                   stream, rng_args);
+            break;
+        }
+    }
+
 } // namespace
 
 namespace mptorch::quant_cuda
@@ -126,6 +179,42 @@ namespace mptorch::quant_cuda
             binaryK_scaled_impl<float>(a, o, size, s, l, single, K, P, bias, prng_bits, is_signed,
                                        round_mode, saturation_mode, domain, subnormals_mode, stream,
                                        rng_args);
+            break;
+        }
+    }
+
+    void launch_binaryK_scaled_1pass(const void *a, void *o, int64_t rows, int64_t cols,
+                                     int64_t block_size, mptorch::GemmDtype dt, double target,
+                                     int64_t margin, double eps, bool pow2, int K, int P, int bias,
+                                     int prng_bits, bool is_signed, RoundMode round_mode,
+                                     SaturationMode saturation_mode, Domain domain,
+                                     SubnormalsMode subnormals_mode, cudaStream_t stream,
+                                     at::PhiloxCudaState rng_args)
+    {
+        switch (dt)
+        {
+        case mptorch::GemmDtype::Double:
+            binaryK_scaled_1pass_impl<double>(a, o, rows, cols, block_size, target, margin, eps,
+                                              pow2, K, P, bias, prng_bits, is_signed, round_mode,
+                                              saturation_mode, domain, subnormals_mode, stream,
+                                              rng_args);
+            break;
+        case mptorch::GemmDtype::Half:
+            binaryK_scaled_1pass_impl<c10::Half>(a, o, rows, cols, block_size, target, margin, eps,
+                                                 pow2, K, P, bias, prng_bits, is_signed, round_mode,
+                                                 saturation_mode, domain, subnormals_mode, stream,
+                                                 rng_args);
+            break;
+        case mptorch::GemmDtype::BFloat16:
+            binaryK_scaled_1pass_impl<c10::BFloat16>(
+                a, o, rows, cols, block_size, target, margin, eps, pow2, K, P, bias, prng_bits,
+                is_signed, round_mode, saturation_mode, domain, subnormals_mode, stream, rng_args);
+            break;
+        default:
+            binaryK_scaled_1pass_impl<float>(a, o, rows, cols, block_size, target, margin, eps,
+                                             pow2, K, P, bias, prng_bits, is_signed, round_mode,
+                                             saturation_mode, domain, subnormals_mode, stream,
+                                             rng_args);
             break;
         }
     }

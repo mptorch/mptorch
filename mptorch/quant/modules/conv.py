@@ -10,7 +10,7 @@ paths. The three math hooks can replace each pass with custom arithmetic. Any
 ``None`` slot uses standard PyTorch.
 """
 
-from typing import Literal
+from typing import Any, Literal
 
 import torch
 import torch.nn as nn
@@ -19,7 +19,10 @@ import torch.nn.grad as grad
 
 from .._opaque import _opaque_backward
 from ._saved import load, quantize_operand, restore, save
-from .format import QAffineFormats
+from .format import (
+    _reject_positional_formats,
+    _resolve_affine_formats,
+)
 from .linear import _from_float
 
 #: What a ``None`` recompute flag means in ``CustomArithConvNd``, as
@@ -387,8 +390,21 @@ class QConv1d(nn.Conv1d):
         padding_mode: Literal["zeros", "reflect", "replicate", "circular"] = "zeros",
         device=None,
         dtype=None,
-        formats: QAffineFormats | None = None,
+        formats: Any = None,
     ):
+        _reject_positional_formats(
+            type(self).__name__,
+            (
+                ("stride", stride),
+                ("padding", padding),
+                ("dilation", dilation),
+                ("groups", groups),
+                ("bias", bias),
+                ("padding_mode", padding_mode),
+                ("device", device),
+                ("dtype", dtype),
+            ),
+        )
         super().__init__(
             in_channels,
             out_channels,
@@ -402,13 +418,10 @@ class QConv1d(nn.Conv1d):
             device,
             dtype,
         )
-        if formats is None:
-            self.formats = QAffineFormats()
-        else:
-            self.formats = formats
+        self.formats = _resolve_affine_formats(formats, "conv")
 
     @classmethod
-    def from_float(cls, conv: nn.Conv1d, formats: QAffineFormats | None = None) -> QConv1d:
+    def from_float(cls, conv: nn.Conv1d, formats: Any = None) -> QConv1d:
         """Wrap an ``nn.Conv1d`` as a ``QConv1d`` sharing its parameters.
 
         Mirrors :meth:`mptorch.quant.QLinear.from_float`.
@@ -500,8 +513,21 @@ class QConv2d(nn.Conv2d):
         padding_mode: Literal["zeros", "reflect", "replicate", "circular"] = "zeros",
         device=None,
         dtype=None,
-        formats: QAffineFormats | None = None,
+        formats: Any = None,
     ):
+        _reject_positional_formats(
+            type(self).__name__,
+            (
+                ("stride", stride),
+                ("padding", padding),
+                ("dilation", dilation),
+                ("groups", groups),
+                ("bias", bias),
+                ("padding_mode", padding_mode),
+                ("device", device),
+                ("dtype", dtype),
+            ),
+        )
         super().__init__(
             in_channels,
             out_channels,
@@ -515,13 +541,10 @@ class QConv2d(nn.Conv2d):
             device,
             dtype,
         )
-        if formats is None:
-            self.formats = QAffineFormats()
-        else:
-            self.formats = formats
+        self.formats = _resolve_affine_formats(formats, "conv")
 
     @classmethod
-    def from_float(cls, conv: nn.Conv2d, formats: QAffineFormats | None = None) -> QConv2d:
+    def from_float(cls, conv: nn.Conv2d, formats: Any = None) -> QConv2d:
         """Wrap an ``nn.Conv2d`` as a ``QConv2d`` sharing its parameters.
 
         Mirrors :meth:`mptorch.quant.QLinear.from_float`.
@@ -613,8 +636,21 @@ class QConv3d(nn.Conv3d):
         padding_mode: Literal["zeros", "reflect", "replicate", "circular"] = "zeros",
         device=None,
         dtype=None,
-        formats: QAffineFormats | None = None,
+        formats: Any = None,
     ):
+        _reject_positional_formats(
+            type(self).__name__,
+            (
+                ("stride", stride),
+                ("padding", padding),
+                ("dilation", dilation),
+                ("groups", groups),
+                ("bias", bias),
+                ("padding_mode", padding_mode),
+                ("device", device),
+                ("dtype", dtype),
+            ),
+        )
         super().__init__(
             in_channels,
             out_channels,
@@ -628,13 +664,10 @@ class QConv3d(nn.Conv3d):
             device,
             dtype,
         )
-        if formats is None:
-            self.formats = QAffineFormats()
-        else:
-            self.formats = formats
+        self.formats = _resolve_affine_formats(formats, "conv")
 
     @classmethod
-    def from_float(cls, conv: nn.Conv3d, formats: QAffineFormats | None = None) -> QConv3d:
+    def from_float(cls, conv: nn.Conv3d, formats: Any = None) -> QConv3d:
         """Wrap an ``nn.Conv3d`` as a ``QConv3d`` sharing its parameters.
 
         Mirrors :meth:`mptorch.quant.QLinear.from_float`.

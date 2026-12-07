@@ -209,7 +209,7 @@ inline void encode_run(device const mpt_storage_t *x, device mpt_storage_t *o, d
             if constexpr (RM == RoundMode::SR)
                 rv = block_draw(L.seed, row_idx + cc, draws, drawn);
             const float q = block_cast<float, RM>(scaled_elem(v, s, p), c.elem_signed, rv, c);
-            code = encode_elem(v, q, p);
+            code = encode_elem(v, q, p, c.elem_overflow);
             if (MPT_QUANT)
                 store_carrier(o, uint64_t(k.b * L.os0 + r * L.os1 + cc * L.os2),
                               decode_value<float>(code, s.code, p));

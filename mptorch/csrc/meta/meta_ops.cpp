@@ -109,6 +109,27 @@ void fixedpoint_quantize_meta_(Tensor &a, int64_t wl, int64_t fl, int64_t prng_b
   check_quant_dtype(a, "fixedpoint_quant_");
 }
 
+Tensor ocp_quantize_meta(Tensor a, int64_t man_bits, int64_t exp_bits, int64_t bias,
+                         int64_t reserved_codes, int64_t prng_bits, int64_t round_mode,
+                         int64_t saturation_mode, bool)
+{
+  check_quant_format(
+      a, mptorch::ocp_format(man_bits, exp_bits, bias, reserved_codes, saturation_mode), prng_bits,
+      round_mode, "ocp_quant");
+  return quantized_like(a, "ocp_quant");
+}
+
+void ocp_quantize_meta_(Tensor &a, int64_t man_bits, int64_t exp_bits, int64_t bias,
+                        int64_t reserved_codes, int64_t prng_bits, int64_t round_mode,
+                        int64_t saturation_mode, bool)
+{
+  check_in_place(a, "ocp_quant_", "ocp_quant");
+  check_quant_format(
+      a, mptorch::ocp_format(man_bits, exp_bits, bias, reserved_codes, saturation_mode), prng_bits,
+      round_mode, "ocp_quant");
+  check_quant_dtype(a, "ocp_quant_");
+}
+
 // The checks and the result of narrow_float64_tensors (common/narrow_host.h).
 Tensor narrow_float64_meta(Tensor a, c10::ScalarType dtype)
 {
@@ -201,6 +222,8 @@ TORCH_LIBRARY_IMPL(mptorch, Meta, m)
   m.impl("superfp_quant_", TORCH_FN(superfp_quantize_meta_));
   m.impl("fixedpoint_quant", TORCH_FN(fixedpoint_quantize_meta));
   m.impl("fixedpoint_quant_", TORCH_FN(fixedpoint_quantize_meta_));
+  m.impl("ocp_quant", TORCH_FN(ocp_quantize_meta));
+  m.impl("ocp_quant_", TORCH_FN(ocp_quantize_meta_));
   m.impl("narrow_float64", TORCH_FN(narrow_float64_meta));
   m.impl("_compute_scale", TORCH_FN(compute_scale_meta));
   m.impl("custom_matmul_binaryK", TORCH_FN(binaryK_matmul_meta));
@@ -267,6 +290,11 @@ TORCH_LIBRARY_IMPL(mptorch, Meta, m)
   m.impl("binaryK_quant_scaled", TORCH_FN(binaryK_quantize_scaled_meta));
   m.impl("superfp_quant_scaled", TORCH_FN(superfp_quantize_scaled_meta));
   m.impl("fixedpoint_quant_scaled", TORCH_FN(fixedpoint_quantize_scaled_meta));
+  m.impl("ocp_quant_scaled", TORCH_FN(ocp_quantize_scaled_meta));
+  m.impl("binaryK_quant_scaled_1pass", TORCH_FN(binaryK_quantize_scaled_1pass_meta));
+  m.impl("superfp_quant_scaled_1pass", TORCH_FN(superfp_quantize_scaled_1pass_meta));
+  m.impl("fixedpoint_quant_scaled_1pass", TORCH_FN(fixedpoint_quantize_scaled_1pass_meta));
+  m.impl("ocp_quant_scaled_1pass", TORCH_FN(ocp_quantize_scaled_1pass_meta));
   m.impl("block_project", TORCH_FN(block_project_meta));
   m.impl("custom_matmul_fixedpoint", TORCH_FN(fixedpoint_matmul_meta));
   m.impl("custom_matmul_fixedpoint_fma", TORCH_FN(fixedpoint_matmul_fma_meta));
@@ -275,9 +303,11 @@ TORCH_LIBRARY_IMPL(mptorch, Meta, m)
   m.impl("binaryK_pointwise", TORCH_FN(binaryK_pointwise_meta));
   m.impl("superfp_pointwise", TORCH_FN(superfp_pointwise_meta));
   m.impl("fixedpoint_pointwise", TORCH_FN(fixedpoint_pointwise_meta));
+  m.impl("ocp_pointwise", TORCH_FN(ocp_pointwise_meta));
   m.impl("binaryK_pwl", TORCH_FN(binaryK_pwl_meta));
   m.impl("superfp_pwl", TORCH_FN(superfp_pwl_meta));
   m.impl("fixedpoint_pwl", TORCH_FN(fixedpoint_pwl_meta));
+  m.impl("ocp_pwl", TORCH_FN(ocp_pwl_meta));
   m.impl("custom_matmul_binaryK_counted", TORCH_FN(binaryK_matmul_counted_meta));
   m.impl("custom_matmul_superfp_counted", TORCH_FN(superfp_matmul_counted_meta));
   m.impl("custom_matmul_binaryK_fma_counted", TORCH_FN(binaryK_matmul_fma_counted_meta));

@@ -15,6 +15,7 @@ import torch
 from torch import nn
 
 from ..functional.norm import qbatchnorm, qgroupnorm, qlayernorm, qrmsnorm, qsoftmax
+from .format import _reject_positional_formats, _reject_positional_formats_args
 
 
 class QSoftmax(nn.Softmax):
@@ -44,6 +45,7 @@ class QSoftmax(nn.Softmax):
     _mptorch_owned = True
 
     def __init__(self, dim: int | None = None, formats: Any = None) -> None:
+        _reject_positional_formats(type(self).__name__, (("dim", dim),))
         super().__init__(dim)
         self.formats = formats
 
@@ -83,6 +85,7 @@ class QLayerNorm(nn.LayerNorm):
     _mptorch_owned = True
 
     def __init__(self, *args: Any, formats: Any = None, **kwargs: Any) -> None:
+        _reject_positional_formats_args(type(self).__name__, args)
         super().__init__(*args, **kwargs)
         self.formats = formats
 
@@ -114,6 +117,7 @@ class QRMSNorm(nn.RMSNorm):
     _mptorch_owned = True
 
     def __init__(self, *args: Any, formats: Any = None, **kwargs: Any) -> None:
+        _reject_positional_formats_args(type(self).__name__, args)
         super().__init__(*args, **kwargs)
         self.formats = formats
 
@@ -143,6 +147,7 @@ class QGroupNorm(nn.GroupNorm):
     _mptorch_owned = True
 
     def __init__(self, *args: Any, formats: Any = None, **kwargs: Any) -> None:
+        _reject_positional_formats_args(type(self).__name__, args)
         super().__init__(*args, **kwargs)
         self.formats = formats
 
@@ -217,6 +222,7 @@ class QBatchNorm1d(_QBatchNorm, nn.BatchNorm1d):
     _mptorch_owned = True
 
     def __init__(self, *args: Any, formats: Any = None, **kwargs: Any) -> None:
+        _reject_positional_formats_args(type(self).__name__, args)
         super().__init__(*args, **kwargs)
         self.formats = formats
 
@@ -240,6 +246,7 @@ class QBatchNorm2d(_QBatchNorm, nn.BatchNorm2d):
     _mptorch_owned = True
 
     def __init__(self, *args: Any, formats: Any = None, **kwargs: Any) -> None:
+        _reject_positional_formats_args(type(self).__name__, args)
         super().__init__(*args, **kwargs)
         self.formats = formats
 
@@ -263,5 +270,6 @@ class QBatchNorm3d(_QBatchNorm, nn.BatchNorm3d):
     _mptorch_owned = True
 
     def __init__(self, *args: Any, formats: Any = None, **kwargs: Any) -> None:
+        _reject_positional_formats_args(type(self).__name__, args)
         super().__init__(*args, **kwargs)
         self.formats = formats
