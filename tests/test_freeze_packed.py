@@ -167,7 +167,7 @@ def test_a_stochastic_packing_is_the_one_the_last_forward_used(device):
     under SR the frozen layer returns the last forward's result, draws and
     all, and the memo is cleared so as not to keep the codes alive."""
     fmt = _square(MXFP8_E4M3)
-    quant = BlockQuant(fmt, RoundMode.SR, axis=1)
+    quant = BlockQuant(fmt, RoundMode.SR, axis=1, prng_bits=8)
     layer = _layer(_formats(fmt, "pack", quant=quant), device)
     _frozen_equals_unfrozen(layer, _input(device))
     assert quant._memo[0] is None

@@ -295,15 +295,17 @@ def test_the_mac_resolves_to_the_flat_wrappers_spec():
                 saturation_mode=sat,
                 acc_saturation_mode=SaturationMode.SAT_NONE,
             )
-            mul2 = SuperFP(3, 4, 8, 7, saturation=sat)
-            acc2 = BinaryK(12, 7)
+            mul2 = SuperFP(3, 4, 8, 7, saturation=sat, prng_bits=3)
+            acc2 = BinaryK(12, 7, prng_bits=2)
             assert spec_for_mac(SplitMac(mul2, acc2, rounding=rm)) == _superfp_binaryK_spec(
                 mul_man_bits=3,
                 mul_exp_bits=4,
                 mul_normal_binades=8,
                 mul_bias=7,
+                mul_prng_bits=3,
                 acc_K=12,
                 acc_P=7,
+                acc_prng_bits=2,
                 rounding_mode=rm,
                 saturation_mode=sat,
                 acc_saturation_mode=SaturationMode.SAT_NONE,
@@ -390,6 +392,7 @@ def _sr_mac(direction, algorithm=NAIVE):
     mul, acc, outer = DIRECTIONS[direction]
     mul = type(mul)(**_fields(mul), prng_bits=10)
     acc = type(acc)(**_fields(acc), prng_bits=10)
+    outer = type(outer)(**_fields(outer), prng_bits=10)
     block_size = 8 if algorithm in (BLOCK, TREE) else None
     return SplitMac(
         mul,

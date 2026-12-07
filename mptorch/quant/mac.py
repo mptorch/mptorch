@@ -246,22 +246,31 @@ def _apply_prng_bits(fmt: Number, prng_bits: int | None) -> Number:
     raise TypeError(f"prng_bits is not supported for {type(fmt).__name__}")
 
 
+_SR_ZERO_BEHAVIOR: dict[RoundMode, str] = {
+    RoundMode.SR: "rounds toward zero (RZ)",
+    RoundMode.SR_B: "rounds to nearest, ties to even (RNE)",
+    RoundMode.SR_C: "rounds to nearest, ties away from zero (RNA)",
+}
+
+
 def _warn_zero_prng_bits(fmt: Number | None, rounding: RoundMode, *, role: str = "") -> None:
     """Warn when a stochastic rounding mode meets a format with ``prng_bits=0``.
 
-    IEEE P3109 defines 0-bit stochastic rounding as truncation toward zero (RZ),
-    which is rarely what a caller asking for ``RoundMode.SR`` on a default
-    format preset (such as ``E4M3`` or ``BinaryK(8, 4)``) intended.
+    IEEE P3109 defines 0-bit stochastic rounding as deterministic (``SR`` -> ``RZ``,
+    ``SR_B`` -> ``RNE``, ``SR_C`` -> ``RNA``), which is rarely what a caller asking
+    for stochastic rounding on a default format preset (such as ``E4M3`` or
+    ``BinaryK(8, 4)``) intended.
     """
     if fmt is None or not rounding.is_stochastic:
         return
     target = fmt.elem if isinstance(fmt, BlockFormat) else fmt
     if getattr(target, "prng_bits", None) == 0:
         where = f" in {role}" if role else ""
+        behavior = _SR_ZERO_BEHAVIOR.get(rounding, "is deterministic")
         warnings.warn(
             f"RoundMode.{rounding.name} with prng_bits=0{where} ({fmt!r}) draws 0 random bits "
-            "and always rounds toward zero (RZ); set prng_bits > 0 on the format (or pass "
-            "prng_bits=... to Quant / ScaledQuant) for stochastic rounding",
+            f"and always {behavior}; set prng_bits > 0 on the format (or pass "
+            "prng_bits=... to Quant / BlockQuant / ScaledQuant) for stochastic rounding",
             UserWarning,
             skip_file_prefixes=(*_library_frames(), "<string>"),
         )
@@ -451,6 +460,12 @@ class BlockQuant:
             Defaults to ``None``.
         carrier: Rounding carrier, as in :func:`mptorch.quant.block_quantize`.
             Defaults to ``None``.
+        prng_bits: Optional override for ``fmt.elem.prng_bits`` (useful with
+            preset block formats such as
+            ``BlockQuant(MXFP8_E4M3, RoundMode.SR, prng_bits=8)``). When given,
+            ``self.fmt`` is stored with that element ``prng_bits`` so equality
+            and hashing match constructing ``BlockQuant`` with the updated
+            format directly. Defaults to ``None``.
 
     Example::
 
@@ -471,6 +486,7 @@ class BlockQuant:
     axis: int = -1
     tensor_scale: float | None = None
     carrier: torch.dtype | None = None
+    prng_bits: int | None = field(default=None, repr=False, compare=False)
     # The last packing, as (weak reference to the tensor, its version, axis,
     # device, dtype, result). One entry is enough, since a BlockQuant packs one
     # weight. The device and the dtype are in the key because nn.Module's dtype
@@ -485,8 +501,11 @@ class BlockQuant:
     def __post_init__(self) -> None:
         if not isinstance(self.fmt, BlockFormat):
             raise TypeError(f"BlockQuant takes a BlockFormat, got {type(self.fmt).__name__}")
+        fmt = _apply_prng_bits(self.fmt, self.prng_bits)
+        assert isinstance(fmt, BlockFormat)
+        object.__setattr__(self, "fmt", fmt)
         _checked_carrier(self.carrier)
-        _warn_zero_prng_bits(self.fmt, self.rounding)
+        _warn_zero_prng_bits(fmt, self.rounding)
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         return block_quantize(

@@ -745,14 +745,16 @@ def test_in_place_arithmetic_is_reported_and_strict_raises():
 def _norm_formats(rounding, p=8, grad=True):
     sr = rounding is RoundMode.SR
     fmt = BinaryK(16, p, prng_bits=8) if sr else BinaryK(16, p)
+    acc = BinaryK(16, 11, prng_bits=8) if sr else ACC
     q = Quant(fmt, rounding)
-    return NormFormats.uniform(SplitMac(fmt, ACC, rounding=rounding), q, grad=q if grad else None)
+    return NormFormats.uniform(SplitMac(fmt, acc, rounding=rounding), q, grad=q if grad else None)
 
 
 def _softmax_formats(rounding, p=8):
     sr = rounding is RoundMode.SR
     fmt = BinaryK(16, p, prng_bits=8) if sr else BinaryK(16, p)
-    return SoftmaxFormats.uniform(SplitMac(fmt, ACC, rounding=rounding), Quant(fmt, rounding))
+    acc = BinaryK(16, 11, prng_bits=8) if sr else ACC
+    return SoftmaxFormats.uniform(SplitMac(fmt, acc, rounding=rounding), Quant(fmt, rounding))
 
 
 class _Norms(nn.Module):
@@ -909,7 +911,8 @@ class _Sums(nn.Module):
 def test_sums_and_means_are_qsum_and_qmean(device, rounding):
     sr = rounding is RoundMode.SR
     fmt = BinaryK(16, 8, prng_bits=8) if sr else BinaryK(16, 8)
-    f = ReductionFormats.uniform(SplitMac(fmt, ACC, rounding=rounding), Quant(fmt, rounding))
+    acc = BinaryK(16, 11, prng_bits=8) if sr else ACC
+    f = ReductionFormats.uniform(SplitMac(fmt, acc, rounding=rounding), Quant(fmt, rounding))
     sums = _Sums()
     model = nn.Sequential()
     model.add_module("sums", sums)

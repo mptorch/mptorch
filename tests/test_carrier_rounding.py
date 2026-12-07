@@ -21,6 +21,7 @@ that rounds each step's exact value with the binary64 quantizer, in every
 deterministic mode, the CPU and CUDA kernels to each other word for word.
 """
 
+import dataclasses
 import math
 import random
 import struct
@@ -1055,7 +1056,16 @@ PALETTE_ENTRIES = {
 }
 
 
+def _odd_fmt(fmt, mode: RoundMode, bits: int = 6):
+    if fmt is None or not mode.is_stochastic:
+        return fmt
+    if isinstance(fmt, Palette):
+        return Palette([dataclasses.replace(f, prng_bits=bits) for f in fmt])
+    return dataclasses.replace(fmt, prng_bits=bits)
+
+
 def _odd_mac(kind: str, fmt, mode: RoundMode) -> FusedMac | SplitMac:
+    fmt = _odd_fmt(fmt, mode)
     if kind == "fused":
         return FusedMac(fmt, rounding=mode, carrier_rounding=R.RO)
     acc = None if kind == "split unrounded sum" else fmt
@@ -1154,14 +1164,18 @@ S12 = SuperFP(9, 5, 16, 15)
 
 
 def _odd_conv_macs(mode: RoundMode) -> dict[str, FusedMac | SplitMac]:
+    b7 = _odd_fmt(BinaryK(12, 7), mode)
+    b12 = _odd_fmt(B12, mode)
+    s5 = _odd_fmt(SuperFP(5, 5, 16, 15), mode)
+    s12 = _odd_fmt(S12, mode)
     return {
-        "bk_split": SplitMac(BinaryK(12, 7), B12, rounding=mode, carrier_rounding=R.RO),
-        "bk_split_noacc": SplitMac(BinaryK(12, 7), None, rounding=mode, carrier_rounding=R.RO),
-        "bk_fused": FusedMac(B12, rounding=mode, carrier_rounding=R.RO),
-        "sf_split": SplitMac(SuperFP(5, 5, 16, 15), S12, rounding=mode, carrier_rounding=R.RO),
-        "sf_fused": FusedMac(S12, rounding=mode, carrier_rounding=R.RO),
-        "bk_sf_split": SplitMac(BinaryK(12, 7), S12, rounding=mode, carrier_rounding=R.RO),
-        "sf_bk_split": SplitMac(SuperFP(5, 5, 16, 15), B12, rounding=mode, carrier_rounding=R.RO),
+        "bk_split": SplitMac(b7, b12, rounding=mode, carrier_rounding=R.RO),
+        "bk_split_noacc": SplitMac(b7, None, rounding=mode, carrier_rounding=R.RO),
+        "bk_fused": FusedMac(b12, rounding=mode, carrier_rounding=R.RO),
+        "sf_split": SplitMac(s5, s12, rounding=mode, carrier_rounding=R.RO),
+        "sf_fused": FusedMac(s12, rounding=mode, carrier_rounding=R.RO),
+        "bk_sf_split": SplitMac(b7, s12, rounding=mode, carrier_rounding=R.RO),
+        "sf_bk_split": SplitMac(s5, b12, rounding=mode, carrier_rounding=R.RO),
     }
 
 
@@ -1269,22 +1283,25 @@ def _odd_accumulated_conv_macs(mode: RoundMode) -> dict[str, FusedMac | SplitMac
     family, the outer format on and off."""
     K, B, T = AccumulateAlgorithm.KAHAN, AccumulateAlgorithm.BLOCK, AccumulateAlgorithm.TREE
     odd: dict[str, Any] = dict(rounding=mode, carrier_rounding=R.RO)
-    bk_outer, sf_outer = BinaryK(20, 14), SuperFP(12, 6, 32, 31)
+    b7 = _odd_fmt(BinaryK(12, 7), mode)
+    b12 = _odd_fmt(B12, mode)
+    s5 = _odd_fmt(SuperFP(5, 5, 16, 15), mode)
+    s12 = _odd_fmt(S12, mode)
+    bk_outer = _odd_fmt(BinaryK(20, 14), mode)
+    sf_outer = _odd_fmt(SuperFP(12, 6, 32, 31), mode)
     return {
-        "bk_split_kahan": SplitMac(BinaryK(12, 7), B12, accumulate_algorithm=K, **odd),
-        "bk_noacc_tree": SplitMac(
-            BinaryK(12, 7), None, accumulate_algorithm=T, block_size=8, **odd
-        ),
+        "bk_split_kahan": SplitMac(b7, b12, accumulate_algorithm=K, **odd),
+        "bk_noacc_tree": SplitMac(b7, None, accumulate_algorithm=T, block_size=8, **odd),
         "bk_fused_block": FusedMac(
-            B12, accumulate_algorithm=B, block_size=4, outer=bk_outer, **odd
+            b12, accumulate_algorithm=B, block_size=4, outer=bk_outer, **odd
         ),
         "sf_split_tree": SplitMac(
-            SuperFP(5, 5, 16, 15), S12, accumulate_algorithm=T, block_size=4, outer=sf_outer, **odd
+            s5, s12, accumulate_algorithm=T, block_size=4, outer=sf_outer, **odd
         ),
-        "sf_fused_kahan": FusedMac(S12, accumulate_algorithm=K, **odd),
-        "bk_sf_block": SplitMac(BinaryK(12, 7), S12, accumulate_algorithm=B, block_size=32, **odd),
+        "sf_fused_kahan": FusedMac(s12, accumulate_algorithm=K, **odd),
+        "bk_sf_block": SplitMac(b7, s12, accumulate_algorithm=B, block_size=32, **odd),
         "sf_bk_tree": SplitMac(
-            SuperFP(5, 5, 16, 15), B12, accumulate_algorithm=T, block_size=2, outer=bk_outer, **odd
+            s5, b12, accumulate_algorithm=T, block_size=2, outer=bk_outer, **odd
         ),
     }
 

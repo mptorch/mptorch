@@ -117,13 +117,16 @@ def _binaryK_grid():
 def test_binaryK_split_mac_resolves_to_flat_spec(K, P, is_signed, rm, sat, sub):
     """A symmetric binaryK ``SplitMac`` equals ``_binaryK_spec`` with every field
     spelled out, so no mode or sign is dropped on the way to the op."""
-    fmt = BinaryK(K, P, is_signed=is_signed, saturation=sat, subnormals=sub)
+    bits = 4 if rm.is_stochastic else 0
+    fmt = BinaryK(K, P, prng_bits=bits, is_signed=is_signed, saturation=sat, subnormals=sub)
     assert spec_for_mac(SplitMac(fmt, fmt, rounding=rm)) == _binaryK_spec(
         mul_K=K,
         mul_P=P,
+        mul_prng_bits=bits,
         mul_is_signed=is_signed,
         acc_K=K,
         acc_P=P,
+        acc_prng_bits=bits,
         acc_is_signed=is_signed,
         rounding_mode=rm,
         saturation_mode=sat,
@@ -191,16 +194,19 @@ def test_the_domain_resolves_to_the_flat_spec(sat, domain):
 @pytest.mark.parametrize("binades", [1, 8])
 def test_superfp_split_mac_resolves_to_flat_spec(rm, binades):
     """The superfp twin of the binaryK equality, at one and eight normal binades."""
-    fmt = SuperFP(3, 4, binades, 7)
+    bits = 4 if rm.is_stochastic else 0
+    fmt = SuperFP(3, 4, binades, 7, prng_bits=bits)
     assert spec_for_mac(SplitMac(fmt, fmt, rounding=rm)) == _superfp_spec(
         mul_man_bits=3,
         mul_exp_bits=4,
         mul_normal_binades=binades,
         mul_bias=7,
+        mul_prng_bits=bits,
         acc_man_bits=3,
         acc_exp_bits=4,
         acc_normal_binades=binades,
         acc_bias=7,
+        acc_prng_bits=bits,
         rounding_mode=rm,
     )
 
@@ -208,11 +214,19 @@ def test_superfp_split_mac_resolves_to_flat_spec(rm, binades):
 @pytest.mark.parametrize("rm", [RoundMode.RNE, RoundMode.SR])
 def test_fused_macs_resolve_to_flat_specs(rm):
     """A ``FusedMac`` of either family equals its ``*_fma_spec``."""
-    assert spec_for_mac(FusedMac(BinaryK(8, 4), rounding=rm)) == _binaryK_fma_spec(
-        fma_K=8, fma_P=4, rounding_mode=rm
+    bits = 4 if rm.is_stochastic else 0
+    assert spec_for_mac(FusedMac(BinaryK(8, 4, prng_bits=bits), rounding=rm)) == _binaryK_fma_spec(
+        fma_K=8, fma_P=4, fma_prng_bits=bits, rounding_mode=rm
     )
-    assert spec_for_mac(FusedMac(SuperFP(3, 4, 8, 7), rounding=rm)) == _superfp_fma_spec(
-        fma_man_bits=3, fma_exp_bits=4, fma_normal_binades=8, fma_bias=7, rounding_mode=rm
+    assert spec_for_mac(
+        FusedMac(SuperFP(3, 4, 8, 7, prng_bits=bits), rounding=rm)
+    ) == _superfp_fma_spec(
+        fma_man_bits=3,
+        fma_exp_bits=4,
+        fma_normal_binades=8,
+        fma_bias=7,
+        fma_prng_bits=bits,
+        rounding_mode=rm,
     )
 
 
@@ -239,83 +253,115 @@ def test_odd_macs_resolve_to_flat_specs(rm):
     """``carrier_rounding=RoundMode.RO`` resolves to the ``*_odd`` builders'
     specs: the twin's schema arguments, the odd op, and the findings of the
     twin plus the guarantee's (none for these formats)."""
+    bits = 4 if rm.is_stochastic else 0
     odd: dict[str, Any] = dict(rounding=rm, carrier_rounding=RoundMode.RO)
-    assert spec_for_mac(FusedMac(BinaryK(8, 4), **odd)) == _binaryK_fma_odd_spec(
-        fma_K=8, fma_P=4, rounding_mode=rm
+    assert spec_for_mac(FusedMac(BinaryK(8, 4, prng_bits=bits), **odd)) == _binaryK_fma_odd_spec(
+        fma_K=8, fma_P=4, fma_prng_bits=bits, rounding_mode=rm
     )
-    assert spec_for_mac(FusedMac(SuperFP(3, 4, 8, 7), **odd)) == _superfp_fma_odd_spec(
-        fma_man_bits=3, fma_exp_bits=4, fma_normal_binades=8, fma_bias=7, rounding_mode=rm
+    assert spec_for_mac(
+        FusedMac(SuperFP(3, 4, 8, 7, prng_bits=bits), **odd)
+    ) == _superfp_fma_odd_spec(
+        fma_man_bits=3,
+        fma_exp_bits=4,
+        fma_normal_binades=8,
+        fma_bias=7,
+        fma_prng_bits=bits,
+        rounding_mode=rm,
     )
-    assert spec_for_mac(SplitMac(BinaryK(8, 4), BinaryK(16, 11), **odd)) == _binaryK_odd_spec(
-        mul_K=8, mul_P=4, acc_K=16, acc_P=11, rounding_mode=rm
+    assert spec_for_mac(
+        SplitMac(BinaryK(8, 4, prng_bits=bits), BinaryK(16, 11, prng_bits=bits), **odd)
+    ) == _binaryK_odd_spec(
+        mul_K=8,
+        mul_P=4,
+        mul_prng_bits=bits,
+        acc_K=16,
+        acc_P=11,
+        acc_prng_bits=bits,
+        rounding_mode=rm,
     )
-    sfp: dict[str, Any] = dict(man_bits=3, exp_bits=4, normal_binades=8, bias=7)
+    sfp: dict[str, Any] = dict(man_bits=3, exp_bits=4, normal_binades=8, bias=7, prng_bits=bits)
     assert spec_for_mac(SplitMac(SuperFP(**sfp), None, **odd)) == _superfp_odd_spec(
         **{f"mul_{k}": v for k, v in sfp.items()}, accumulate_quant=False, rounding_mode=rm
     )
-    spec = spec_for_mac(FusedMac(BinaryK(8, 4), **odd))
-    plain = spec_for_mac(FusedMac(BinaryK(8, 4), rounding=rm))
+    bk8 = BinaryK(8, 4, prng_bits=bits)
+    spec = spec_for_mac(FusedMac(bk8, **odd))
+    plain = spec_for_mac(FusedMac(bk8, rounding=rm))
     assert spec.op is torch.ops.mptorch.custom_matmul_binaryK_fma_odd.default
     assert spec.args == plain.args  # the twin's schema, argument for argument
-    assert FusedMac(BinaryK(8, 4), **odd) != FusedMac(BinaryK(8, 4), rounding=rm)  # memo key
+    assert FusedMac(bk8, **odd) != FusedMac(bk8, rounding=rm)  # memo key
 
 
 @pytest.mark.parametrize("rm", [RoundMode.RNE, RoundMode.RU, RoundMode.SR])
 def test_odd_palette_and_cross_family_macs_resolve_to_flat_specs(rm):
     """The palette and cross-family macs under ``carrier_rounding=RoundMode.RO``
     resolve to their ``*_odd`` builders' specs, on the twins' schemas."""
+    bits = 4 if rm.is_stochastic else 0
     odd: dict[str, Any] = dict(rounding=rm, carrier_rounding=RoundMode.RO)
-    bk = Palette([BinaryK(8, 4), BinaryK(8, 3)])
-    sf = Palette([SuperFP(3, 4, 8, 7), SuperFP(2, 4, 8, 7)])
+    bk = Palette([BinaryK(8, 4, prng_bits=bits), BinaryK(8, 3, prng_bits=bits)])
+    sf = Palette([SuperFP(3, 4, 8, 7, prng_bits=bits), SuperFP(2, 4, 8, 7, prng_bits=bits)])
     sfp: dict[str, Any] = dict(man_bits=[3, 2], exp_bits=[4, 4], normal_binades=[8, 8], bias=[7, 7])
-    bk_flat: dict[str, Any] = dict(mul_K=[8, 8], mul_P=[4, 3], acc_K=16, acc_P=11)
+    bk_flat: dict[str, Any] = dict(
+        mul_K=[8, 8], mul_P=[4, 3], mul_prng_bits=bits, acc_K=16, acc_P=11, acc_prng_bits=bits
+    )
     pairs = [
         (
-            SplitMac(bk, BinaryK(16, 11), **odd),
+            SplitMac(bk, BinaryK(16, 11, prng_bits=bits), **odd),
             _binaryK_mixed_odd_spec(**bk_flat, rounding_mode=rm),
             _binaryK_mixed_spec(**bk_flat, rounding_mode=rm),
         ),
         (
             SplitMac(sf, None, **odd),
             _superfp_mixed_odd_spec(
-                **{f"mul_{k}": v for k, v in sfp.items()}, accumulate_quant=False, rounding_mode=rm
+                **{f"mul_{k}": v for k, v in sfp.items()},
+                mul_prng_bits=bits,
+                accumulate_quant=False,
+                rounding_mode=rm,
             ),
             _superfp_mixed_spec(
-                **{f"mul_{k}": v for k, v in sfp.items()}, accumulate_quant=False, rounding_mode=rm
+                **{f"mul_{k}": v for k, v in sfp.items()},
+                mul_prng_bits=bits,
+                accumulate_quant=False,
+                rounding_mode=rm,
             ),
         ),
         (
             FusedMac(bk, **odd),
-            _binaryK_fma_mixed_odd_spec(fma_K=[8, 8], fma_P=[4, 3], rounding_mode=rm),
-            _binaryK_fma_mixed_spec(fma_K=[8, 8], fma_P=[4, 3], rounding_mode=rm),
+            _binaryK_fma_mixed_odd_spec(
+                fma_K=[8, 8], fma_P=[4, 3], fma_prng_bits=bits, rounding_mode=rm
+            ),
+            _binaryK_fma_mixed_spec(
+                fma_K=[8, 8], fma_P=[4, 3], fma_prng_bits=bits, rounding_mode=rm
+            ),
         ),
         (
             FusedMac(sf, **odd),
             _superfp_fma_mixed_odd_spec(
-                **{f"fma_{k}": v for k, v in sfp.items()}, rounding_mode=rm
+                **{f"fma_{k}": v for k, v in sfp.items()}, fma_prng_bits=bits, rounding_mode=rm
             ),
-            _superfp_fma_mixed_spec(**{f"fma_{k}": v for k, v in sfp.items()}, rounding_mode=rm),
+            _superfp_fma_mixed_spec(
+                **{f"fma_{k}": v for k, v in sfp.items()}, fma_prng_bits=bits, rounding_mode=rm
+            ),
         ),
         (
-            SplitMac(BinaryK(8, 4), SuperFP(3, 4, 8, 7), **odd),
+            SplitMac(BinaryK(8, 4, prng_bits=bits), SuperFP(3, 4, 8, 7, prng_bits=bits), **odd),
             _binaryK_superfp_odd_spec(
-                mul_K=8, mul_P=4, acc_man_bits=3, acc_exp_bits=4, acc_normal_binades=8,
-                acc_bias=7, rounding_mode=rm,
+                mul_K=8, mul_P=4, mul_prng_bits=bits, acc_man_bits=3, acc_exp_bits=4,
+                acc_normal_binades=8, acc_bias=7, acc_prng_bits=bits, rounding_mode=rm,
             ),
             _binaryK_superfp_spec(
-                mul_K=8, mul_P=4, acc_man_bits=3, acc_exp_bits=4, acc_normal_binades=8,
-                acc_bias=7, rounding_mode=rm,
+                mul_K=8, mul_P=4, mul_prng_bits=bits, acc_man_bits=3, acc_exp_bits=4,
+                acc_normal_binades=8, acc_bias=7, acc_prng_bits=bits, rounding_mode=rm,
             ),
         ),
         (
-            SplitMac(SuperFP(3, 4, 8, 7), BinaryK(16, 11), **odd),
+            SplitMac(SuperFP(3, 4, 8, 7, prng_bits=bits), BinaryK(16, 11, prng_bits=bits), **odd),
             _superfp_binaryK_odd_spec(
-                mul_man_bits=3, mul_exp_bits=4, mul_normal_binades=8, mul_bias=7, acc_K=16,
-                acc_P=11, rounding_mode=rm,
+                mul_man_bits=3, mul_exp_bits=4, mul_normal_binades=8, mul_bias=7,
+                mul_prng_bits=bits, acc_K=16, acc_P=11, acc_prng_bits=bits, rounding_mode=rm,
             ),
             _superfp_binaryK_spec(
-                mul_man_bits=3, mul_exp_bits=4, mul_normal_binades=8, mul_bias=7, acc_K=16,
-                acc_P=11, rounding_mode=rm,
+                mul_man_bits=3, mul_exp_bits=4, mul_normal_binades=8, mul_bias=7,
+                mul_prng_bits=bits, acc_K=16, acc_P=11, acc_prng_bits=bits, rounding_mode=rm,
             ),
         ),
     ]  # fmt: skip
@@ -331,32 +377,53 @@ def test_odd_accumulated_macs_resolve_to_flat_specs(rm):
     """KAHAN, BLOCK and TREE under ``carrier_rounding=RoundMode.RO`` resolve
     to the ``*_accumulated_odd`` builders' specs, on the ``*_accumulated``
     twins' schemas, the outer format included."""
+    bits = 4 if rm.is_stochastic else 0
     odd: dict[str, Any] = dict(rounding=rm, carrier_rounding=RoundMode.RO)
     K, B, T = AccumulateAlgorithm.KAHAN, AccumulateAlgorithm.BLOCK, AccumulateAlgorithm.TREE
-    sfp: dict[str, Any] = dict(man_bits=3, exp_bits=4, normal_binades=8, bias=7)
+    sfp: dict[str, Any] = dict(man_bits=3, exp_bits=4, normal_binades=8, bias=7, prng_bits=bits)
     sf_outer: dict[str, Any] = dict(
-        outer_man_bits=5, outer_exp_bits=5, outer_normal_binades=16, outer_bias=15
+        outer_man_bits=5,
+        outer_exp_bits=5,
+        outer_normal_binades=16,
+        outer_bias=15,
+        outer_prng_bits=bits,
     )
     pairs: list[tuple[SplitMac | FusedMac, dict[str, Any], Any, Any]] = [
         (
-            SplitMac(BinaryK(8, 4), BinaryK(16, 11), accumulate_algorithm=K, **odd),
-            dict(mul_K=8, mul_P=4, acc_K=16, acc_P=11, accumulate_algorithm=K),
+            SplitMac(
+                BinaryK(8, 4, prng_bits=bits),
+                BinaryK(16, 11, prng_bits=bits),
+                accumulate_algorithm=K,
+                **odd,
+            ),
+            dict(
+                mul_K=8, mul_P=4, mul_prng_bits=bits, acc_K=16, acc_P=11, acc_prng_bits=bits,
+                accumulate_algorithm=K,
+            ),
             _binaryK_accumulated_odd_spec,
             _binaryK_accumulated_spec,
         ),
         (
-            SplitMac(SuperFP(**sfp), None, accumulate_algorithm=T, block_size=4,
-                     outer=SuperFP(5, 5, 16, 15), **odd),
-            dict(**{f"mul_{k}": v for k, v in sfp.items()}, accumulate_quant=False,
-                 accumulate_algorithm=T, block_size=4, **sf_outer),
+            SplitMac(
+                SuperFP(**sfp), None, accumulate_algorithm=T, block_size=4,
+                outer=SuperFP(5, 5, 16, 15, prng_bits=bits), **odd,
+            ),
+            dict(
+                **{f"mul_{k}": v for k, v in sfp.items()}, accumulate_quant=False,
+                accumulate_algorithm=T, block_size=4, **sf_outer,
+            ),
             _superfp_accumulated_odd_spec,
             _superfp_accumulated_spec,
         ),
         (
-            FusedMac(BinaryK(16, 11), accumulate_algorithm=B, block_size=8,
-                     outer=BinaryK(20, 14), **odd),
-            dict(fma_K=16, fma_P=11, accumulate_algorithm=B, block_size=8, outer_K=20,
-                 outer_P=14),
+            FusedMac(
+                BinaryK(16, 11, prng_bits=bits), accumulate_algorithm=B, block_size=8,
+                outer=BinaryK(20, 14, prng_bits=bits), **odd,
+            ),
+            dict(
+                fma_K=16, fma_P=11, fma_prng_bits=bits, accumulate_algorithm=B, block_size=8,
+                outer_K=20, outer_P=14, outer_prng_bits=bits,
+            ),
             _binaryK_fma_accumulated_odd_spec,
             _binaryK_fma_accumulated_spec,
         ),
@@ -367,17 +434,26 @@ def test_odd_accumulated_macs_resolve_to_flat_specs(rm):
             _superfp_fma_accumulated_spec,
         ),
         (
-            SplitMac(BinaryK(8, 4), SuperFP(**sfp), accumulate_algorithm=B, block_size=4,
-                     outer=SuperFP(5, 5, 16, 15), **odd),
-            dict(mul_K=8, mul_P=4, **{f"acc_{k}": v for k, v in sfp.items()},
-                 accumulate_algorithm=B, block_size=4, **sf_outer),
+            SplitMac(
+                BinaryK(8, 4, prng_bits=bits), SuperFP(**sfp), accumulate_algorithm=B,
+                block_size=4, outer=SuperFP(5, 5, 16, 15, prng_bits=bits), **odd,
+            ),
+            dict(
+                mul_K=8, mul_P=4, mul_prng_bits=bits, **{f"acc_{k}": v for k, v in sfp.items()},
+                accumulate_algorithm=B, block_size=4, **sf_outer,
+            ),
             _binaryK_superfp_accumulated_odd_spec,
             _binaryK_superfp_accumulated_spec,
         ),
         (
-            SplitMac(SuperFP(**sfp), BinaryK(16, 11), accumulate_algorithm=T, block_size=16, **odd),
-            dict(**{f"mul_{k}": v for k, v in sfp.items()}, acc_K=16, acc_P=11,
-                 accumulate_algorithm=T, block_size=16),
+            SplitMac(
+                SuperFP(**sfp), BinaryK(16, 11, prng_bits=bits), accumulate_algorithm=T,
+                block_size=16, **odd,
+            ),
+            dict(
+                **{f"mul_{k}": v for k, v in sfp.items()}, acc_K=16, acc_P=11, acc_prng_bits=bits,
+                accumulate_algorithm=T, block_size=16,
+            ),
             _superfp_binaryK_accumulated_odd_spec,
             _superfp_binaryK_accumulated_spec,
         ),
@@ -1319,8 +1395,8 @@ def test_block_mac_resolves_to_the_flat_spec():
     from mptorch.quant.mac import spec_for_block_mac
     from mptorch.quant.ops.block import _block_gemm_spec
 
-    for acc, fused, rm, alg, bs, outer, epilogue in itertools.product(
-        (None, BinaryK(16, 11)),
+    for has_acc, fused, rm, alg, bs, outer, epilogue in itertools.product(
+        (False, True),
         (False, True),
         (RoundMode.RNE, RoundMode.SR),
         (AccumulateAlgorithm.NAIVE, AccumulateAlgorithm.BLOCK),
@@ -1328,6 +1404,7 @@ def test_block_mac_resolves_to_the_flat_spec():
         (None,),
         (False, True),
     ):
+        acc = BinaryK(16, 11, prng_bits=4 if rm.is_stochastic else 0) if has_acc else None
         block = 8 if alg is AccumulateAlgorithm.BLOCK else bs
         mac = BlockMac(
             MXFP8_E4M3,

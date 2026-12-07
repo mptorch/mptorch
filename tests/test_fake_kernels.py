@@ -113,8 +113,8 @@ A = AccumulateAlgorithm
 BK = BinaryK(8, 4, prng_bits=8)
 BK_ACC = BinaryK(16, 11, prng_bits=8)
 SFP = SuperFP(3, 4, 2, 7, prng_bits=8)
-PAL = Palette([BinaryK(8, 4), BinaryK(8, 3)])
-PAL_SFP = Palette([SuperFP(3, 4, 2, 7), SuperFP(2, 4, 2, 7)])
+PAL = Palette([BinaryK(8, 4, prng_bits=8), BinaryK(8, 3, prng_bits=8)])
+PAL_SFP = Palette([SuperFP(3, 4, 2, 7, prng_bits=8), SuperFP(2, 4, 2, 7, prng_bits=8)])
 
 # One mac per GEMM op, all under SR: NAIVE split and fused in each family,
 # the palette twins, the accumulated twins, the cross-family pairs and the
@@ -294,7 +294,7 @@ def _workload():
     ocp_quantize_(x.clone(), 3, 4, 7, 1, prng_bits=8, rounding_mode=SR, preserve_neg_zero=True)
     binaryK_quantize(x.bfloat16(), 8, 4, carrier=torch.float64)  # reaches narrow_float64
     # the scaled quantizers' fused ops: one scale, per row, per block
-    ScaledQuant(BinaryK(8, 4, prng_bits=8), SR)(x)
+    ScaledQuant(BinaryK(8, 4, prng_bits=8), SR, margin=1)(x)
     ScaledQuant(SuperFP(3, 4, 2, 7), granularity="row")(x)
     ScaledQuant(FixedPoint(8, 5), granularity="block", block_size=5)(x)
     ScaledQuant(OFP8_E4M3, granularity="row")(x)
@@ -1349,7 +1349,9 @@ class _Matmul(nn.Module):
     def __init__(self):
         super().__init__()
         torch.manual_seed(0)
-        self.mm = QMatmul(SplitMac(BinaryK(8, 4, prng_bits=8), BinaryK(16, 11), rounding=SR))
+        self.mm = QMatmul(
+            SplitMac(BinaryK(8, 4, prng_bits=8), BinaryK(16, 11, prng_bits=8), rounding=SR)
+        )
         self.b = nn.Parameter(torch.randn(32, 8))
 
     def forward(self, x):

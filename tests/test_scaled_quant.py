@@ -115,7 +115,10 @@ class _TutorialScaledQuant:
     the library had one, with the rounding mode added."""
 
     def __init__(self, fmt, max_finite, rounding=RoundMode.RNE):
-        self.q = Quant(BinaryK(fmt.K, fmt.P, bias=fmt.bias, saturation=SAT), rounding)
+        bits = fmt.prng_bits or (8 if rounding.is_stochastic else 0)
+        self.q = Quant(
+            BinaryK(fmt.K, fmt.P, bias=fmt.bias, prng_bits=bits, saturation=SAT), rounding
+        )
         self.max_finite = max_finite
 
     def __call__(self, t):
@@ -131,7 +134,12 @@ class _TutorialScaledQuant:
 def test_the_tutorials_class(device, fmt, target, rounding):
     g = _data(device) * 0.1
     tutorial = _TutorialScaledQuant(fmt, target, rounding)
-    sq = ScaledQuant(BinaryK(fmt.K, fmt.P, bias=fmt.bias, saturation=SAT), rounding, target=target)
+    bits = fmt.prng_bits or (8 if rounding.is_stochastic else 0)
+    sq = ScaledQuant(
+        BinaryK(fmt.K, fmt.P, bias=fmt.bias, prng_bits=bits, saturation=SAT),
+        rounding,
+        target=target,
+    )
     assert torch.equal(_run(device, sq, g), _run(device, tutorial, g))
 
 

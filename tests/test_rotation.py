@@ -60,7 +60,7 @@ def _sylvester(r: int) -> torch.Tensor:
 
 
 def _linear_formats(rotation, rounding=RoundMode.RNE, fwd=MXFP4_E2M1) -> GemmFormats:
-    acc = BinaryK(16, 8) if rounding.is_stochastic else None
+    acc = BinaryK(16, 8, prng_bits=8) if rounding.is_stochastic else None
     recipe = presets.mx(fwd, MXFP8_E5M2, acc, rounding=rounding, rotation=rotation)
     return dict(recipe.rules[0].kinds)["linear"]
 
@@ -324,7 +324,7 @@ def test_tier3_the_forward_is_the_block_gemm_of_the_rotated_operands(device):
 def test_tier3_a_rotated_matmul_is_the_matmul_over_rotated_operands(device, rounding):
     """For a matmul, ``a R`` and ``R^T b``, the gradients rotated back along
     ``a``'s last axis and ``b``'s axis -2."""
-    acc = BinaryK(16, 8) if rounding.is_stochastic else None
+    acc = BinaryK(16, 8, prng_bits=8) if rounding.is_stochastic else None
     mac = BlockMac(MXFP4_E2M1, MXFP4_E2M1, acc, rounding=rounding)
     gf = GemmFormats(fwd_mac=mac, igrad_mac=mac, wgrad_mac=mac, rotation=Hadamard(32))
     rotated = QMatmul(gf.matmul())
@@ -486,7 +486,7 @@ def test_simulate_is_the_converted_model(device, rounding):
     torch.manual_seed(0)
     model = MiniLlama(tie=True).to(device)
     ids = torch.randint(0, 64, (2, 8), generator=torch.Generator().manual_seed(3)).to(device)
-    acc = BinaryK(16, 8) if rounding.is_stochastic else None
+    acc = BinaryK(16, 8, prng_bits=8) if rounding.is_stochastic else None
     recipe = presets.mx(MXFP4_E2M1, acc=acc, rounding=rounding, rotation=Hadamard(128))
     converted, _ = convert(model, recipe)
     want = _run(converted, ids)

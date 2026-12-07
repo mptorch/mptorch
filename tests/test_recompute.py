@@ -273,9 +273,10 @@ def test_a_block_fake_quantizer_is_recomputed(device, rounding):
 
     def run(flags):
         torch.manual_seed(7)
+        bits = 8 if rounding.is_stochastic else None
         f = QAffineFormats(
-            input_quant=BlockQuant(MXFP8_E4M3, rounding),
-            weight_quant=BlockQuant(MXFP8_E4M3, rounding),
+            input_quant=BlockQuant(MXFP8_E4M3, rounding, prng_bits=bits),
+            weight_quant=BlockQuant(MXFP8_E4M3, rounding, prng_bits=bits),
         )
         if flags is not None:
             f.recompute_input, f.recompute_weight = flags

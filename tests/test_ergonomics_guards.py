@@ -167,11 +167,18 @@ def test_gemm_formats_autoconvert_in_layers():
 # --- prng_bits == 0 warning & Quant/ScaledQuant prng_bits override --------------------------
 
 
-@pytest.mark.parametrize("rm", [RoundMode.SR, RoundMode.SR_B, RoundMode.SR_C])
-def test_zero_prng_bits_under_stochastic_warns(rm):
-    with pytest.warns(UserWarning, match="prng_bits=0"):
+@pytest.mark.parametrize(
+    "rm,det_tag",
+    [
+        (RoundMode.SR, "RZ"),
+        (RoundMode.SR_B, "RNE"),
+        (RoundMode.SR_C, "RNA"),
+    ],
+)
+def test_zero_prng_bits_under_stochastic_warns(rm, det_tag):
+    with pytest.warns(UserWarning, match=f"prng_bits=0.*{det_tag}"):
         Quant(E4M3, rm)
-    with pytest.warns(UserWarning, match="prng_bits=0"):
+    with pytest.warns(UserWarning, match=f"prng_bits=0.*{det_tag}"):
         BlockQuant(MXFP8_E4M3, rm)
     with pytest.warns(UserWarning, match="prng_bits=0"):
         SplitMac(BinaryK(8, 4), BinaryK(16, 11), rounding=rm)
@@ -194,6 +201,7 @@ def test_prng_bits_override_on_quant_and_scaled_quant():
         sat_e4m3 = dataclasses.replace(E4M3, saturation=SaturationMode.SAT_FINITE)
         sq = ScaledQuant(sat_e4m3, RoundMode.SR, prng_bits=8)
         qb = Quant(MXFP8_E4M3, RoundMode.SR, prng_bits=4)
+        bq = BlockQuant(MXFP8_E4M3, RoundMode.SR, prng_bits=8)
     assert not caught
 
     q_manual = Quant(dataclasses.replace(E4M3, prng_bits=8), RoundMode.SR)
@@ -211,6 +219,14 @@ def test_prng_bits_override_on_quant_and_scaled_quant():
     assert isinstance(qb.fmt, BlockFormat)
     assert isinstance(qb.fmt.elem, BinaryK)
     assert qb.fmt.elem.prng_bits == 4
+
+    bq_manual = BlockQuant(
+        dataclasses.replace(MXFP8_E4M3, elem=dataclasses.replace(MXFP8_E4M3.elem, prng_bits=8)),
+        RoundMode.SR,
+    )
+    assert bq == bq_manual
+    assert hash(bq) == hash(bq_manual)
+    assert bq.fmt.elem.prng_bits == 8
 
     # Deterministic mode with prng_bits=0 never warns
     with warnings.catch_warnings(record=True) as caught_det:

@@ -246,7 +246,7 @@ def test_inductor_fuses_superfp_and_directed_no_fallback(device):
 @pytest.mark.parametrize("device", cuda_devices)
 def test_inductor_fallback_sr_and_fp64(device):
     x32 = torch.randn(256, device=device, dtype=torch.float32)
-    q_sr = Quant(BinaryK(8, 4, saturation=SaturationMode.SAT_FINITE), RoundMode.SR)
+    q_sr = Quant(BinaryK(8, 4, saturation=SaturationMode.SAT_FINITE), RoundMode.SR, prng_bits=8)
     # Deterministic check: just ensure it compiles and runs without error
     out = torch.compile(q_sr, fullgraph=True)(x32)
     assert out.shape == x32.shape

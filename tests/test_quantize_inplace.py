@@ -380,11 +380,12 @@ def test_quant_inplace(device, fmt, rounding):
     """``Quant(fmt, rounding, inplace=True)`` rounds its argument to what
     ``Quant(fmt, rounding)`` returns, and returns the argument."""
     x = _input(device, torch.float32, 4099)
+    bits = 4 if rounding.is_stochastic and fmt.prng_bits == 0 else None
     torch.manual_seed(11)
-    expected = Quant(fmt, rounding)(x)
+    expected = Quant(fmt, rounding, prng_bits=bits)(x)
     y = x.clone()
     torch.manual_seed(11)
-    out = Quant(fmt, rounding, inplace=True)(y)
+    out = Quant(fmt, rounding, inplace=True, prng_bits=bits)(y)
     assert out is y
     assert _same_words(y, expected)
     assert not _same_words(x, expected)  # the out-of-place call left x alone

@@ -43,17 +43,24 @@ E4M3, E5M2, B16 = BinaryK(8, 4), BinaryK(8, 3), BinaryK(16, 11)
 devices = ["cpu", *cuda_devices, pytest.param("mps", marks=requires_mps)]
 
 
+def _fmt_for(fmt, mode):
+    if mode.is_stochastic:
+        return BinaryK(fmt.K, fmt.P, prng_bits=8)
+    return fmt
+
+
 def _recipe(mode=RoundMode.RNE, **extra):
-    mac = SplitMac(E4M3, B16, rounding=mode)
+    e4, e5, b16 = _fmt_for(E4M3, mode), _fmt_for(E5M2, mode), _fmt_for(B16, mode)
+    mac = SplitMac(e4, b16, rounding=mode)
     return Recipe(
         linear=GemmFormats(
             fwd_mac=mac,
             igrad_mac=mac,
             wgrad_mac=mac,
-            input_quant=Quant(E4M3, mode),
-            weight_quant=Quant(E4M3, mode),
-            igrad_quant=Quant(E5M2, mode),
-            wgrad_quant=Quant(E5M2, mode),
+            input_quant=Quant(e4, mode),
+            weight_quant=Quant(e4, mode),
+            igrad_quant=Quant(e5, mode),
+            wgrad_quant=Quant(e5, mode),
             **extra,
         )
     )
@@ -257,7 +264,7 @@ class _Transformerish(nn.Module):
 
 
 def _opt_in_recipe(mode=RoundMode.RNE, carrier_rounding=RoundMode.RNE):
-    mac = SplitMac(E4M3, B16, rounding=mode)
+    mac = SplitMac(_fmt_for(E4M3, mode), _fmt_for(B16, mode), rounding=mode)
     q = Quant(BinaryK(8, 4, prng_bits=8), mode)
     return Recipe(
         linear=GemmFormats.uniform(mac, q),

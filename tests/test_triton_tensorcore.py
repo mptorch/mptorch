@@ -239,6 +239,7 @@ def test_mxfp8_tc_qmm_and_qlinear_accuracy(device, fmt_a, fmt_b):
     torch.testing.assert_close(l_tc.weight.grad, l_ref.weight.grad, atol=2e-2, rtol=1e-2)
 
 
+@pytest.mark.filterwarnings("ignore:Dynamo detected a call to a `functools.lru_cache`:UserWarning")
 @pytest.mark.parametrize("device", cuda_devices)
 def test_tensorcore_torch_compile_fullgraph(device):
     _requires_sm89(device)

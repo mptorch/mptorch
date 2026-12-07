@@ -22,6 +22,7 @@ on the widened operands. On MPS the binary32 tests run as well, and an MPS
 pass is held to the CPU pass's words, SR included.
 """
 
+import dataclasses
 import itertools
 from typing import Any
 
@@ -62,6 +63,12 @@ B8 = BinaryK(8, 4)
 B12 = BinaryK(12, 7)
 S8 = SuperFP(3, 4, 8, 7)
 S12 = SuperFP(5, 5, 16, 15)
+
+
+def _for_mode(fmt, mode):
+    if fmt is None or not mode.is_stochastic:
+        return fmt
+    return dataclasses.replace(fmt, prng_bits=8)
 
 
 # --- the references ------------------------------------------------------------
@@ -323,15 +330,17 @@ def _check_three_passes(
 
 
 def _macs(mode):
+    b8, b12 = _for_mode(B8, mode), _for_mode(B12, mode)
+    s8, s12 = _for_mode(S8, mode), _for_mode(S12, mode)
     return {
-        "bk_split": SplitMac(B8, B12, rounding=mode),
-        "bk_split_noacc": SplitMac(B8, None, rounding=mode),
-        "bk_fused": FusedMac(B12, rounding=mode),
-        "sf_split": SplitMac(S8, S12, rounding=mode),
-        "sf_fused": FusedMac(S12, rounding=mode),
+        "bk_split": SplitMac(b8, b12, rounding=mode),
+        "bk_split_noacc": SplitMac(b8, None, rounding=mode),
+        "bk_fused": FusedMac(b12, rounding=mode),
+        "sf_split": SplitMac(s8, s12, rounding=mode),
+        "sf_fused": FusedMac(s12, rounding=mode),
         # the cross-family ops: products of one family, sums of the other
-        "bk_sf_split": SplitMac(B8, S12, rounding=mode),
-        "sf_bk_split": SplitMac(S8, B12, rounding=mode),
+        "bk_sf_split": SplitMac(b8, s12, rounding=mode),
+        "sf_bk_split": SplitMac(s8, b12, rounding=mode),
     }
 
 
@@ -365,7 +374,8 @@ GEOMETRIES = {
 @pytest.mark.parametrize("mode", [RoundMode.RNE, RoundMode.RZ, RoundMode.SR], ids=lambda m: m.name)
 def test_tier3_geometries(device, geometry, mode):
     size, kernel, stride, padding, dilation, groups, C, Cout = GEOMETRIES[geometry]
-    for mac in (SplitMac(B8, B12, rounding=mode), FusedMac(S12, rounding=mode)):
+    b8, b12, s12 = _for_mode(B8, mode), _for_mode(B12, mode), _for_mode(S12, mode)
+    for mac in (SplitMac(b8, b12, rounding=mode), FusedMac(s12, rounding=mode)):
         _check_three_passes(
             mac,
             device,
@@ -381,23 +391,25 @@ def test_tier3_geometries(device, geometry, mode):
 
 
 def _accumulated(mode):
+    b8, b12 = _for_mode(B8, mode), _for_mode(B12, mode)
+    s8, s12 = _for_mode(S8, mode), _for_mode(S12, mode)
     out = []
     for alg, bs, outer in (
         (KAHAN, None, None),
         (BLOCK, 4, None),
-        (BLOCK, 32, B12),
+        (BLOCK, 32, b12),
         (TREE, 8, None),
-        (TREE, 4, B12),
+        (TREE, 4, b12),
     ):
         out.append(
-            SplitMac(B8, B12, rounding=mode, accumulate_algorithm=alg, block_size=bs, outer=outer)
+            SplitMac(b8, b12, rounding=mode, accumulate_algorithm=alg, block_size=bs, outer=outer)
         )
         if alg is not TREE:
             out.append(
-                FusedMac(S12, rounding=mode, accumulate_algorithm=alg, block_size=bs, outer=None)
+                FusedMac(s12, rounding=mode, accumulate_algorithm=alg, block_size=bs, outer=None)
             )
         # The cross-family twins, whose outer format is the accumulate's family.
-        for mul, acc in ((B8, S12), (S8, B12)):
+        for mul, acc in ((b8, s12), (s8, b12)):
             out.append(
                 SplitMac(
                     mul,
@@ -425,7 +437,11 @@ def test_tier3_accumulate_algorithms(device, mode):
 @pytest.mark.parametrize("mode", [RoundMode.RNE, RoundMode.SR], ids=lambda m: m.name)
 @pytest.mark.parametrize("stride", [1, 2])
 def test_tier3_palette(device, mode, stride):
-    mac = SplitMac([B8, BinaryK(8, 5)], [B12, BinaryK(12, 8)], rounding=mode)
+    mac = SplitMac(
+        [_for_mode(B8, mode), _for_mode(BinaryK(8, 5), mode)],
+        [_for_mode(B12, mode), _for_mode(BinaryK(12, 8), mode)],
+        rounding=mode,
+    )
     B, C, Cout, groups, size, kernel = 2, 4, 6, 2, (7, 6), (3, 3)
     out = _out(size, kernel, (stride,) * 2, (1, 1), (1, 1))
     L = out[0] * out[1]
@@ -770,7 +786,11 @@ def test_tier3_binary64(device, mode):
             _check_three_passes(
                 mac, device, C=4, Cout=6, size=(9, 7), kernel=(3, 3), padding=1, dtype=f64
             )
-        pal = SplitMac([B8, BinaryK(8, 5)], [B12, BinaryK(12, 8)], rounding=mode)
+        pal = SplitMac(
+            [_for_mode(B8, mode), _for_mode(BinaryK(8, 5), mode)],
+            [_for_mode(B12, mode), _for_mode(BinaryK(12, 8), mode)],
+            rounding=mode,
+        )
         g = torch.Generator().manual_seed(3)
         maps = (
             torch.randint(0, 2, (6, 4 * 3), generator=g).to(device),
@@ -805,9 +825,10 @@ def test_widened_carrier_is_the_float64_passes(device, mode, dtype):
         ),
     )
     for mul, acc in ((B8, B12), (S8, B12), (B8, S12)):
+        mul_m, acc_m = _for_mode(mul, mode), _for_mode(acc, mode)
         extra: dict[str, Any] = dict(rounding=mode, accumulate_algorithm=BLOCK, block_size=4)
-        named = _hooks(conv_formats(SplitMac(mul, acc, carrier=torch.float64, **extra)))
-        plain = _hooks(conv_formats(SplitMac(mul, acc, **extra)))
+        named = _hooks(conv_formats(SplitMac(mul_m, acc_m, carrier=torch.float64, **extra)))
+        plain = _hooks(conv_formats(SplitMac(mul_m, acc_m, **extra)))
         for hook, wide, (call, call64) in zip(named, plain, calls, strict=True):
             _seeded(device)
             got = call(hook)
@@ -985,7 +1006,7 @@ def test_batch_past_grid_z():
     # The groups ride on the kernels' batch dimension, so a depthwise layer
     # reaches CUDA's 65,535 grid-z limit at a modest batch: 60 samples of
     # 1,100 channels are 66,000 batch elements, which the launcher splits.
-    mac = SplitMac(B8, B12, rounding=RoundMode.SR)
+    mac = SplitMac(_for_mode(B8, RoundMode.SR), _for_mode(B12, RoundMode.SR), rounding=RoundMode.SR)
     x, w = _operands(60, 1100, 1100, 1100, (4, 3), (2, 2), "cuda")
     fwd, _, _ = _hooks(conv_formats(mac))
     _seeded("cuda")

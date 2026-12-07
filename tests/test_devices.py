@@ -58,8 +58,8 @@ SR = RoundMode.SR
 BK = BinaryK(8, 4, prng_bits=8)
 BK_ACC = BinaryK(16, 11, prng_bits=8)
 SFP = SuperFP(3, 4, 2, 7, prng_bits=8)
-PAL = Palette([BinaryK(8, 4), BinaryK(8, 3)])
-PAL_SFP = Palette([SuperFP(3, 4, 2, 7), SuperFP(2, 4, 2, 7)])
+PAL = Palette([BinaryK(8, 4, prng_bits=8), BinaryK(8, 3, prng_bits=8)])
+PAL_SFP = Palette([SuperFP(3, 4, 2, 7, prng_bits=8), SuperFP(2, 4, 2, 7, prng_bits=8)])
 KAHAN = AccumulateAlgorithm.KAHAN
 
 # One mac per GEMM op: NAIVE split and fused in each family, their palette
@@ -258,7 +258,7 @@ CASES = {
     "linear, recomputed": _linear(Quant(BK, SR), Quant(BK, SR), recompute=True),
     "linear, copies kept": _linear(Quant(BK, SR), Quant(BK, SR), recompute=False),
     "linear, fixed point and block": _linear(
-        Quant(FixedPoint(8, 5, prng_bits=8), SR), BlockQuant(MXFP8_E4M3, SR)
+        Quant(FixedPoint(8, 5, prng_bits=8), SR), BlockQuant(MXFP8_E4M3, SR, prng_bits=8)
     ),
 }
 

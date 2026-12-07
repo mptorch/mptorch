@@ -31,6 +31,7 @@ and count for count (`test_mps_is_the_cpu`), stochastic rounding included,
 since both draw their streams from the CPU generator.
 """
 
+import dataclasses
 import math
 from contextlib import contextmanager
 from fractions import Fraction
@@ -101,9 +102,15 @@ SCHEDULES = [
 KINDS = ("split", "split_exact_sum", "fused", "fused_unrounded")
 
 
+def _with_prng(fmt, mode):
+    if fmt is None or not mode.is_stochastic:
+        return fmt
+    return dataclasses.replace(fmt, prng_bits=8)
+
+
 def _mac(kind, formats, algorithm, mode, block_size, with_outer):
     """A mac of one of the four kinds, and the reference's (mul, add, outer)."""
-    narrow, wide, outer_fmt = formats
+    narrow, wide, outer_fmt = (_with_prng(f, mode) for f in formats)
     outer = outer_fmt if with_outer else None
     extra: dict[str, Any] = dict(rounding=mode, accumulate_algorithm=algorithm)
     if algorithm in (BLOCK, TREE):
@@ -248,7 +255,7 @@ def test_stochastic_rounding(device, algorithm):
     does not depend on the draws, and events certain for every draw are
     counted for every cast: products far past the largest value overflow,
     and exact zeros make no event."""
-    narrow, wide, outer = FAMILIES["binaryK"]
+    narrow, wide, outer = (_with_prng(f, RoundMode.SR) for f in FAMILIES["binaryK"])
     extra: dict[str, Any] = {}
     if algorithm in (BLOCK, TREE):
         extra = dict(block_size=8, outer=outer)
@@ -314,15 +321,29 @@ def _counted_references():
 
 _BK, _SF = FAMILIES["binaryK"], FAMILIES["superfp"]
 CONV_MACS = {
-    "split-KAHAN": lambda mode: SplitMac(*_BK[:2], rounding=mode, accumulate_algorithm=KAHAN),
+    "split-KAHAN": lambda mode: SplitMac(
+        _with_prng(_BK[0], mode),
+        _with_prng(_BK[1], mode),
+        rounding=mode,
+        accumulate_algorithm=KAHAN,
+    ),
     "split-TREE": lambda mode: SplitMac(
-        *_SF[:2], rounding=mode, accumulate_algorithm=TREE, block_size=4, outer=_SF[2],
+        _with_prng(_SF[0], mode),
+        _with_prng(_SF[1], mode),
+        rounding=mode,
+        accumulate_algorithm=TREE,
+        block_size=4,
+        outer=_with_prng(_SF[2], mode),
     ),
-    "fused-NAIVE": lambda mode: FusedMac(_BK[1], rounding=mode),
+    "fused-NAIVE": lambda mode: FusedMac(_with_prng(_BK[1], mode), rounding=mode),
     "fused-BLOCK": lambda mode: FusedMac(
-        _SF[1], rounding=mode, accumulate_algorithm=BLOCK, block_size=8, outer=_SF[2],
+        _with_prng(_SF[1], mode),
+        rounding=mode,
+        accumulate_algorithm=BLOCK,
+        block_size=8,
+        outer=_with_prng(_SF[2], mode),
     ),
-}  # fmt: skip
+}
 
 
 @requires_counting
