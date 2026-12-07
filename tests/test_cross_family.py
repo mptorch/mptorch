@@ -504,10 +504,11 @@ def test_mps_is_the_cpu(mode):
     b = torch.randn(37, 11, generator=g)
     b8, s8 = BinaryK(8, 4, prng_bits=8), SuperFP(3, 4, 8, 7, prng_bits=8)
     b12, s12 = BinaryK(12, 7, prng_bits=8), SuperFP(5, 5, 16, 15, prng_bits=8)
+    s16 = SuperFP(8, 6, 32, 31, prng_bits=8)
     for mac in (
         SplitMac(b8, s12, rounding=mode),
         SplitMac(s8, b12, rounding=mode, accumulate_algorithm=KAHAN),
-        SplitMac(b8, s12, rounding=mode, accumulate_algorithm=TREE, block_size=8, outer=S16),
+        SplitMac(b8, s12, rounding=mode, accumulate_algorithm=TREE, block_size=8, outer=s16),
     ):
         torch.manual_seed(2)
         ref = qmm(a, b, mac)

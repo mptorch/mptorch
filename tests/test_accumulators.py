@@ -638,7 +638,7 @@ def test_mps_is_the_cpu(algorithm, mode):
     acc = BinaryK(12, 7, prng_bits=8)
     mac = SplitMac(
         fmt, acc, rounding=mode, accumulate_algorithm=algorithm, block_size=block_size,
-        outer=None if algorithm is KAHAN else BinaryK(16, 11),
+        outer=None if algorithm is KAHAN else BinaryK(16, 11, prng_bits=8),
     )  # fmt: skip
     a, b = _operands(19, 70, 23, "cpu")
     torch.manual_seed(5)
