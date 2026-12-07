@@ -121,15 +121,21 @@ class CustomArithMatmul(torch.autograd.Function):
             need_b = ctx.needs_input_grad[0]
 
             if getattr(formats.fwd_math, "_tensor_core_hook", False):
-                from .._triton.tensorcore_gemm import fp8_format_code, triton_fp8_tc_gemm_nd
+                from .._triton.tensorcore_gemm import (
+                    compute_fp8_tc_scale,
+                    fp8_slot_spec,
+                    triton_fp8_tc_gemm_nd,
+                )
 
-                fmt_a = fp8_format_code(formats.a_quant)
-                fmt_b = fp8_format_code(formats.b_quant)
-                if fmt_a is None or fmt_b is None:
+                spec_a = fp8_slot_spec(formats.a_quant, allow_row=True)
+                spec_b = fp8_slot_spec(formats.b_quant, allow_row=False)
+                if spec_a is None or spec_b is None:
                     raise ValueError(
                         "FusedMac(None, tensor_core=True) requires RNE OFP8_E4M3 or OFP8_E5M2 "
-                        "Quant slots for both a_quant and b_quant"
+                        "Quant or compatible ScaledQuant slots for a_quant and b_quant"
                     )
+                fmt_a, sm_a, sq_a = spec_a
+                fmt_b, sm_b, sq_b = spec_b
                 if a.dim() < 2 or b.dim() < 2:
                     raise ValueError("FusedMac(None, tensor_core=True) requires 2D or ND operands")
                 if _fuseable_fwd_slot(formats.a_quant, need_a, flag_a, recompute_a):
@@ -158,8 +164,19 @@ class CustomArithMatmul(torch.autograd.Function):
                         need_b,
                         compact=compact_saved,
                     )
+                sa = compute_fp8_tc_scale(q_a, sq_a, sm_a)
+                sb = compute_fp8_tc_scale(q_b, sq_b, sm_b)
                 output = triton_fp8_tc_gemm_nd(
-                    q_a, q_b, trans_a=False, trans_b=False, fmt_a=fmt_a, fmt_b=fmt_b
+                    q_a,
+                    q_b,
+                    trans_a=False,
+                    trans_b=False,
+                    fmt_a=fmt_a,
+                    fmt_b=fmt_b,
+                    scale_a=sa,
+                    scale_b=sb,
+                    scale_a_mode=sm_a,
+                    scale_b_mode=sm_b,
                 )
                 save(ctx, saved_a, saved_b)
                 ctx.promotion = (False, False)
@@ -277,29 +294,29 @@ class CustomArithMatmul(torch.autograd.Function):
             if ctx.needs_input_grad[0] and getattr(
                 formats.bwd_agrad_math, "_tensor_core_hook", False
             ):
-                from .._triton.tensorcore_gemm import fp8_format_code
+                from .._triton.tensorcore_gemm import fp8_slot_spec
 
-                fmt_g = fp8_format_code(formats.agrad_quant)
-                fmt_b = fp8_format_code(formats.b_quant)
-                if fmt_g is None or fmt_b is None:
+                spec_g = fp8_slot_spec(formats.agrad_quant, allow_row=True)
+                spec_b = fp8_slot_spec(formats.b_quant, allow_row=True)
+                if spec_g is None or spec_b is None:
                     raise ValueError(
                         "FusedMac(None, tensor_core=True) requires RNE OFP8_E4M3 or OFP8_E5M2 "
-                        "Quant slots for both agrad_quant and b_quant"
+                        "Quant or compatible ScaledQuant slots for agrad_quant and b_quant"
                     )
-                agrad_tc = (fmt_g, fmt_b)
+                agrad_tc = (spec_g, spec_b)
             if ctx.needs_input_grad[1] and getattr(
                 formats.bwd_bgrad_math, "_tensor_core_hook", False
             ):
-                from .._triton.tensorcore_gemm import fp8_format_code
+                from .._triton.tensorcore_gemm import fp8_slot_spec
 
-                fmt_g = fp8_format_code(formats.bgrad_quant)
-                fmt_a = fp8_format_code(formats.a_quant)
-                if fmt_g is None or fmt_a is None:
+                spec_g = fp8_slot_spec(formats.bgrad_quant, allow_row=False)
+                spec_a = fp8_slot_spec(formats.a_quant, allow_row=False)
+                if spec_g is None or spec_a is None:
                     raise ValueError(
                         "FusedMac(None, tensor_core=True) requires RNE OFP8_E4M3 or OFP8_E5M2 "
-                        "Quant slots for both bgrad_quant and a_quant"
+                        "Quant or tensor-granularity ScaledQuant slots for bgrad_quant and a_quant"
                     )
-                bgrad_tc = (fmt_a, fmt_g)
+                bgrad_tc = (spec_a, spec_g)
 
             agrad_fused = None
             bgrad_fused = None
@@ -378,17 +395,31 @@ class CustomArithMatmul(torch.autograd.Function):
 
             if q_agrad is not None:
                 if agrad_tc is not None:
-                    from .._triton.tensorcore_gemm import triton_fp8_tc_gemm_nd
+                    from .._triton.tensorcore_gemm import (
+                        compute_fp8_tc_scale,
+                        triton_fp8_tc_gemm_nd,
+                    )
 
-                    fmt_g, fmt_b = agrad_tc
+                    (fmt_g, sm_g, sq_g), (fmt_b, sm_b, sq_b) = agrad_tc
                     b_t = (
                         saved_b
                         if _replay_quant(ctx.replay_b) is not None
                         else restore(saved_b, ctx.replay_b)
                     )
                     assert b_t is not None
+                    sa = compute_fp8_tc_scale(q_agrad, sq_g, sm_g)
+                    sb = compute_fp8_tc_scale(b_t, sq_b, sm_b)
                     raw_ga = triton_fp8_tc_gemm_nd(
-                        q_agrad, b_t, trans_a=False, trans_b=True, fmt_a=fmt_g, fmt_b=fmt_b
+                        q_agrad,
+                        b_t,
+                        trans_a=False,
+                        trans_b=True,
+                        fmt_a=fmt_g,
+                        fmt_b=fmt_b,
+                        scale_a=sa,
+                        scale_b=sb,
+                        scale_a_mode=sm_g,
+                        scale_b_mode=sm_b,
                     )
                     grad_a = _reduce(raw_ga, tuple(a_shape), False, -2)
                 elif agrad_fused is not None:
@@ -420,17 +451,31 @@ class CustomArithMatmul(torch.autograd.Function):
 
             if q_bgrad is not None:
                 if bgrad_tc is not None:
-                    from .._triton.tensorcore_gemm import triton_fp8_tc_gemm_nd
+                    from .._triton.tensorcore_gemm import (
+                        compute_fp8_tc_scale,
+                        triton_fp8_tc_gemm_nd,
+                    )
 
-                    fmt_a, fmt_g = bgrad_tc
+                    (fmt_a, sm_a, sq_a), (fmt_g, sm_g, sq_g) = bgrad_tc
                     a_t = (
                         saved_a
                         if _replay_quant(ctx.replay_a) is not None
                         else restore(saved_a, ctx.replay_a)
                     )
                     assert a_t is not None
+                    sa = compute_fp8_tc_scale(a_t, sq_a, sm_a)
+                    sb = compute_fp8_tc_scale(q_bgrad, sq_g, sm_g)
                     raw_gb = triton_fp8_tc_gemm_nd(
-                        a_t, q_bgrad, trans_a=True, trans_b=False, fmt_a=fmt_a, fmt_b=fmt_g
+                        a_t,
+                        q_bgrad,
+                        trans_a=True,
+                        trans_b=False,
+                        fmt_a=fmt_a,
+                        fmt_b=fmt_g,
+                        scale_a=sa,
+                        scale_b=sb,
+                        scale_a_mode=sm_a,
+                        scale_b_mode=sm_g,
                     )
                     grad_b = _reduce(raw_gb, tuple(b_shape), False, -1)
                 elif bgrad_fused is not None:

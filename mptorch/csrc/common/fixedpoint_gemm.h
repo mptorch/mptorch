@@ -125,6 +125,49 @@ namespace mptorch::gemm
       q = f.lo;
     return q;
   }
+
+#if defined(__CUDA_ARCH__)
+  // Hardware-directed magic-add casts for fixed-point RU, RD, and RZ on CUDA:
+  // inside [-2^(22 - fl), 2^(22 - fl)], x + C lies in [2^(23 - fl), 2^(24 - fl)]
+  // where binary32's ULP is 2^-fl, so __fadd_ru / __fadd_rd round directly onto
+  // the fixed-point grid and __fsub_rn recovers the exact grid value.
+  __device__ __forceinline__ float cast_fixedpoint_up_fast(float x, const FixedPointFast &f)
+  {
+    if (x != x)
+      return x;
+    float q = __fsub_rn(__fadd_ru(x, f.magic), f.magic);
+    if (q > f.hi)
+      q = f.hi;
+    if (q < f.lo)
+      q = f.lo;
+    return q;
+  }
+
+  __device__ __forceinline__ float cast_fixedpoint_down_fast(float x, const FixedPointFast &f)
+  {
+    if (x != x)
+      return x;
+    float q = __fsub_rn(__fadd_rd(x, f.magic), f.magic);
+    if (q > f.hi)
+      q = f.hi;
+    if (q < f.lo)
+      q = f.lo;
+    return q;
+  }
+
+  __device__ __forceinline__ float cast_fixedpoint_zero_fast(float x, const FixedPointFast &f)
+  {
+    if (x != x)
+      return x;
+    const float s = (x >= 0.0f) ? __fadd_rd(x, f.magic) : __fadd_ru(x, f.magic);
+    float q = __fsub_rn(s, f.magic);
+    if (q > f.hi)
+      q = f.hi;
+    if (q < f.lo)
+      q = f.lo;
+    return q;
+  }
+#endif
 #endif
 
   // --- the GEMM's stochastic cast ------------------------------------------------

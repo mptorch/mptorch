@@ -192,6 +192,15 @@ def hadamard_rotate(
     wide, _ = _call_carrier(
         _checked_carrier(carrier if carrier is not None else rotation.carrier), x.dtype
     )
+    if not wide and x.is_cuda:
+        from .._triton import triton_available
+
+        if triton_available():
+            from .._triton.hadamard import triton_hadamard_rotate
+
+            triton_out = triton_hadamard_rotate(x, dim, r, rotation.signed, rotation.seed, inverse)
+            if triton_out is not None:
+                return triton_out
     c = torch.float64 if wide else torch.float32
     moved = dim not in (-1, x.dim() - 1)
     t = (x.movedim(dim, -1) if moved else x).to(c)
@@ -239,7 +248,30 @@ class _RotatedQuant:
         self.rotation, self.quant, self.dim = rotation, quant, dim
 
     def __call__(self, x: Any) -> Any:
-        rotated = hadamard_rotate(x, self.rotation, self.dim if x.dim() > 1 else -1)
+        d = self.dim if x.dim() > 1 else -1
+        if self.quant is not None and x.is_cuda:
+            k = x.shape[d]
+            r = self.rotation.block(k)
+            if r > 1:
+                wide, _ = _call_carrier(_checked_carrier(self.rotation.carrier), x.dtype)
+                if not wide:
+                    from .._triton import triton_available
+
+                    if triton_available():
+                        from .._triton.hadamard import triton_hadamard_rotate
+
+                        triton_out = triton_hadamard_rotate(
+                            x,
+                            d,
+                            r,
+                            self.rotation.signed,
+                            self.rotation.seed,
+                            False,
+                            quant=self.quant,
+                        )
+                        if triton_out is not None:
+                            return triton_out
+        rotated = hadamard_rotate(x, self.rotation, d)
         return self.quant(rotated) if self.quant is not None else rotated
 
     def __repr__(self) -> str:

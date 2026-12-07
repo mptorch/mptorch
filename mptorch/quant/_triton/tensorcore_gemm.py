@@ -16,8 +16,8 @@ import triton
 import triton.language as tl
 from torch.library import triton_op, wrap_triton
 
-from mptorch.number import BinaryK, BlockFormat, Domain, OCPFloat, RoundMode, SaturationMode
-from mptorch.number.presets import E8M0
+from mptorch.number import Domain, OCPFloat, RoundMode, SaturationMode
+from mptorch.quant.ops._params import mxfp8_format_is_e5m2 as mxfp8_format_is_e5m2
 
 from . import triton_available
 
@@ -51,18 +51,7 @@ def require_fp8_tensor_core(device: torch.device) -> None:
         )
 
 
-def fp8_format_code(slot: Any) -> int | None:
-    """Return the FP8 Tensor Core format code for an ``OCPFloat`` RNE ``Quant``
-    slot (``OFP8_E4M3`` or ``OFP8_E5M2``), or ``None`` if incompatible."""
-    from mptorch.quant.mac import Quant
-
-    if type(slot) is not Quant or slot.inplace:
-        return None
-    if slot.rounding is not RoundMode.RNE:
-        return None
-    if slot.carrier is not None and slot.carrier is not torch.float32:
-        return None
-    fmt = slot.fmt
+def _ocp_fp8_code(fmt: Any) -> int | None:
     if not isinstance(fmt, OCPFloat):
         return None
     if fmt.man_bits == 3 and fmt.exp_bits == 4 and fmt.bias == 7 and fmt.reserved_codes == 1:
@@ -78,55 +67,67 @@ def fp8_format_code(slot: Any) -> int | None:
     return None
 
 
-def mxfp8_format_is_e5m2(fmt: BlockFormat) -> bool | None:
-    """Return ``False`` for MXFP8 E4M3, ``True`` for MXFP8 E5M2, or ``None``."""
-    if (
-        not isinstance(fmt, BlockFormat)
-        or fmt.block_size != 32
-        or fmt.block_rows != 1
-        or fmt.scale != E8M0
-        or fmt.has_tensor_scale
-    ):
+def fp8_format_code(slot: Any) -> int | None:
+    """Return the FP8 Tensor Core format code for an ``OCPFloat`` RNE ``Quant``
+    slot (``OFP8_E4M3`` or ``OFP8_E5M2``), or ``None`` if incompatible."""
+    from mptorch.quant.mac import Quant
+
+    if type(slot) is not Quant or slot.inplace:
         return None
-    elem = fmt.elem
-    if isinstance(elem, OCPFloat):
-        if (
-            elem.man_bits == 3
-            and elem.exp_bits == 4
-            and elem.bias == 7
-            and elem.reserved_codes == 1
-        ):
-            return False
-        if (
-            elem.man_bits == 2
-            and elem.exp_bits == 5
-            and elem.bias == 15
-            and elem.reserved_codes == 4
-        ):
-            return True
+    if slot.rounding is not RoundMode.RNE:
         return None
-    if isinstance(elem, BinaryK):
-        if (
-            elem.K == 8
-            and elem.P == 4
-            and elem.bias == 7
-            and elem.is_signed
-            and fmt.elem_max == 448.0
-            and fmt.nan_code == 0x7F
-            and fmt.inf_code is None
-        ):
-            return False
-        if (
-            elem.K == 8
-            and elem.P == 3
-            and elem.bias == 15
-            and elem.is_signed
-            and fmt.elem_max == 57344.0
-            and fmt.nan_code == 0x7F
-            and fmt.inf_code == 0x7C
-        ):
-            return True
+    if slot.carrier is not None and slot.carrier is not torch.float32:
+        return None
+    return _ocp_fp8_code(slot.fmt)
+
+
+# Scale modes for _fp8_tc_gemm_kernel
+SCALE_NONE = 0
+SCALE_TENSOR = 1
+SCALE_ROW = 2
+_TL_SCALE_TENSOR = tl.constexpr(SCALE_TENSOR)
+_TL_SCALE_ROW = tl.constexpr(SCALE_ROW)
+
+
+def fp8_slot_spec(slot: Any, *, allow_row: bool = True) -> tuple[int, int, Any] | None:
+    """Return ``(fmt_code, scale_mode, scaled_slot_or_none)`` for an FP8 TC operand.
+
+    Accepts RNE ``Quant(OFP8_E4M3/E5M2)`` as well as RNE
+    ``ScaledQuant(OFP8_E4M3/E5M2, granularity="tensor"|"row")`` (with
+    ``granularity="row"`` allowed when the scaled axis is the contracting axis,
+    so the per-row scale factors cleanly into the GEMM epilogue).
+    """
+    from mptorch.quant.scaled import ScaledQuant
+
+    code = fp8_format_code(slot)
+    if code is not None:
+        return (code, SCALE_NONE, None)
+    if type(slot) is ScaledQuant:
+        if slot.rounding is not RoundMode.RNE:
+            return None
+        if slot.carrier is not None and slot.carrier is not torch.float32:
+            return None
+        code = _ocp_fp8_code(slot.fmt)
+        if code is None:
+            return None
+        if slot.granularity == "tensor":
+            return (code, SCALE_TENSOR, slot)
+        if slot.granularity == "row" and allow_row and slot.axis == -1:
+            return (code, SCALE_ROW, slot)
     return None
+
+
+def compute_fp8_tc_scale(x: torch.Tensor, scaled_slot: Any, scale_mode: int) -> torch.Tensor | None:
+    """Compute the FP32 scale tensor for a ``ScaledQuant`` FP8 TC operand."""
+    if scale_mode == SCALE_NONE or scaled_slot is None:
+        return None
+    from mptorch.quant.ops.block import _amax
+    from mptorch.quant.scaled import _maxabs
+
+    if scale_mode == SCALE_TENSOR:
+        return scaled_slot._scale(_amax(x), torch.float32).reshape(1)
+    # SCALE_ROW: last dim of x is K (reduced), leading dims match (B, M) or (B, N)
+    return scaled_slot._scale(_maxabs(x).squeeze(-1), torch.float32)
 
 
 @triton.jit
@@ -172,13 +173,17 @@ _FP8_TC_CONFIGS = [
 ]
 
 
-@triton.autotune(configs=_FP8_TC_CONFIGS, key=["M", "N", "K", "FMT_A", "FMT_B"])
+@triton.autotune(
+    configs=_FP8_TC_CONFIGS, key=["M", "N", "K", "FMT_A", "FMT_B", "SCALE_A", "SCALE_B"]
+)
 @triton.jit
 def _fp8_tc_gemm_kernel(
     a_ptr,
     b_ptr,
     c_ptr,
     bias_ptr,
+    sa_ptr,
+    sb_ptr,
     M,
     N,
     K,
@@ -191,10 +196,16 @@ def _fp8_tc_gemm_kernel(
     stride_cb,
     stride_cm,
     stride_cn,
+    stride_sab,
+    stride_sam,
+    stride_sbb,
+    stride_sbn,
     HAS_BIAS: tl.constexpr,
     NARROW_IO: tl.constexpr,
     FMT_A: tl.constexpr,
     FMT_B: tl.constexpr,
+    SCALE_A: tl.constexpr,
+    SCALE_B: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -219,6 +230,23 @@ def _fp8_tc_gemm_kernel(
     a_base = a_ptr + pid_b * stride_ab
     b_base = b_ptr + pid_b * stride_bb
 
+    if SCALE_A == _TL_SCALE_TENSOR:
+        sa_scalar = tl.load(sa_ptr).to(tl.float32)
+    elif SCALE_A == _TL_SCALE_ROW:
+        sa_vec = tl.load(
+            sa_ptr + pid_b * stride_sab + offs_m * stride_sam,
+            mask=offs_m < M,
+            other=1.0,
+        ).to(tl.float32)
+    if SCALE_B == _TL_SCALE_TENSOR:
+        sb_scalar = tl.load(sb_ptr).to(tl.float32)
+    elif SCALE_B == _TL_SCALE_ROW:
+        sb_vec = tl.load(
+            sb_ptr + pid_b * stride_sbb + offs_n * stride_sbn,
+            mask=offs_n < N,
+            other=1.0,
+        ).to(tl.float32)
+
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
     for k0 in range(0, K, BLOCK_K):
@@ -237,9 +265,27 @@ def _fp8_tc_gemm_kernel(
             other=0.0,
         ).to(tl.float32)
 
+        if SCALE_A == _TL_SCALE_TENSOR:
+            a_tile = a_tile * sa_scalar
+        elif SCALE_A == _TL_SCALE_ROW:
+            a_tile = a_tile * sa_vec[:, None]
+        if SCALE_B == _TL_SCALE_TENSOR:
+            b_tile = b_tile * sb_scalar
+        elif SCALE_B == _TL_SCALE_ROW:
+            b_tile = b_tile * sb_vec[None, :]
+
         a_fp8 = _cast_to_fp8(a_tile, FMT_A)
         b_fp8 = _cast_to_fp8(b_tile, FMT_B)
         acc = tl.dot(a_fp8, b_fp8, acc=acc)
+
+    if SCALE_A == _TL_SCALE_TENSOR:
+        acc = tl.div_rn(acc, sa_scalar)
+    elif SCALE_A == _TL_SCALE_ROW:
+        acc = tl.div_rn(acc, sa_vec[:, None])
+    if SCALE_B == _TL_SCALE_TENSOR:
+        acc = tl.div_rn(acc, sb_scalar)
+    elif SCALE_B == _TL_SCALE_ROW:
+        acc = tl.div_rn(acc, sb_vec[None, :])
 
     if HAS_BIAS:
         bias_vals = tl.load(bias_ptr + offs_n, mask=offs_n < N, other=0.0).to(tl.float32)
@@ -266,6 +312,10 @@ def _triton_fp8_tc_gemm_op(
     trans_b: bool,
     fmt_a: int,
     fmt_b: int,
+    scale_a: torch.Tensor | None = None,
+    scale_b: torch.Tensor | None = None,
+    scale_a_mode: int = 0,
+    scale_b_mode: int = 0,
 ) -> torch.Tensor:
     B = a.shape[0]
     M = a.shape[2] if trans_a else a.shape[1]
@@ -293,6 +343,13 @@ def _triton_fp8_tc_gemm_op(
     bias_tensor = bias.contiguous() if bias is not None else out
     narrow_io = a.dtype is not torch.float32
 
+    sa_tensor = scale_a.contiguous() if scale_a is not None else out
+    sb_tensor = scale_b.contiguous() if scale_b is not None else out
+    stride_sab = sa_tensor.stride(0) if (scale_a_mode == SCALE_ROW and sa_tensor.ndim >= 2) else 0
+    stride_sam = sa_tensor.stride(-1) if scale_a_mode == SCALE_ROW else 0
+    stride_sbb = sb_tensor.stride(0) if (scale_b_mode == SCALE_ROW and sb_tensor.ndim >= 2) else 0
+    stride_sbn = sb_tensor.stride(-1) if scale_b_mode == SCALE_ROW else 0
+
     def grid(meta: dict[str, int]) -> tuple[int, int]:
         return (triton.cdiv(M, meta["BLOCK_M"]) * triton.cdiv(N, meta["BLOCK_N"]), B)
 
@@ -301,6 +358,8 @@ def _triton_fp8_tc_gemm_op(
         b,
         out,
         bias_tensor,
+        sa_tensor,
+        sb_tensor,
         M,
         N,
         K,
@@ -313,10 +372,16 @@ def _triton_fp8_tc_gemm_op(
         out.stride(0),
         out.stride(1),
         out.stride(2),
+        stride_sab,
+        stride_sam,
+        stride_sbb,
+        stride_sbn,
         HAS_BIAS=has_bias,
         NARROW_IO=narrow_io,
         FMT_A=fmt_a,
         FMT_B=fmt_b,
+        SCALE_A=scale_a_mode,
+        SCALE_B=scale_b_mode,
     )
     return out
 
@@ -330,6 +395,10 @@ def _triton_fp8_tc_gemm_fake(
     trans_b: bool,
     fmt_a: int,
     fmt_b: int,
+    scale_a: torch.Tensor | None = None,
+    scale_b: torch.Tensor | None = None,
+    scale_a_mode: int = 0,
+    scale_b_mode: int = 0,
 ) -> torch.Tensor:
     B = a.shape[0]
     M = a.shape[2] if trans_a else a.shape[1]
@@ -346,6 +415,10 @@ def triton_fp8_tc_gemm_2d(
     bias: torch.Tensor | None = None,
     fmt_a: int = FP8_E4M3_SAT,
     fmt_b: int = FP8_E4M3_SAT,
+    scale_a: torch.Tensor | None = None,
+    scale_b: torch.Tensor | None = None,
+    scale_a_mode: int = SCALE_NONE,
+    scale_b_mode: int = SCALE_NONE,
 ) -> torch.Tensor:
     """Run opt-in hardware FP8 Tensor Core GEMM on 2D tensors."""
     require_fp8_tensor_core(a.device)
@@ -355,8 +428,28 @@ def triton_fp8_tc_gemm_2d(
             f"got {a.dtype} and {b.dtype}"
         )
     fuse_bias = bias if (bias is not None and bias.dtype is a.dtype and bias.dim() == 1) else None
+    sa = (
+        scale_a.unsqueeze(0)
+        if (scale_a is not None and scale_a_mode == SCALE_ROW and scale_a.ndim == 1)
+        else scale_a
+    )
+    sb = (
+        scale_b.unsqueeze(0)
+        if (scale_b is not None and scale_b_mode == SCALE_ROW and scale_b.ndim == 1)
+        else scale_b
+    )
     out = _triton_fp8_tc_gemm_op(
-        a.unsqueeze(0), b.unsqueeze(0), fuse_bias, trans_a, trans_b, fmt_a, fmt_b
+        a.unsqueeze(0),
+        b.unsqueeze(0),
+        fuse_bias,
+        trans_a,
+        trans_b,
+        fmt_a,
+        fmt_b,
+        sa,
+        sb,
+        scale_a_mode,
+        scale_b_mode,
     ).squeeze(0)
     if bias is not None and fuse_bias is None:
         return out + bias
@@ -371,6 +464,10 @@ def triton_fp8_tc_gemm_nd(
     trans_b: bool = False,
     fmt_a: int = FP8_E4M3_SAT,
     fmt_b: int = FP8_E4M3_SAT,
+    scale_a: torch.Tensor | None = None,
+    scale_b: torch.Tensor | None = None,
+    scale_a_mode: int = SCALE_NONE,
+    scale_b_mode: int = SCALE_NONE,
 ) -> torch.Tensor:
     """Run opt-in hardware FP8 Tensor Core GEMM on 2D or batched ND tensors."""
     require_fp8_tensor_core(a.device)
@@ -380,8 +477,28 @@ def triton_fp8_tc_gemm_nd(
             f"got {a.dtype} and {b.dtype}"
         )
     if a.dim() == 2 and b.dim() == 2:
+        sa = (
+            scale_a.unsqueeze(0)
+            if (scale_a is not None and scale_a_mode == SCALE_ROW and scale_a.ndim == 1)
+            else scale_a
+        )
+        sb = (
+            scale_b.unsqueeze(0)
+            if (scale_b is not None and scale_b_mode == SCALE_ROW and scale_b.ndim == 1)
+            else scale_b
+        )
         return _triton_fp8_tc_gemm_op(
-            a.unsqueeze(0), b.unsqueeze(0), None, trans_a, trans_b, fmt_a, fmt_b
+            a.unsqueeze(0),
+            b.unsqueeze(0),
+            None,
+            trans_a,
+            trans_b,
+            fmt_a,
+            fmt_b,
+            sa,
+            sb,
+            scale_a_mode,
+            scale_b_mode,
         ).squeeze(0)
     batch_shape = torch.broadcast_shapes(a.shape[:-2], b.shape[:-2])
     a_exp = a.expand(*batch_shape, a.shape[-2], a.shape[-1])
@@ -389,6 +506,16 @@ def triton_fp8_tc_gemm_nd(
     B = 1
     for d in batch_shape:
         B *= d
+    sa = (
+        scale_a.expand(*batch_shape, scale_a.shape[-1]).reshape(B, scale_a.shape[-1])
+        if (scale_a is not None and scale_a_mode == SCALE_ROW)
+        else scale_a
+    )
+    sb = (
+        scale_b.expand(*batch_shape, scale_b.shape[-1]).reshape(B, scale_b.shape[-1])
+        if (scale_b is not None and scale_b_mode == SCALE_ROW)
+        else scale_b
+    )
     out = _triton_fp8_tc_gemm_op(
         a_exp.reshape(B, a.shape[-2], a.shape[-1]),
         b_exp.reshape(B, b.shape[-2], b.shape[-1]),
@@ -397,6 +524,10 @@ def triton_fp8_tc_gemm_nd(
         trans_b,
         fmt_a,
         fmt_b,
+        sa,
+        sb,
+        scale_a_mode,
+        scale_b_mode,
     )
     return out.reshape(*batch_shape, out.shape[1], out.shape[2])
 

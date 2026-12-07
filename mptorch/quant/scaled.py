@@ -323,7 +323,7 @@ class ScaledQuant:
             rows = src.reshape(-1, src.shape[-1])
             if self.granularity == "row":
                 block_size = 0
-                if src.is_cuda and rows.shape[1] <= (2048 if wide else 4096):
+                if src.is_cuda and rows.shape[1] <= (16384 if wide else 65536):
                     assert self.target is not None
                     out = _FUSED_1PASS[spec.name](
                         rows,

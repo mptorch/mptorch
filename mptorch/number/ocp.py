@@ -52,9 +52,9 @@ class OCPFloat(FloatFormat):
       ``±max_finite``; under ``SaturationMode.SAT_NONE``, they map to NaN in
       ``Domain.FINITE`` (OFP8 E4M3 non-saturating) or ``±Inf`` in
       ``Domain.EXTENDED`` (OFP8 E5M2 non-saturating).
-    * When ``preserve_neg_zero=True`` (OFP8 section 5.2.1), the sign bit of
-      the source value is preserved on zeros (including underflow to zero) and
-      NaNs. When ``False`` (MX FP6/FP4), zero is unsigned (``+0.0``).
+    * When ``preserve_neg_zero=True`` (OFP8 section 5.2.1 and MX v1.0 Tables
+      4–5), the sign bit of the source value is preserved on zeros (including
+      underflow to zero) and NaNs. When ``False``, zero is unsigned (``+0.0``).
 
     ``OCPFloat`` is an operand/elementwise format: it works with
     :class:`~mptorch.quant.Quant`, :class:`~mptorch.quant.ScaledQuant`,
@@ -79,8 +79,7 @@ class OCPFloat(FloatFormat):
             (``Domain.FINITE``). Defaults to ``None`` (inferred from
             ``saturation``: finite for ``SAT_FINITE``, extended otherwise).
         preserve_neg_zero: Whether to preserve the input sign bit on zeros and
-            NaNs (``True`` for OFP8 E4M3/E5M2, ``False`` for MX FP6/FP4).
-            Defaults to ``False``.
+            NaNs (``True`` on all five OCP presets). Defaults to ``False``.
 
     Example::
 

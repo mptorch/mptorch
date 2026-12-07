@@ -27,6 +27,8 @@
 namespace mptorch::gemm
 {
   struct FixedPointSplitArgs;
+  template <bool FUSED, bool WRAP>
+  struct FixedPointIntArgs;
 }
 
 namespace mptorch::gemm_cuda
@@ -82,9 +84,10 @@ namespace mptorch::gemm_cuda
       return false;
   }
 
-  // Dedicated 2D register-blocked binary32 carrier SGEMM launchers
-  // (defined in cuda/inst/carrier_sgemm.cu). Return true if handled, false to
-  // fall through to the 16x16 custom_matmul_kernel.
+  // Dedicated 2D register-blocked binary32 SGEMM / conv launchers
+  // (defined in cuda/inst/carrier_sgemm.cu, regblock_directed_gemm.cu, and
+  // regblock_conv_gemm.cu). Return true if handled, false to fall through to
+  // the 16x16 custom_matmul_kernel.
   bool launch_carrier_sgemm_dense(const mptorch::gemm::GemmShape &s, cudaStream_t stream);
   bool launch_carrier_sgemm_block(const mptorch::gemm::GemmShape &s,
                                   const mptorch::gemm::BlockOperandT<float> &ba,
@@ -94,15 +97,92 @@ namespace mptorch::gemm_cuda
       const mptorch::gemm::GemmShape &s,
       const mptorch::gemm::AccumulateArgs<mptorch::gemm::BinaryKFusedArgs> &args,
       cudaStream_t stream);
+  bool launch_carrier_sgemm_block_acc_superfp(
+      const mptorch::gemm::GemmShape &s,
+      const mptorch::gemm::AccumulateArgs<mptorch::gemm::SuperfpFusedArgs> &args,
+      cudaStream_t stream);
+  bool launch_carrier_sgemm_block_acc_block(
+      const mptorch::gemm::GemmShape &s,
+      const mptorch::gemm::BlockOperandT<float> &ba,
+      const mptorch::gemm::BlockOperandT<float> &bb,
+      int block_size, bool outer_quant,
+      const mptorch::gemm::BinaryKWidths &outer_w,
+      const mptorch::gemm::BinaryKCommon &outer_c,
+      bool fused, cudaStream_t stream);
   bool launch_fast_rne_binaryK_split(const mptorch::gemm::GemmShape &s,
                                      const mptorch::gemm::BinaryKSplitArgs &args,
                                      cudaStream_t stream);
   bool launch_fast_rne_binaryK_fused(const mptorch::gemm::GemmShape &s,
                                      const mptorch::gemm::BinaryKFusedArgs &args,
                                      cudaStream_t stream);
-  bool launch_fast_rne_fixedpoint_split(const mptorch::gemm::GemmShape &s,
-                                        const mptorch::gemm::FixedPointSplitArgs &args,
-                                        cudaStream_t stream);
+  bool launch_fast_rne_superfp_split(const mptorch::gemm::GemmShape &s,
+                                     const mptorch::gemm::SuperfpSplitArgs &args,
+                                     cudaStream_t stream);
+  bool launch_fast_rne_superfp_fused(const mptorch::gemm::GemmShape &s,
+                                     const mptorch::gemm::SuperfpFusedArgs &args,
+                                     cudaStream_t stream);
+  bool launch_fast_rne_block_binaryK(const mptorch::gemm::GemmShape &s,
+                                     const mptorch::gemm::BlockOperandT<float> &ba,
+                                     const mptorch::gemm::BlockOperandT<float> &bb,
+                                     const mptorch::gemm::BinaryKWidths &acc,
+                                     const mptorch::gemm::BinaryKCommon &acc_c,
+                                     bool fused, cudaStream_t stream);
+  bool launch_fast_fixedpoint_split(const mptorch::gemm::GemmShape &s,
+                                    const mptorch::gemm::FixedPointSplitArgs &args,
+                                    cudaStream_t stream);
+  bool launch_regblock_directed_binaryK_split(const mptorch::gemm::GemmShape &s,
+                                              const mptorch::gemm::BinaryKSplitArgs &args,
+                                              cudaStream_t stream);
+  bool launch_regblock_directed_binaryK_fused(const mptorch::gemm::GemmShape &s,
+                                              const mptorch::gemm::BinaryKFusedArgs &args,
+                                              cudaStream_t stream);
+  bool launch_regblock_fixedpoint_int_fused_sat(
+      const mptorch::gemm::GemmShape &s,
+      const mptorch::gemm::FixedPointIntArgs<true, false> &args,
+      cudaStream_t stream);
+  bool launch_regblock_fixedpoint_int_fused_wrap(
+      const mptorch::gemm::GemmShape &s,
+      const mptorch::gemm::FixedPointIntArgs<true, true> &args,
+      cudaStream_t stream);
+  bool launch_carrier_sgemm_conv(const mptorch::gemm::GemmShape &s,
+                                 const mptorch::gemm::ConvGeom &g,
+                                 cudaStream_t stream);
+  bool launch_fast_rne_conv_binaryK_split(const mptorch::gemm::GemmShape &s,
+                                          const mptorch::gemm::ConvGeom &g,
+                                          const mptorch::gemm::BinaryKSplitArgs &args,
+                                          cudaStream_t stream);
+  bool launch_fast_rne_conv_binaryK_fused(const mptorch::gemm::GemmShape &s,
+                                          const mptorch::gemm::ConvGeom &g,
+                                          const mptorch::gemm::BinaryKFusedArgs &args,
+                                          cudaStream_t stream);
+  bool launch_fast_rne_conv_superfp_split(const mptorch::gemm::GemmShape &s,
+                                          const mptorch::gemm::ConvGeom &g,
+                                          const mptorch::gemm::SuperfpSplitArgs &args,
+                                          cudaStream_t stream);
+  bool launch_fast_rne_conv_superfp_fused(const mptorch::gemm::GemmShape &s,
+                                          const mptorch::gemm::ConvGeom &g,
+                                          const mptorch::gemm::SuperfpFusedArgs &args,
+                                          cudaStream_t stream);
+  bool launch_fast_conv_fixedpoint_split(const mptorch::gemm::GemmShape &s,
+                                         const mptorch::gemm::ConvGeom &g,
+                                         const mptorch::gemm::FixedPointSplitArgs &args,
+                                         cudaStream_t stream);
+  bool launch_gemv_m1_carrier(const mptorch::gemm::GemmShape &s, cudaStream_t stream);
+  bool launch_gemv_m1_binaryK_fused(const mptorch::gemm::GemmShape &s,
+                                    const mptorch::gemm::BinaryKFusedArgs &args,
+                                    cudaStream_t stream);
+  bool launch_gemv_m1_binaryK_split(const mptorch::gemm::GemmShape &s,
+                                    const mptorch::gemm::BinaryKSplitArgs &args,
+                                    cudaStream_t stream);
+  bool launch_gemv_m1_superfp_fused(const mptorch::gemm::GemmShape &s,
+                                    const mptorch::gemm::SuperfpFusedArgs &args,
+                                    cudaStream_t stream);
+  bool launch_gemv_m1_superfp_split(const mptorch::gemm::GemmShape &s,
+                                    const mptorch::gemm::SuperfpSplitArgs &args,
+                                    cudaStream_t stream);
+  bool launch_gemv_m1_fixedpoint_split(const mptorch::gemm::GemmShape &s,
+                                       const mptorch::gemm::FixedPointSplitArgs &args,
+                                       cudaStream_t stream);
 
   struct CudaBackend
   {
@@ -147,29 +227,74 @@ namespace mptorch::gemm_cuda
       {
         if (ctx.tile_src.kind == TileKind::Dense)
         {
+          if (s.M == 1 && launch_gemv_m1_binaryK_fused(s, args, ctx.stream))
+            return;
           if (!args.fma_quant && launch_carrier_sgemm_dense(s, ctx.stream))
             return;
           if (args.fma_quant && s.rm == RoundMode::RNE &&
               launch_fast_rne_binaryK_fused(s, args, ctx.stream))
             return;
+          if (args.fma_quant && s.rm != RoundMode::RNE && s.rm != RoundMode::SR &&
+              launch_regblock_directed_binaryK_fused(s, args, ctx.stream))
+            return;
         }
       }
       else if constexpr (std::is_same_v<Args, mptorch::gemm::SuperfpFusedArgs>)
       {
-        if (!args.fma_quant && ctx.tile_src.kind == TileKind::Dense &&
-            launch_carrier_sgemm_dense(s, ctx.stream))
-          return;
+        if (ctx.tile_src.kind == TileKind::Dense)
+        {
+          if (s.M == 1 && launch_gemv_m1_superfp_fused(s, args, ctx.stream))
+            return;
+          if (!args.fma_quant && launch_carrier_sgemm_dense(s, ctx.stream))
+            return;
+          if (args.fma_quant && s.rm == RoundMode::RNE &&
+              launch_fast_rne_superfp_fused(s, args, ctx.stream))
+            return;
+        }
       }
       else if constexpr (std::is_same_v<Args, mptorch::gemm::BinaryKSplitArgs>)
       {
-        if (ctx.tile_src.kind == TileKind::Dense && s.rm == RoundMode::RNE &&
-            launch_fast_rne_binaryK_split(s, args, ctx.stream))
-          return;
+        if (ctx.tile_src.kind == TileKind::Dense)
+        {
+          if (s.M == 1 && launch_gemv_m1_binaryK_split(s, args, ctx.stream))
+            return;
+          if (s.rm == RoundMode::RNE && launch_fast_rne_binaryK_split(s, args, ctx.stream))
+            return;
+          if (s.rm != RoundMode::RNE && s.rm != RoundMode::SR &&
+              launch_regblock_directed_binaryK_split(s, args, ctx.stream))
+            return;
+        }
+      }
+      else if constexpr (std::is_same_v<Args, mptorch::gemm::SuperfpSplitArgs>)
+      {
+        if (ctx.tile_src.kind == TileKind::Dense)
+        {
+          if (s.M == 1 && launch_gemv_m1_superfp_split(s, args, ctx.stream))
+            return;
+          if (s.rm == RoundMode::RNE && launch_fast_rne_superfp_split(s, args, ctx.stream))
+            return;
+        }
       }
       else if constexpr (std::is_same_v<Args, mptorch::gemm::FixedPointSplitArgs>)
       {
-        if (ctx.tile_src.kind == TileKind::Dense && s.rm == RoundMode::RNE &&
-            launch_fast_rne_fixedpoint_split(s, args, ctx.stream))
+        if (ctx.tile_src.kind == TileKind::Dense)
+        {
+          if (s.M == 1 && launch_gemv_m1_fixedpoint_split(s, args, ctx.stream))
+            return;
+          if (launch_fast_fixedpoint_split(s, args, ctx.stream))
+            return;
+        }
+      }
+      else if constexpr (std::is_same_v<Args, mptorch::gemm::FixedPointIntArgs<true, false>>)
+      {
+        if (ctx.tile_src.kind == TileKind::Dense && s.rm != RoundMode::SR &&
+            launch_regblock_fixedpoint_int_fused_sat(s, args, ctx.stream))
+          return;
+      }
+      else if constexpr (std::is_same_v<Args, mptorch::gemm::FixedPointIntArgs<true, true>>)
+      {
+        if (ctx.tile_src.kind == TileKind::Dense && s.rm != RoundMode::SR &&
+            launch_regblock_fixedpoint_int_fused_wrap(s, args, ctx.stream))
           return;
       }
       launch_as<float>(s, args, ctx);
@@ -203,6 +328,31 @@ namespace mptorch::gemm_cuda
         {
           if (ctx.tile_src.kind == TileKind::Dense &&
               launch_carrier_sgemm_block_acc_binaryK(s, args, ctx.stream))
+            return;
+          if (ctx.tile_src.kind == TileKind::Block && !args.base.fma_quant &&
+              launch_carrier_sgemm_block_acc_block(
+                  s,
+                  *static_cast<const mptorch::gemm::BlockOperandT<float> *>(ctx.tile_src.block_a),
+                  *static_cast<const mptorch::gemm::BlockOperandT<float> *>(ctx.tile_src.block_b),
+                  args.block_size, args.outer_quant, args.outer, args.outer_c, true, ctx.stream))
+            return;
+        }
+        else if constexpr (std::is_same_v<T, float> &&
+                           std::is_same_v<Base, mptorch::gemm::SuperfpFusedArgs>)
+        {
+          if (ctx.tile_src.kind == TileKind::Dense &&
+              launch_carrier_sgemm_block_acc_superfp(s, args, ctx.stream))
+            return;
+        }
+        else if constexpr (std::is_same_v<T, float> &&
+                           std::is_same_v<Base, mptorch::gemm::BlockSplitArgs>)
+        {
+          if (ctx.tile_src.kind == TileKind::Block && !args.base.accumulate_quant &&
+              launch_carrier_sgemm_block_acc_block(
+                  s,
+                  *static_cast<const mptorch::gemm::BlockOperandT<float> *>(ctx.tile_src.block_a),
+                  *static_cast<const mptorch::gemm::BlockOperandT<float> *>(ctx.tile_src.block_b),
+                  args.block_size, args.outer_quant, args.outer, args.outer_c, false, ctx.stream))
             return;
         }
         return launch_accumulated_as<T, AccumulateAlgorithm::BLOCK>(s, args, ctx);
@@ -258,6 +408,44 @@ namespace mptorch::gemm_cuda
       }
       else
       {
+        if constexpr (std::is_same_v<T, float> &&
+                      std::is_same_v<Inner, mptorch::gemm::BinaryKFusedArgs>)
+        {
+          if (!args.inner.fma_quant && launch_carrier_sgemm_conv(s, args.geom, ctx.stream))
+            return;
+          if (args.inner.fma_quant && s.rm == RoundMode::RNE &&
+              launch_fast_rne_conv_binaryK_fused(s, args.geom, args.inner, ctx.stream))
+            return;
+        }
+        else if constexpr (std::is_same_v<T, float> &&
+                           std::is_same_v<Inner, mptorch::gemm::SuperfpFusedArgs>)
+        {
+          if (!args.inner.fma_quant && launch_carrier_sgemm_conv(s, args.geom, ctx.stream))
+            return;
+          if (args.inner.fma_quant && s.rm == RoundMode::RNE &&
+              launch_fast_rne_conv_superfp_fused(s, args.geom, args.inner, ctx.stream))
+            return;
+        }
+        else if constexpr (std::is_same_v<T, float> &&
+                           std::is_same_v<Inner, mptorch::gemm::BinaryKSplitArgs>)
+        {
+          if (s.rm == RoundMode::RNE &&
+              launch_fast_rne_conv_binaryK_split(s, args.geom, args.inner, ctx.stream))
+            return;
+        }
+        else if constexpr (std::is_same_v<T, float> &&
+                           std::is_same_v<Inner, mptorch::gemm::SuperfpSplitArgs>)
+        {
+          if (s.rm == RoundMode::RNE &&
+              launch_fast_rne_conv_superfp_split(s, args.geom, args.inner, ctx.stream))
+            return;
+        }
+        else if constexpr (std::is_same_v<T, float> &&
+                           std::is_same_v<Inner, mptorch::gemm::FixedPointSplitArgs>)
+        {
+          if (launch_fast_conv_fixedpoint_split(s, args.geom, args.inner, ctx.stream))
+            return;
+        }
         launch_conv_as<T, AccumulateAlgorithm::NAIVE>(s, args, ctx);
       }
     }
@@ -306,12 +494,20 @@ namespace mptorch::gemm_cuda
           if (!args.inner.fma_quant &&
               launch_carrier_sgemm_block(s, ba, bb, true, ctx.stream))
             return;
+          if (args.inner.fma_quant && s.rm == RoundMode::RNE &&
+              launch_fast_rne_block_binaryK(s, ba, bb, args.inner.fma, args.inner.fma_c,
+                                            true, ctx.stream))
+            return;
         }
         else if constexpr (std::is_same_v<T, float> &&
                            std::is_same_v<Inner, mptorch::gemm::BlockSplitArgs>)
         {
           if (!args.inner.accumulate_quant &&
               launch_carrier_sgemm_block(s, ba, bb, false, ctx.stream))
+            return;
+          if (args.inner.accumulate_quant && s.rm == RoundMode::RNE &&
+              launch_fast_rne_block_binaryK(s, ba, bb, args.inner.acc, args.inner.acc_c,
+                                            false, ctx.stream))
             return;
         }
         launch_block_as<T, AccumulateAlgorithm::NAIVE>(s, args, ctx);

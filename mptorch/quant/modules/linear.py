@@ -30,6 +30,7 @@ from ..mac import BlockQuant, Quant
 from ..ops import BlockPacked, block_unpack
 from ..ops._checks import _CARRIER, _call_carrier
 from ..ops.block import _block_format_ints
+from ..scaled import ScaledQuant
 from ._saved import load, quantize_operand, restore, save
 from .format import (
     _reject_positional_formats,
@@ -51,9 +52,12 @@ _TRITON_GEMM_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
 
 def _fuseable_fwd_slot(q: Any, needed: bool, flag: bool | None, default: bool) -> bool:
-    """True when forward operand ``q`` is a deterministic RNE ``Quant`` that does
-    not need a materialized quantized copy saved for backward."""
-    if type(q) is not Quant or q.inplace:
+    """True when forward operand ``q`` is a stateless ``Quant`` or ``ScaledQuant``
+    that does not need a materialized quantized copy saved for backward."""
+    if type(q) is Quant:
+        if q.inplace:
+            return False
+    elif type(q) is not ScaledQuant:
         return False
     if not needed:
         return True
@@ -61,10 +65,10 @@ def _fuseable_fwd_slot(q: Any, needed: bool, flag: bool | None, default: bool) -
 
 
 def _replay_quant(replay: Any) -> Any:
-    """Extract a deterministic ``Quant`` from a backward recompute replay tuple."""
+    """Extract a stateless ``Quant`` or ``ScaledQuant`` from a backward recompute replay tuple."""
     if isinstance(replay, tuple) and len(replay) == 2 and replay[1] is None:
         q = replay[0]
-        if type(q) is Quant and not q.inplace:
+        if (type(q) is Quant and not q.inplace) or type(q) is ScaledQuant:
             return q
     return None
 
@@ -136,15 +140,21 @@ class CustomArithLinear(torch.autograd.Function):
             need_w = ctx.needs_input_grad[0]
 
             if getattr(formats.fwd_math, "_tensor_core_hook", False):
-                from .._triton.tensorcore_gemm import fp8_format_code, triton_fp8_tc_gemm_2d
+                from .._triton.tensorcore_gemm import (
+                    compute_fp8_tc_scale,
+                    fp8_slot_spec,
+                    triton_fp8_tc_gemm_2d,
+                )
 
-                fmt_in = fp8_format_code(formats.input_quant)
-                fmt_w = fp8_format_code(formats.weight_quant)
-                if fmt_in is None or fmt_w is None:
+                spec_in = fp8_slot_spec(formats.input_quant, allow_row=True)
+                spec_w = fp8_slot_spec(formats.weight_quant, allow_row=True)
+                if spec_in is None or spec_w is None:
                     raise ValueError(
                         "FusedMac(None, tensor_core=True) requires RNE OFP8_E4M3 or OFP8_E5M2 "
-                        "Quant slots for both input_quant and weight_quant"
+                        "Quant or ScaledQuant(tensor/row) slots for input_quant and weight_quant"
                     )
+                fmt_in, sm_in, sq_in = spec_in
+                fmt_w, sm_w, sq_w = spec_w
                 if _fuseable_fwd_slot(formats.input_quant, need_in, flag_in, recompute_input):
                     q_input = input
                     saved_input = input if need_in else None
@@ -176,6 +186,8 @@ class CustomArithLinear(torch.autograd.Function):
                 )
                 x_shape = q_input.shape
                 x_flat = q_input.reshape(-1, x_shape[-1])
+                sa = compute_fp8_tc_scale(x_flat, sq_in, sm_in)
+                sb = compute_fp8_tc_scale(q_weight, sq_w, sm_w)
                 output = triton_fp8_tc_gemm_2d(
                     x_flat,
                     q_weight,
@@ -184,6 +196,10 @@ class CustomArithLinear(torch.autograd.Function):
                     bias=q_bias,
                     fmt_a=fmt_in,
                     fmt_b=fmt_w,
+                    scale_a=sa,
+                    scale_b=sb,
+                    scale_a_mode=sm_in,
+                    scale_b_mode=sm_w,
                 )
                 if q_input.dim() != 2:
                     output = output.reshape(*x_shape[:-1], q_weight.shape[0]).detach()
@@ -311,29 +327,29 @@ class CustomArithLinear(torch.autograd.Function):
             if ctx.needs_input_grad[0] and getattr(
                 formats.bwd_igrad_math, "_tensor_core_hook", False
             ):
-                from .._triton.tensorcore_gemm import fp8_format_code
+                from .._triton.tensorcore_gemm import fp8_slot_spec
 
-                fmt_g = fp8_format_code(formats.igrad_quant)
-                fmt_w = fp8_format_code(formats.weight_quant)
-                if fmt_g is None or fmt_w is None:
+                spec_g = fp8_slot_spec(formats.igrad_quant, allow_row=True)
+                spec_w = fp8_slot_spec(formats.weight_quant, allow_row=False)
+                if spec_g is None or spec_w is None:
                     raise ValueError(
                         "FusedMac(None, tensor_core=True) requires RNE OFP8_E4M3 or OFP8_E5M2 "
-                        "Quant slots for both igrad_quant and weight_quant"
+                        "Quant or compatible ScaledQuant slots for igrad_quant and weight_quant"
                     )
-                igrad_tc = (fmt_g, fmt_w)
+                igrad_tc = (spec_g, spec_w)
             if ctx.needs_input_grad[1] and getattr(
                 formats.bwd_wgrad_math, "_tensor_core_hook", False
             ):
-                from .._triton.tensorcore_gemm import fp8_format_code
+                from .._triton.tensorcore_gemm import fp8_slot_spec
 
-                fmt_g = fp8_format_code(formats.wgrad_quant)
-                fmt_x = fp8_format_code(formats.input_quant)
-                if fmt_g is None or fmt_x is None:
+                spec_g = fp8_slot_spec(formats.wgrad_quant, allow_row=False)
+                spec_x = fp8_slot_spec(formats.input_quant, allow_row=False)
+                if spec_g is None or spec_x is None:
                     raise ValueError(
                         "FusedMac(None, tensor_core=True) requires RNE OFP8_E4M3 or OFP8_E5M2 "
-                        "Quant slots for both wgrad_quant and input_quant"
+                        "Quant or tensor ScaledQuant slots for wgrad_quant and input_quant"
                     )
-                wgrad_tc = (fmt_g, fmt_x)
+                wgrad_tc = (spec_g, spec_x)
 
             # Check whether backward GEMMs can fuse deterministic RNE operand casts
             # directly into Triton carrier GEMMs (skipping host temporaries without
@@ -420,9 +436,12 @@ class CustomArithLinear(torch.autograd.Function):
 
             if q_igrad_output is not None:
                 if igrad_tc is not None:
-                    from .._triton.tensorcore_gemm import triton_fp8_tc_gemm_2d
+                    from .._triton.tensorcore_gemm import (
+                        compute_fp8_tc_scale,
+                        triton_fp8_tc_gemm_2d,
+                    )
 
-                    fmt_g, fmt_w = igrad_tc
+                    (fmt_g, sm_g, sq_g), (fmt_w, sm_w, sq_w) = igrad_tc
                     w_t = (
                         saved_weight
                         if _replay_quant(ctx.replay_weight) is not None
@@ -430,6 +449,8 @@ class CustomArithLinear(torch.autograd.Function):
                     )
                     g_shape = q_igrad_output.shape
                     g_flat = q_igrad_output.reshape(-1, g_shape[-1])
+                    sa = compute_fp8_tc_scale(g_flat, sq_g, sm_g)
+                    sb = compute_fp8_tc_scale(w_t, sq_w, sm_w)
                     grad_input = triton_fp8_tc_gemm_2d(
                         g_flat,
                         w_t,
@@ -437,6 +458,10 @@ class CustomArithLinear(torch.autograd.Function):
                         trans_b=False,
                         fmt_a=fmt_g,
                         fmt_b=fmt_w,
+                        scale_a=sa,
+                        scale_b=sb,
+                        scale_a_mode=sm_g,
+                        scale_b_mode=sm_w,
                     ).reshape(*g_shape[:-1], w_t.shape[1])
                 elif igrad_fused is not None:
                     from .._triton.fused_gemm import triton_fused_quant_gemm_2d
@@ -471,9 +496,12 @@ class CustomArithLinear(torch.autograd.Function):
 
             if q_wgrad_output is not None:
                 if wgrad_tc is not None:
-                    from .._triton.tensorcore_gemm import triton_fp8_tc_gemm_2d
+                    from .._triton.tensorcore_gemm import (
+                        compute_fp8_tc_scale,
+                        triton_fp8_tc_gemm_2d,
+                    )
 
-                    fmt_g, fmt_x = wgrad_tc
+                    (fmt_g, sm_g, sq_g), (fmt_x, sm_x, sq_x) = wgrad_tc
                     x_t = (
                         saved_input
                         if _replay_quant(ctx.replay_input) is not None
@@ -481,6 +509,8 @@ class CustomArithLinear(torch.autograd.Function):
                     )
                     g_flat = q_wgrad_output.reshape(-1, q_wgrad_output.shape[-1])
                     i_flat = x_t.reshape(-1, x_t.shape[-1])
+                    sa = compute_fp8_tc_scale(g_flat, sq_g, sm_g)
+                    sb = compute_fp8_tc_scale(i_flat, sq_x, sm_x)
                     grad_weight = triton_fp8_tc_gemm_2d(
                         g_flat,
                         i_flat,
@@ -488,6 +518,10 @@ class CustomArithLinear(torch.autograd.Function):
                         trans_b=False,
                         fmt_a=fmt_g,
                         fmt_b=fmt_x,
+                        scale_a=sa,
+                        scale_b=sb,
+                        scale_a_mode=sm_g,
+                        scale_b_mode=sm_x,
                     )
                 elif wgrad_fused is not None:
                     from .._triton.fused_gemm import triton_fused_quant_gemm_2d

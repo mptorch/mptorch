@@ -952,8 +952,27 @@ namespace mptorch::gemm_cuda
             store_rb_tile<TM, TN>(C, dt, bId, M, N, rowBase, colBase, ty, tx, acc);
         }
 
-        template <int BM, int BN, int TM, int TN, int UNROLL_K>
-        __global__ __launch_bounds__(256) void fast_rne_fixedpoint_split_kernel(
+        template <RoundMode RM>
+        __device__ __forceinline__ float eval_fixedpoint_fast(
+            float x, const mptorch::gemm::FixedPointFast &f)
+        {
+#if defined(__CUDA_ARCH__)
+            if constexpr (RM == RoundMode::RU)
+                return mptorch::gemm::cast_fixedpoint_up_fast(x, f);
+            else if constexpr (RM == RoundMode::RD)
+                return mptorch::gemm::cast_fixedpoint_down_fast(x, f);
+            else if constexpr (RM == RoundMode::RZ)
+                return mptorch::gemm::cast_fixedpoint_zero_fast(x, f);
+            else
+                return mptorch::gemm::cast_fixedpoint_rne_fast(x, f);
+#else
+            (void)f;
+            return x;
+#endif
+        }
+
+        template <int BM, int BN, int TM, int TN, int UNROLL_K, RoundMode RM>
+        __global__ __launch_bounds__(256) void fast_fixedpoint_split_kernel(
             const void *__restrict__ A, const void *__restrict__ B, void *__restrict__ C,
             mptorch::GemmDtype dt,
             int64_t M, int64_t K, int64_t N, bool trans_a, bool trans_b,
@@ -983,13 +1002,14 @@ namespace mptorch::gemm_cuda
                     acc[m][n] = 0.0f;
 
             const int64_t numTiles = (K + BK - 1) / BK;
+            const int64_t fullTiles = K / BK;
             if (numTiles > 0)
             {
                 load_rb_tiles<BM, BN>(As[0], Bs[0], A, B, dt, M, K, N, trans_a, trans_b,
                                       rowBase, colBase, 0, aOff, bOff, fast_a4, fast_b4);
             }
 
-            for (int64_t t = 0; t < numTiles; ++t)
+            for (int64_t t = 0; t < fullTiles; ++t)
             {
                 __syncthreads();
                 const int cur = static_cast<int>(t & 1);
@@ -1017,14 +1037,157 @@ namespace mptorch::gemm_cuda
 #pragma unroll
                         for (int n = 0; n < TN; ++n)
                         {
+                            const float prod = eval_fixedpoint_fast<RM>(FloatTraits<float>::rn_mul(ar[m], br[n]), fm);
+                            acc[m][n] = eval_fixedpoint_fast<RM>(FloatTraits<float>::rn_add(acc[m][n], prod), fa);
+                        }
+                    }
+                }
+            }
+
+            if (fullTiles < numTiles)
+            {
+                __syncthreads();
+                const int cur = static_cast<int>(fullTiles & 1);
+                const int tail = static_cast<int>(K - fullTiles * BK);
+                for (int kk = 0; kk < tail; ++kk)
+                {
+                    float ar[TM], br[TN];
+#pragma unroll
+                    for (int m = 0; m < TM; ++m)
+                        ar[m] = As[cur][kk][m * 16 + ty];
+#pragma unroll
+                    for (int n = 0; n < TN; ++n)
+                        br[n] = Bs[cur][kk][n * 16 + tx];
+#pragma unroll
+                    for (int m = 0; m < TM; ++m)
+                    {
+#pragma unroll
+                        for (int n = 0; n < TN; ++n)
+                        {
+                            const float prod = eval_fixedpoint_fast<RM>(FloatTraits<float>::rn_mul(ar[m], br[n]), fm);
+                            acc[m][n] = eval_fixedpoint_fast<RM>(FloatTraits<float>::rn_add(acc[m][n], prod), fa);
+                        }
+                    }
+                }
+            }
+
+            store_rb_tile<TM, TN>(C, dt, bId, M, N, rowBase, colBase, ty, tx, acc);
+        }
+
+        // -------------------------------------------------------------------
+        // Fast-RNE 2D register-blocked kernels for dense binary32 SuperFP
+        // (SplitMac & FusedMac) and BlockMac(..., acc=BinaryK) RNE, plus
+        // BlockGemm + AccumulateAlgorithm::BLOCK with carrier inner sum.
+        // -------------------------------------------------------------------
+        template <int BM, int BN, int TM, int TN, int UNROLL_K, bool HAS_ACC>
+        __global__ __launch_bounds__(256) void fast_rne_superfp_split_kernel(
+            const void *__restrict__ A, const void *__restrict__ B, void *__restrict__ C,
+            mptorch::GemmDtype dt,
+            int64_t M, int64_t K, int64_t N, bool trans_a, bool trans_b,
+            int64_t batch_base, int64_t row_tile_base, int64_t stride_a, int64_t stride_b,
+            SuperfpParams pm, SuperfpParams pa, bool fast_a4, bool fast_b4)
+        {
+            __shared__ float As[2][BK][BM + SMEM_PAD];
+            __shared__ float Bs[2][BK][BN + SMEM_PAD];
+
+            const int64_t cRow = row_tile_base + static_cast<int64_t>(blockIdx.y);
+            const int64_t cCol = static_cast<int64_t>(blockIdx.x);
+            const int64_t bId = batch_base + static_cast<int64_t>(blockIdx.z);
+            const int64_t rowBase = cRow * BM;
+            const int64_t colBase = cCol * BN;
+            const int64_t aOff = bId * stride_a;
+            const int64_t bOff = bId * stride_b;
+
+            const int ty = threadIdx.x >> 4;
+            const int tx = threadIdx.x & 15;
+
+            float acc[TM][TN];
+#pragma unroll
+            for (int m = 0; m < TM; ++m)
+#pragma unroll
+                for (int n = 0; n < TN; ++n)
+                    acc[m][n] = 0.0f;
+
+            const int64_t numTiles = (K + BK - 1) / BK;
+            const int64_t fullTiles = K / BK;
+            if (numTiles > 0)
+            {
+                load_rb_tiles<BM, BN>(As[0], Bs[0], A, B, dt, M, K, N, trans_a, trans_b,
+                                      rowBase, colBase, 0, aOff, bOff, fast_a4, fast_b4);
+            }
+
+            for (int64_t t = 0; t < fullTiles; ++t)
+            {
+                __syncthreads();
+                const int cur = static_cast<int>(t & 1);
+                const int nxt = cur ^ 1;
+                if (t + 1 < numTiles)
+                {
+                    load_rb_tiles<BM, BN>(As[nxt], Bs[nxt], A, B, dt, M, K, N, trans_a, trans_b,
+                                          rowBase, colBase, (t + 1) * BK, aOff, bOff, fast_a4, fast_b4);
+                }
+#pragma unroll UNROLL_K
+                for (int kk = 0; kk < BK; ++kk)
+                {
+                    float ar[TM], br[TN];
+#pragma unroll
+                    for (int m = 0; m < TM; ++m)
+                        ar[m] = As[cur][kk][m * 16 + ty];
+#pragma unroll
+                    for (int n = 0; n < TN; ++n)
+                        br[n] = Bs[cur][kk][n * 16 + tx];
+#pragma unroll
+                    for (int m = 0; m < TM; ++m)
+                    {
+#pragma unroll
+                        for (int n = 0; n < TN; ++n)
+                        {
 #if defined(__CUDA_ARCH__)
-                            const float prod = mptorch::gemm::cast_fixedpoint_rne_fast(
-                                FloatTraits<float>::rn_mul(ar[m], br[n]), fm);
-                            acc[m][n] = mptorch::gemm::cast_fixedpoint_rne_fast(
-                                FloatTraits<float>::rn_add(acc[m][n], prod), fa);
+                            const float prod = cast_superfp_rne_fast(FloatTraits<float>::rn_mul(ar[m], br[n]), pm);
+                            const float sum = FloatTraits<float>::rn_add(acc[m][n], prod);
+                            if constexpr (HAS_ACC)
+                                acc[m][n] = cast_superfp_rne_fast(sum, pa);
+                            else
+                                acc[m][n] = sum;
 #else
-                            (void)fm;
-                            (void)fa;
+                            (void)pm;
+                            (void)pa;
+#endif
+                        }
+                    }
+                }
+            }
+
+            if (fullTiles < numTiles)
+            {
+                __syncthreads();
+                const int cur = static_cast<int>(fullTiles & 1);
+                const int tail = static_cast<int>(K - fullTiles * BK);
+                for (int kk = 0; kk < tail; ++kk)
+                {
+                    float ar[TM], br[TN];
+#pragma unroll
+                    for (int m = 0; m < TM; ++m)
+                        ar[m] = As[cur][kk][m * 16 + ty];
+#pragma unroll
+                    for (int n = 0; n < TN; ++n)
+                        br[n] = Bs[cur][kk][n * 16 + tx];
+#pragma unroll
+                    for (int m = 0; m < TM; ++m)
+                    {
+#pragma unroll
+                        for (int n = 0; n < TN; ++n)
+                        {
+#if defined(__CUDA_ARCH__)
+                            const float prod = cast_superfp_rne_fast(FloatTraits<float>::rn_mul(ar[m], br[n]), pm);
+                            const float sum = FloatTraits<float>::rn_add(acc[m][n], prod);
+                            if constexpr (HAS_ACC)
+                                acc[m][n] = cast_superfp_rne_fast(sum, pa);
+                            else
+                                acc[m][n] = sum;
+#else
+                            (void)pm;
+                            (void)pa;
 #endif
                         }
                     }
@@ -1032,6 +1195,336 @@ namespace mptorch::gemm_cuda
             }
 
             store_rb_tile<TM, TN>(C, dt, bId, M, N, rowBase, colBase, ty, tx, acc);
+        }
+
+        template <int BM, int BN, int TM, int TN, int UNROLL_K>
+        __global__ __launch_bounds__(256) void fast_rne_superfp_fused_kernel(
+            const void *__restrict__ A, const void *__restrict__ B, void *__restrict__ C,
+            mptorch::GemmDtype dt,
+            int64_t M, int64_t K, int64_t N, bool trans_a, bool trans_b,
+            int64_t batch_base, int64_t row_tile_base, int64_t stride_a, int64_t stride_b,
+            SuperfpParams pa, bool fast_a4, bool fast_b4)
+        {
+            __shared__ float As[2][BK][BM + SMEM_PAD];
+            __shared__ float Bs[2][BK][BN + SMEM_PAD];
+
+            const int64_t cRow = row_tile_base + static_cast<int64_t>(blockIdx.y);
+            const int64_t cCol = static_cast<int64_t>(blockIdx.x);
+            const int64_t bId = batch_base + static_cast<int64_t>(blockIdx.z);
+            const int64_t rowBase = cRow * BM;
+            const int64_t colBase = cCol * BN;
+            const int64_t aOff = bId * stride_a;
+            const int64_t bOff = bId * stride_b;
+
+            const int ty = threadIdx.x >> 4;
+            const int tx = threadIdx.x & 15;
+
+            float acc[TM][TN];
+#pragma unroll
+            for (int m = 0; m < TM; ++m)
+#pragma unroll
+                for (int n = 0; n < TN; ++n)
+                    acc[m][n] = 0.0f;
+
+            const int64_t numTiles = (K + BK - 1) / BK;
+            const int64_t fullTiles = K / BK;
+            if (numTiles > 0)
+            {
+                load_rb_tiles<BM, BN>(As[0], Bs[0], A, B, dt, M, K, N, trans_a, trans_b,
+                                      rowBase, colBase, 0, aOff, bOff, fast_a4, fast_b4);
+            }
+
+            for (int64_t t = 0; t < fullTiles; ++t)
+            {
+                __syncthreads();
+                const int cur = static_cast<int>(t & 1);
+                const int nxt = cur ^ 1;
+                if (t + 1 < numTiles)
+                {
+                    load_rb_tiles<BM, BN>(As[nxt], Bs[nxt], A, B, dt, M, K, N, trans_a, trans_b,
+                                          rowBase, colBase, (t + 1) * BK, aOff, bOff, fast_a4, fast_b4);
+                }
+#pragma unroll UNROLL_K
+                for (int kk = 0; kk < BK; ++kk)
+                {
+                    float ar[TM], br[TN];
+#pragma unroll
+                    for (int m = 0; m < TM; ++m)
+                        ar[m] = As[cur][kk][m * 16 + ty];
+#pragma unroll
+                    for (int n = 0; n < TN; ++n)
+                        br[n] = Bs[cur][kk][n * 16 + tx];
+#pragma unroll
+                    for (int m = 0; m < TM; ++m)
+                    {
+#pragma unroll
+                        for (int n = 0; n < TN; ++n)
+                        {
+#if defined(__CUDA_ARCH__)
+                            acc[m][n] = cast_superfp_rne_fast(fmaf(ar[m], br[n], acc[m][n]), pa);
+#else
+                            (void)pa;
+#endif
+                        }
+                    }
+                }
+            }
+
+            if (fullTiles < numTiles)
+            {
+                __syncthreads();
+                const int cur = static_cast<int>(fullTiles & 1);
+                const int tail = static_cast<int>(K - fullTiles * BK);
+                for (int kk = 0; kk < tail; ++kk)
+                {
+                    float ar[TM], br[TN];
+#pragma unroll
+                    for (int m = 0; m < TM; ++m)
+                        ar[m] = As[cur][kk][m * 16 + ty];
+#pragma unroll
+                    for (int n = 0; n < TN; ++n)
+                        br[n] = Bs[cur][kk][n * 16 + tx];
+#pragma unroll
+                    for (int m = 0; m < TM; ++m)
+                    {
+#pragma unroll
+                        for (int n = 0; n < TN; ++n)
+                        {
+#if defined(__CUDA_ARCH__)
+                            acc[m][n] = cast_superfp_rne_fast(fmaf(ar[m], br[n], acc[m][n]), pa);
+#else
+                            (void)pa;
+#endif
+                        }
+                    }
+                }
+            }
+
+            store_rb_tile<TM, TN>(C, dt, bId, M, N, rowBase, colBase, ty, tx, acc);
+        }
+
+        template <int BM, int BN, int TM, int TN, int UNROLL_K, bool FUSED>
+        __global__ __launch_bounds__(256) void fast_rne_block_binaryK_kernel(
+            const void *__restrict__ A, const void *__restrict__ B, void *__restrict__ C,
+            mptorch::GemmDtype dt,
+            int64_t M, int64_t K, int64_t N,
+            int64_t batch_base, int64_t row_tile_base, int64_t stride_a, int64_t stride_b,
+            mptorch::gemm::BlockOperandT<float> ba, mptorch::gemm::BlockOperandT<float> bb,
+            BinaryKParams pa)
+        {
+            __shared__ float tables[4 * mptorch::gemm::BLOCK_TABLE];
+            __shared__ float As[2][BK][BM + SMEM_PAD];
+            __shared__ float Bs[2][BK][BN + SMEM_PAD];
+
+            const int tid = threadIdx.x;
+            mptorch::gemm::fill_block_table<float>(tables, tid, ba.p);
+            mptorch::gemm::fill_block_table<float>(tables + 2 * mptorch::gemm::BLOCK_TABLE, tid, bb.p);
+            __syncthreads();
+
+            const int64_t cRow = row_tile_base + static_cast<int64_t>(blockIdx.y);
+            const int64_t cCol = static_cast<int64_t>(blockIdx.x);
+            const int64_t bId = batch_base + static_cast<int64_t>(blockIdx.z);
+            const int64_t rowBase = cRow * BM;
+            const int64_t colBase = cCol * BN;
+            const int64_t aOff = bId * stride_a;
+            const int64_t bOff = bId * stride_b;
+
+            const int ty = tid >> 4;
+            const int tx = tid & 15;
+
+            float acc[TM][TN];
+#pragma unroll
+            for (int m = 0; m < TM; ++m)
+#pragma unroll
+                for (int n = 0; n < TN; ++n)
+                    acc[m][n] = 0.0f;
+
+            const int64_t numTiles = (K + BK - 1) / BK;
+            const int64_t fullTiles = K / BK;
+            if (numTiles > 0)
+            {
+                load_block_tiles<BM, BN>(As[0], Bs[0], A, B, ba, bb, tables,
+                                         bId, aOff, bOff, M, K, N, rowBase, colBase, 0);
+            }
+
+            for (int64_t t = 0; t < fullTiles; ++t)
+            {
+                __syncthreads();
+                const int cur = static_cast<int>(t & 1);
+                const int nxt = cur ^ 1;
+                if (t + 1 < numTiles)
+                {
+                    load_block_tiles<BM, BN>(As[nxt], Bs[nxt], A, B, ba, bb, tables,
+                                             bId, aOff, bOff, M, K, N, rowBase, colBase, (t + 1) * BK);
+                }
+#pragma unroll UNROLL_K
+                for (int kk = 0; kk < BK; ++kk)
+                {
+                    float ar[TM], br[TN];
+#pragma unroll
+                    for (int m = 0; m < TM; ++m)
+                        ar[m] = As[cur][kk][m * 16 + ty];
+#pragma unroll
+                    for (int n = 0; n < TN; ++n)
+                        br[n] = Bs[cur][kk][n * 16 + tx];
+#pragma unroll
+                    for (int m = 0; m < TM; ++m)
+                    {
+#pragma unroll
+                        for (int n = 0; n < TN; ++n)
+                        {
+#if defined(__CUDA_ARCH__)
+                            const float s = FUSED ? fmaf(ar[m], br[n], acc[m][n])
+                                                  : __fadd_rn(acc[m][n], __fmul_rn(ar[m], br[n]));
+                            acc[m][n] = cast_binaryK_rne_fast(s, pa);
+#else
+                            (void)pa;
+#endif
+                        }
+                    }
+                }
+            }
+
+            if (fullTiles < numTiles)
+            {
+                __syncthreads();
+                const int cur = static_cast<int>(fullTiles & 1);
+                const int tail = static_cast<int>(K - fullTiles * BK);
+                for (int kk = 0; kk < tail; ++kk)
+                {
+                    float ar[TM], br[TN];
+#pragma unroll
+                    for (int m = 0; m < TM; ++m)
+                        ar[m] = As[cur][kk][m * 16 + ty];
+#pragma unroll
+                    for (int n = 0; n < TN; ++n)
+                        br[n] = Bs[cur][kk][n * 16 + tx];
+#pragma unroll
+                    for (int m = 0; m < TM; ++m)
+                    {
+#pragma unroll
+                        for (int n = 0; n < TN; ++n)
+                        {
+#if defined(__CUDA_ARCH__)
+                            const float s = FUSED ? fmaf(ar[m], br[n], acc[m][n])
+                                                  : __fadd_rn(acc[m][n], __fmul_rn(ar[m], br[n]));
+                            acc[m][n] = cast_binaryK_rne_fast(s, pa);
+#else
+                            (void)pa;
+#endif
+                        }
+                    }
+                }
+            }
+
+            store_rb_tile<TM, TN>(C, dt, bId, M, N, rowBase, colBase, ty, tx, acc);
+        }
+
+        template <int BM, int BN, int TM, int TN, bool FUSED, class OuterAdder>
+        __global__ __launch_bounds__(256, 2) void carrier_sgemm_block_acc_block_kernel(
+            const void *__restrict__ A, const void *__restrict__ B, void *__restrict__ C,
+            mptorch::GemmDtype dt,
+            int64_t M, int64_t K, int64_t N,
+            int64_t batch_base, int64_t row_tile_base, int64_t stride_a, int64_t stride_b,
+            mptorch::gemm::BlockOperandT<float> ba, mptorch::gemm::BlockOperandT<float> bb,
+            int block_size, bool outer_quant, OuterAdder outer, bool fast_c4)
+        {
+            __shared__ float tables[4 * mptorch::gemm::BLOCK_TABLE];
+            __shared__ float As[2][BK][BM + SMEM_PAD];
+            __shared__ float Bs[2][BK][BN + SMEM_PAD];
+
+            const int tid = threadIdx.x;
+            mptorch::gemm::fill_block_table<float>(tables, tid, ba.p);
+            mptorch::gemm::fill_block_table<float>(tables + 2 * mptorch::gemm::BLOCK_TABLE, tid, bb.p);
+            __syncthreads();
+
+            const int64_t cRow = row_tile_base + static_cast<int64_t>(blockIdx.y);
+            const int64_t cCol = static_cast<int64_t>(blockIdx.x);
+            const int64_t bId = batch_base + static_cast<int64_t>(blockIdx.z);
+            const int64_t rowBase = cRow * BM;
+            const int64_t colBase = cCol * BN;
+            const int64_t aOff = bId * stride_a;
+            const int64_t bOff = bId * stride_b;
+
+            const int ty = tid >> 4;
+            const int tx = tid & 15;
+
+            float blk[TM][TN];
+            float tot[TM][TN];
+#pragma unroll
+            for (int m = 0; m < TM; ++m)
+#pragma unroll
+                for (int n = 0; n < TN; ++n)
+                {
+                    blk[m][n] = 0.0f;
+                    tot[m][n] = 0.0f;
+                }
+
+            PhiloxEngine dummy_rng{};
+            const int64_t numTiles = (K + BK - 1) / BK;
+            const int64_t fullTiles = K / BK;
+            const int tiles_per_block = block_size / BK;
+            int tiles_left_in_block = tiles_per_block;
+
+            if (numTiles > 0)
+            {
+                load_block_tiles<BM, BN>(As[0], Bs[0], A, B, ba, bb, tables,
+                                         bId, aOff, bOff, M, K, N, rowBase, colBase, 0);
+            }
+
+            for (int64_t t = 0; t < fullTiles; ++t)
+            {
+                __syncthreads();
+                const int cur = static_cast<int>(t & 1);
+                const int nxt = cur ^ 1;
+                if (t + 1 < numTiles)
+                {
+                    load_block_tiles<BM, BN>(As[nxt], Bs[nxt], A, B, ba, bb, tables,
+                                             bId, aOff, bOff, M, K, N, rowBase, colBase, (t + 1) * BK);
+                }
+
+#pragma unroll
+                for (int kk = 0; kk < BK; ++kk)
+                    compute_step<BM, BN, TM, TN, FUSED>(As[cur], Bs[cur], blk, ty, tx, kk);
+
+                if (--tiles_left_in_block == 0 || (t + 1 == numTiles))
+                {
+                    tiles_left_in_block = tiles_per_block;
+#pragma unroll
+                    for (int m = 0; m < TM; ++m)
+                    {
+#pragma unroll
+                        for (int n = 0; n < TN; ++n)
+                        {
+                            const float x = tot[m][n] + blk[m][n];
+                            tot[m][n] = outer_quant ? outer(x, dummy_rng) : x;
+                            blk[m][n] = 0.0f;
+                        }
+                    }
+                }
+            }
+
+            if (fullTiles < numTiles)
+            {
+                __syncthreads();
+                const int cur = static_cast<int>(fullTiles & 1);
+                const int tail = static_cast<int>(K - fullTiles * BK);
+                for (int kk = 0; kk < tail; ++kk)
+                    compute_step<BM, BN, TM, TN, FUSED>(As[cur], Bs[cur], blk, ty, tx, kk);
+#pragma unroll
+                for (int m = 0; m < TM; ++m)
+                {
+#pragma unroll
+                    for (int n = 0; n < TN; ++n)
+                    {
+                        const float x = tot[m][n] + blk[m][n];
+                        tot[m][n] = outer_quant ? outer(x, dummy_rng) : x;
+                        blk[m][n] = 0.0f;
+                    }
+                }
+            }
+
+            store_tile<TM, TN>(C, dt, bId, M, N, rowBase, colBase, ty, tx, tot, fast_c4);
         }
 
         inline void check_carrier_launch()

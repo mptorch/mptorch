@@ -9,9 +9,6 @@ cannot contract them into FMAs.
 
 from __future__ import annotations
 
-import math
-import struct
-from dataclasses import dataclass
 from typing import Any
 
 import triton
@@ -19,420 +16,70 @@ import triton.language as tl
 
 from mptorch.number import (
     BinaryK,
-    Domain,
     FixedPoint,
     OCPFloat,
     RoundMode,
-    SaturationMode,
     SubnormalsMode,
     SuperFP,
 )
+from mptorch.quant.ops._params import (
+    SAT_RULE_FINITE,
+    SAT_RULE_NONE_FINITE,
+    SUB_SUBNORMALS,
+)
+from mptorch.quant.ops._params import (
+    BinaryKParams as BinaryKParams,
+)
+from mptorch.quant.ops._params import (
+    FixedPointFastParams as FixedPointFastParams,
+)
+from mptorch.quant.ops._params import (
+    StochasticBinaryKParams as StochasticBinaryKParams,
+)
+from mptorch.quant.ops._params import (
+    SuperFPFastParams as SuperFPFastParams,
+)
+from mptorch.quant.ops._params import (
+    make_binaryK_params as make_binaryK_params,
+)
+from mptorch.quant.ops._params import (
+    make_fixedpoint_fast_params as make_fixedpoint_fast_params,
+)
+from mptorch.quant.ops._params import (
+    make_stochastic_binaryK_params as make_stochastic_binaryK_params,
+)
+from mptorch.quant.ops._params import (
+    make_superfp_fast_params as make_superfp_fast_params,
+)
 
-# SaturationRule enum values mirroring common/bit_helper.h
-SAT_RULE_FINITE = 0
-SAT_RULE_PROPAGATE = 1
-SAT_RULE_NONE_EXTENDED = 2
-SAT_RULE_NONE_FINITE = 3
 _TL_SAT_FINITE = tl.constexpr(SAT_RULE_FINITE)
 _TL_SAT_NONE_FINITE = tl.constexpr(SAT_RULE_NONE_FINITE)
-
-# SubnormalsMode integer codes mirroring common/modes.h
-SUB_SUBNORMALS = 0
-SUB_NORMALS = 1
-SUB_EXTENDED_NORMALS = 2
 
 # Slot kind codes for generic Triton slot dispatch
 SLOT_NONE = 0
 SLOT_BINARYK_RNE = 1
 SLOT_FIXEDPOINT_RNE = 2
 SLOT_SUPERFP_RNE = 3
+SLOT_FIXEDPOINT_RU = 4
+SLOT_FIXEDPOINT_RD = 5
+SLOT_FIXEDPOINT_RZ = 6
+SLOT_BINARYK_RNA = 7
+SLOT_BINARYK_RU = 8
+SLOT_BINARYK_RD = 9
+SLOT_BINARYK_RZ = 10
+SLOT_BINARYK_RO = 11
 _TL_SLOT_NONE = tl.constexpr(SLOT_NONE)
 _TL_SLOT_BINARYK_RNE = tl.constexpr(SLOT_BINARYK_RNE)
 _TL_SLOT_FIXEDPOINT_RNE = tl.constexpr(SLOT_FIXEDPOINT_RNE)
 _TL_SLOT_SUPERFP_RNE = tl.constexpr(SLOT_SUPERFP_RNE)
-
-
-def _f32_to_u32(val: float) -> int:
-    return struct.unpack("<I", struct.pack("<f", val))[0]
-
-
-def _u32_to_f32(bits: int) -> float:
-    return struct.unpack("<f", struct.pack("<I", bits & 0xFFFFFFFF))[0]
-
-
-def _pow2_f32(e: int) -> float:
-    return math.ldexp(1.0, e)
-
-
-def _saturation_rule(sat: SaturationMode, domain: Domain) -> int:
-    if sat == SaturationMode.SAT_FINITE:
-        return SAT_RULE_FINITE
-    if sat == SaturationMode.SAT_PROPAGATE:
-        return SAT_RULE_PROPAGATE
-    return SAT_RULE_NONE_FINITE if domain == Domain.FINITE else SAT_RULE_NONE_EXTENDED
-
-
-def _resolve_domain(sat: SaturationMode, domain: Domain | None) -> Domain:
-    if domain is not None:
-        return domain
-    return Domain.FINITE if sat == SaturationMode.SAT_FINITE else Domain.EXTENDED
-
-
-# ---------------------------------------------------------------------------
-# Host parameter builders
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class BinaryKParams:
-    man_bits: int
-    exp_bits: int
-    bias: int
-    is_signed: bool
-    subnormals_mode: int
-    min_exp: int
-    round_bypass: bool
-    round_mask: int
-    round_tie: int
-    round_shift: int
-    saturation_rule: int
-    min_num: int
-    half_num: int
-    max_num: int
-    subnormal_min_exponent_store: int
-    fast_rne: bool
-    fast_split_c: float
-    fast_magic: float
-    fast_min_normal: float
-    fast_max_finite: float
-    fast_clamp_hi: float
-    fast_ovf_bits: int
-    ovf_away_bits: int
-
-
-def make_binaryK_params(
-    K: int,
-    P: int,
-    bias: int | None = None,
-    is_signed: bool = True,
-    saturation_mode: SaturationMode = SaturationMode.SAT_NONE,
-    domain: Domain | None = None,
-    subnormals_mode: SubnormalsMode = SubnormalsMode.SUBNORMALS,
-    reserved_codes: int | None = None,
-) -> BinaryKParams:
-    """Exact Python mirror of ``make_binaryK_params<float>`` in ``common/cast_binaryK.h``."""
-    dom = _resolve_domain(saturation_mode, domain)
-    man_bits = P - 1
-    exp_bits = (K - P) if is_signed else (K - P + 1)
-    if bias is None:
-        bias = 1 << (K - P - 1) if is_signed else 1 << (K - P)
-    min_exp = -bias + 1
-
-    round_bypass = man_bits >= 23
-    if round_bypass:
-        round_mask = 0
-        round_tie = 0
-        round_shift = 0
-    else:
-        round_shift = 23 - man_bits
-        round_mask = (1 << round_shift) - 1
-        round_tie = 1 << (round_shift - 1)
-
-    sat_rule = _saturation_rule(saturation_mode, dom)
-    if reserved_codes is None:
-        reserved_codes = (1 if dom == Domain.EXTENDED else 0) + (0 if is_signed else 1)
-    extended_normals = subnormals_mode == SubnormalsMode.EXTENDED_NORMALS
-    man = min(man_bits, 23)
-    min_exponent_store = -(bias - 1) + 127 - (1 if extended_normals else 0)
-    floor_field = min_exponent_store + (1 if (extended_normals and man == 0) else 0)
-    if floor_field <= 0 or floor_field > 254:
-        min_num = 0
-        half_num = 0
-    else:
-        min_num = (min_exponent_store << 23) + ((1 << (23 - man)) if extended_normals else 0)
-        floor_bits = min_num >> 23
-        if floor_bits >= 2:
-            half_num = min_num - (1 << 23)
-        else:
-            sig = (min_num & 0x7FFFFF) | (1 << 23)
-            half_num = (sig >> 1) + (sig & (sig >> 1) & 1)
-
-    codes = 1 << man
-    top_code = codes - 1 - reserved_codes
-    top_field = (1 << exp_bits) - 1
-    while top_code < 0:
-        top_code += codes
-        top_field -= 1
-    top_exp = top_field - bias
-    if top_field < 1 or top_exp < -126:
-        max_num = 0
-    elif top_exp > 127:
-        max_num = (254 << 23) | ((codes - 1) << (23 - man))
-    else:
-        max_num = ((top_exp + 127) << 23) | (top_code << (23 - man))
-
-    sub_min_exp_store = -(bias - 1) - man_bits + 127
-
-    e_split = 23 - man_bits
-    e_magic = 23 + min_exp - man_bits
-    max_exp = (max_num >> 23) - 127
-    fast_rne = (
-        1 <= man_bits <= 22
-        and saturation_mode != SaturationMode.SAT_PROPAGATE
-        and max_num != 0
-        and -126 <= min_exp <= 126
-        and min_exp - man_bits >= -125
-        and -126 <= e_magic <= 126
-        and max_exp <= 126
-        and max_exp + e_split + 3 <= 128
-        and min_exp <= max_exp
-    )
-    qnan_bits = 0x7FC00000
-    inf_bits = 0x7F800000
-    ovf_away_bits = (
-        inf_bits
-        if sat_rule == SAT_RULE_NONE_EXTENDED
-        else (qnan_bits if sat_rule == SAT_RULE_NONE_FINITE else max_num)
-    )
-    if fast_rne:
-        fast_split_c = _pow2_f32(e_split) + 1.0
-        fast_magic = 1.5 * _pow2_f32(e_magic)
-        fast_min_normal = _pow2_f32(min_exp)
-        fast_max_finite = _u32_to_f32(max_num)
-        fast_clamp_hi = 2.0 * fast_max_finite
-        fast_ovf_bits = ovf_away_bits if saturation_mode == SaturationMode.SAT_NONE else max_num
-    else:
-        fast_split_c = 1.0
-        fast_magic = 1.0
-        fast_min_normal = 0.0
-        fast_max_finite = 0.0
-        fast_clamp_hi = 0.0
-        fast_ovf_bits = 0
-
-    sub_code = (
-        SUB_SUBNORMALS
-        if subnormals_mode == SubnormalsMode.SUBNORMALS
-        else (SUB_NORMALS if subnormals_mode == SubnormalsMode.NORMALS else SUB_EXTENDED_NORMALS)
-    )
-    return BinaryKParams(
-        man_bits=man_bits,
-        exp_bits=exp_bits,
-        bias=bias,
-        is_signed=is_signed,
-        subnormals_mode=sub_code,
-        min_exp=min_exp,
-        round_bypass=round_bypass,
-        round_mask=round_mask,
-        round_tie=round_tie,
-        round_shift=round_shift,
-        saturation_rule=sat_rule,
-        min_num=min_num,
-        half_num=half_num,
-        max_num=max_num,
-        subnormal_min_exponent_store=sub_min_exp_store,
-        fast_rne=fast_rne,
-        fast_split_c=fast_split_c,
-        fast_magic=fast_magic,
-        fast_min_normal=fast_min_normal,
-        fast_max_finite=fast_max_finite,
-        fast_clamp_hi=fast_clamp_hi,
-        fast_ovf_bits=fast_ovf_bits,
-        ovf_away_bits=ovf_away_bits,
-    )
-
-
-@dataclass(frozen=True)
-class StochasticBinaryKParams:
-    bits: int
-    variant: int
-    shift: int
-    field: int
-    draw: int
-    or_v: int
-    tie: int
-    keep: int
-    wmask: int
-    lo: int
-    span: int
-    sub_step_word: int
-
-
-def _sr_pow2_word(e: int) -> int:
-    if e >= -126:
-        return (e + 127) << 23
-    if e >= -149:
-        return 1 << (e + 149)
-    return 0
-
-
-def _sr_field_word(e: int) -> int:
-    f = e + 127
-    if f <= 0:
-        return 0
-    if f >= 0xFF:
-        return 0xFF << 23
-    return f << 23
-
-
-def make_stochastic_binaryK_params(
-    p: BinaryKParams, prng_bits: int, variant: int = 0
-) -> StochasticBinaryKParams:
-    """Exact Python mirror of ``make_stochastic_binaryK<float>``."""
-    shift = 23 - p.man_bits - prng_bits
-    field = (1 << prng_bits) - 1
-    draw = field << shift
-    or_v = 0
-    tie = 0
-    if shift >= 1 and variant != 0:
-        half_unit = 1 << (shift - 1)
-        if variant == 1:
-            or_v = half_unit
-        elif prng_bits >= 1:
-            or_v = half_unit
-            tie = 1
-        else:
-            or_v = half_unit - 1
-    keep = (~((1 << (shift + prng_bits)) - 1)) & 0xFFFFFFFF
-    wmask = 0x7FFFFFFF if p.is_signed else 0xFFFFFFFF
-    lo = _sr_field_word(p.min_exp) if p.subnormals_mode == SUB_SUBNORMALS else p.min_num
-    inf = 0x7F800000
-    span = (inf - lo) if lo < inf else 0
-    sub_step_word = _sr_pow2_word(p.min_exp - p.man_bits)
-    return StochasticBinaryKParams(
-        bits=prng_bits,
-        variant=variant,
-        shift=shift,
-        field=field,
-        draw=draw,
-        or_v=or_v,
-        tie=tie,
-        keep=keep,
-        wmask=wmask,
-        lo=lo,
-        span=span,
-        sub_step_word=sub_step_word,
-    )
-
-
-@dataclass(frozen=True)
-class FixedPointFastParams:
-    on: bool
-    magic: float
-    lo: float
-    hi: float
-
-
-def make_fixedpoint_fast_params(
-    wl: int, fl: int, is_signed: bool = True, symmetric: bool = False
-) -> FixedPointFastParams:
-    """Exact Python mirror of ``make_fixedpoint_fast`` in ``common/fixedpoint_gemm.h``."""
-    mag_bits = wl - (1 if is_signed else 0)
-    on = (1 <= mag_bits <= 22) and (-103 <= fl <= 125)
-    step = math.ldexp(1.0, -fl) if on else 1.0
-    if is_signed:
-        max_code = (1 << (wl - 1)) - 1
-        min_code = -max_code if symmetric else -(1 << (wl - 1))
-    else:
-        max_code = (1 << wl) - 1
-        min_code = 0
-    magic = 1.5 * _pow2_f32(23 - fl) if on else 1.0
-    return FixedPointFastParams(on=on, magic=magic, lo=min_code * step, hi=max_code * step)
-
-
-@dataclass(frozen=True)
-class SuperFPFastParams:
-    fast_rne: bool
-    is_signed: bool
-    normal_bits: int
-    min_bits: int
-    lo_bits: int
-    half_bits: int
-    fast_split_c: float
-    fast_max_finite: float
-    fast_clamp_hi: float
-    fast_ovf_bits: int
-
-
-def make_superfp_fast_params(
-    man_bits: int,
-    exp_bits: int,
-    normal_binades: int,
-    bias: int,
-    is_signed: bool = True,
-    saturation_mode: SaturationMode = SaturationMode.SAT_NONE,
-    domain: Domain | None = None,
-) -> SuperFPFastParams:
-    """Exact Python mirror of ``make_superfp_params<float>`` fast-path constants."""
-    dom = _resolve_domain(saturation_mode, domain)
-    normal_cutoff = ((1 << exp_bits) - 1 - bias) - normal_binades + 1
-    span = (1 << exp_bits) - normal_binades
-    cutoff = normal_cutoff - span * (1 << man_bits) + 1
-    floor = -(1 << 30)
-    supernormal_cutoff = (floor + ((cutoff - floor) & 1)) if cutoff < floor else cutoff
-
-    sat_rule = _saturation_rule(saturation_mode, dom)
-    reserved_codes = (1 if dom == Domain.EXTENDED else 0) + (0 if is_signed else 1)
-    man = min(man_bits, 23)
-    codes = 1 << man
-    top_code = codes - 1 - reserved_codes
-    top_field = (1 << exp_bits) - 1
-    while top_code < 0:
-        top_code += codes
-        top_field -= 1
-    top_exp = top_field - bias
-    if top_field < 1 or top_exp < -126:
-        max_num = 0
-    elif top_exp > 127:
-        max_num = (254 << 23) | ((codes - 1) << (23 - man))
-    else:
-        max_num = ((top_exp + 127) << 23) | (top_code << (23 - man))
-
-    no_underflow = supernormal_cutoff <= -127
-    e_split = 23 - man_bits
-    max_exp = (max_num >> 23) - 127
-    fast_rne = (
-        1 <= man_bits <= 22
-        and saturation_mode != SaturationMode.SAT_PROPAGATE
-        and max_num != 0
-        and -126 <= normal_cutoff <= 126
-        and (no_underflow or (-125 <= supernormal_cutoff <= 126))
-        and max_exp <= 126
-        and max_exp + e_split + 3 <= 128
-        and normal_cutoff <= max_exp
-    )
-    if fast_rne:
-        fast_split_c = _pow2_f32(e_split) + 1.0
-        normal_bits = _f32_to_u32(_pow2_f32(normal_cutoff))
-        min_bits = 0 if no_underflow else _f32_to_u32(_pow2_f32(supernormal_cutoff))
-        lo_bits = min_bits | 0x00400000
-        half_bits = 0x003FFFFF if no_underflow else _f32_to_u32(_pow2_f32(supernormal_cutoff - 1))
-        fast_max_finite = _u32_to_f32(max_num)
-        fast_clamp_hi = 2.0 * fast_max_finite
-        qnan_bits = 0x7FC00000
-        inf_bits = 0x7F800000
-        ovf_bits = qnan_bits if sat_rule == SAT_RULE_NONE_FINITE else inf_bits
-        fast_ovf_bits = ovf_bits if saturation_mode == SaturationMode.SAT_NONE else max_num
-    else:
-        fast_split_c = 1.0
-        normal_bits = 0
-        min_bits = 0
-        lo_bits = 0
-        half_bits = 0
-        fast_max_finite = 0.0
-        fast_clamp_hi = 0.0
-        fast_ovf_bits = 0
-    return SuperFPFastParams(
-        fast_rne=fast_rne,
-        is_signed=is_signed,
-        normal_bits=normal_bits,
-        min_bits=min_bits,
-        lo_bits=lo_bits,
-        half_bits=half_bits,
-        fast_split_c=fast_split_c,
-        fast_max_finite=fast_max_finite,
-        fast_clamp_hi=fast_clamp_hi,
-        fast_ovf_bits=fast_ovf_bits,
-    )
+_TL_SLOT_FIXEDPOINT_RU = tl.constexpr(SLOT_FIXEDPOINT_RU)
+_TL_SLOT_FIXEDPOINT_RD = tl.constexpr(SLOT_FIXEDPOINT_RD)
+_TL_SLOT_FIXEDPOINT_RZ = tl.constexpr(SLOT_FIXEDPOINT_RZ)
+_TL_SLOT_BINARYK_RNA = tl.constexpr(SLOT_BINARYK_RNA)
+_TL_SLOT_BINARYK_RU = tl.constexpr(SLOT_BINARYK_RU)
+_TL_SLOT_BINARYK_RD = tl.constexpr(SLOT_BINARYK_RD)
+_TL_SLOT_BINARYK_RZ = tl.constexpr(SLOT_BINARYK_RZ)
+_TL_SLOT_BINARYK_RO = tl.constexpr(SLOT_BINARYK_RO)
 
 
 # ---------------------------------------------------------------------------
@@ -467,7 +114,99 @@ def encode_rne_slot(slot: Any) -> tuple[tuple[int, ...], tuple[float, ...]] | No
         return None
     if slot.carrier is not None and slot.carrier != _torch_float32():
         return None
+    return encode_rne_format(slot.fmt)
+
+
+_DIR_BK_KIND = {
+    RoundMode.RNA: SLOT_BINARYK_RNA,
+    RoundMode.RU: SLOT_BINARYK_RU,
+    RoundMode.RD: SLOT_BINARYK_RD,
+    RoundMode.RZ: SLOT_BINARYK_RZ,
+    RoundMode.RO: SLOT_BINARYK_RO,
+}
+_DIR_FP_KIND = {
+    RoundMode.RU: SLOT_FIXEDPOINT_RU,
+    RoundMode.RD: SLOT_FIXEDPOINT_RD,
+    RoundMode.RZ: SLOT_FIXEDPOINT_RZ,
+}
+
+
+def encode_det_slot(slot: Any) -> tuple[tuple[int, ...], tuple[float, ...]] | None:
+    """Encode a deterministic binary32 ``Quant`` slot (RNE or directed) into flat
+    constexpr-safe tuples, or return ``None`` if unsupported."""
+    from mptorch.quant.mac import Quant
+
+    if slot is None:
+        return EMPTY_SLOT_INTS, EMPTY_SLOT_FLOATS
+    if type(slot) is not Quant or slot.inplace:
+        return None
+    if slot.carrier is not None and slot.carrier != _torch_float32():
+        return None
+    if slot.rounding == RoundMode.RNE:
+        return encode_rne_format(slot.fmt)
     fmt = slot.fmt
+    if isinstance(fmt, FixedPoint) and slot.rounding in _DIR_FP_KIND:
+        fp = make_fixedpoint_fast_params(fmt.wl, fmt.fl, fmt.is_signed, fmt.symmetric)
+        if not fp.on:
+            return None
+        return (
+            (_DIR_FP_KIND[slot.rounding], int(fmt.is_signed), 0, 0, 0, 0, 0),
+            (fp.magic, fp.lo, fp.hi, 0.0, 0.0),
+        )
+    if isinstance(fmt, BinaryK | OCPFloat) and slot.rounding in _DIR_BK_KIND:
+        if isinstance(fmt, OCPFloat):
+            p = make_binaryK_params(
+                fmt.K,
+                fmt.P,
+                bias=fmt.bias,
+                is_signed=True,
+                saturation_mode=fmt.saturation,
+                domain=fmt.domain,
+                subnormals_mode=SubnormalsMode.SUBNORMALS,
+                reserved_codes=fmt.reserved_codes,
+            )
+            preserve_neg_zero = int(fmt.preserve_neg_zero)
+        else:
+            p = make_binaryK_params(
+                fmt.K,
+                fmt.P,
+                bias=fmt.bias,
+                is_signed=fmt.is_signed,
+                saturation_mode=fmt.saturation,
+                domain=fmt.domain,
+                subnormals_mode=fmt.subnormals,
+            )
+            preserve_neg_zero = 0
+        if p.man_bits < 1 or p.man_bits > 22 or p.min_num == 0 or p.max_num == 0:
+            return None
+        if not (-126 <= p.min_exp <= 126) or not (-256 <= p.subnormal_min_exponent_store <= 255):
+            return None
+        allow_sub = 1 if p.subnormals_mode == SUB_SUBNORMALS else 0
+        packed = (
+            (p.man_bits & 0x1F)
+            | (((p.min_exp + 128) & 0x1FF) << 5)
+            | (((p.subnormal_min_exponent_store + 256) & 0x3FF) << 14)
+            | ((p.saturation_rule & 0x3) << 24)
+            | (allow_sub << 26)
+            | (preserve_neg_zero << 27)
+        )
+        return (
+            (
+                _DIR_BK_KIND[slot.rounding],
+                int(p.is_signed),
+                p.min_num,
+                p.max_num,
+                p.ovf_away_bits,
+                p.half_num,
+                packed,
+            ),
+            (0.0, 0.0, 0.0, 0.0, 0.0),
+        )
+    return None
+
+
+def encode_rne_format(fmt: Any) -> tuple[tuple[int, ...], tuple[float, ...]] | None:
+    """Encode a deterministic binary32 RNE number format directly (no ``Quant`` construction)."""
     if isinstance(fmt, BinaryK):
         if fmt.subnormals != SubnormalsMode.SUBNORMALS:
             return None
@@ -606,6 +345,32 @@ def rn_add_f32(a, b):
     """Exact non-contracting binary32 add (PTX ``add.rn.f32``)."""
     return tl.inline_asm_elementwise(
         "add.rn.f32 $0, $1, $2;",
+        "=f,f,f",
+        [a, b],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def rp_add_f32(a, b):
+    """Exact directed round-up binary32 add (PTX ``add.rp.f32``)."""
+    return tl.inline_asm_elementwise(
+        "add.rp.f32 $0, $1, $2;",
+        "=f,f,f",
+        [a, b],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def rm_add_f32(a, b):
+    """Exact directed round-down binary32 add (PTX ``add.rm.f32``)."""
+    return tl.inline_asm_elementwise(
+        "add.rm.f32 $0, $1, $2;",
         "=f,f,f",
         [a, b],
         dtype=tl.float32,
@@ -841,6 +606,197 @@ def cast_fixedpoint_rne_fast(
     return tl.where(x == x, q, x)
 
 
+@triton.jit
+def cast_fixedpoint_directed_fast(
+    x,
+    KIND: tl.constexpr,
+    MAGIC: tl.constexpr,
+    LO: tl.constexpr,
+    HI: tl.constexpr,
+):
+    """Exact Triton port of ``cast_fixedpoint_{up,down,zero}_fast``."""
+    magic = tl.full(x.shape, MAGIC, tl.float32)
+    clamped = tl.where(x > HI, HI, tl.where(x < LO, LO, x))
+    if KIND == _TL_SLOT_FIXEDPOINT_RU:
+        added = rp_add_f32(clamped, magic)
+    elif KIND == _TL_SLOT_FIXEDPOINT_RD:
+        added = rm_add_f32(clamped, magic)
+    else:
+        added = tl.where(clamped >= 0.0, rm_add_f32(clamped, magic), rp_add_f32(clamped, magic))
+    q = rn_sub_f32(added, magic)
+    q_bits = q.to(tl.uint32, bitcast=True)
+    q = tl.where(q_bits == _u32(0x80000000), 0.0, q)
+    return tl.where(x == x, q, x)
+
+
+@triton.jit
+def cast_binaryK_directed(
+    x,
+    KIND: tl.constexpr,
+    IS_SIGNED: tl.constexpr,
+    MIN_NUM: tl.constexpr,
+    MAX_NUM: tl.constexpr,
+    OVF_AWAY_BITS: tl.constexpr,
+    HALF_NUM: tl.constexpr,
+    PACKED: tl.constexpr,
+):
+    """Exact Triton port of BinaryK/OCPFloat directed casts (RNA, RU, RD, RZ, RO)."""
+    MAN_BITS: tl.constexpr = PACKED & 0x1F
+    MIN_EXP: tl.constexpr = ((PACKED >> 5) & 0x1FF) - 128
+    SUB_MIN_EXP_STORE: tl.constexpr = ((PACKED >> 14) & 0x3FF) - 256
+    SAT_RULE: tl.constexpr = (PACKED >> 24) & 0x3
+    ALLOW_SUB: tl.constexpr = ((PACKED >> 26) & 1) != 0
+    PRESERVE_NEG0: tl.constexpr = ((PACKED >> 27) & 1) != 0
+    ROUND_SHIFT: tl.constexpr = 23 - MAN_BITS
+    ROUND_MASK: tl.constexpr = (1 << ROUND_SHIFT) - 1
+    KEEP_MASK: tl.constexpr = (~ROUND_MASK) & 0x7FFFFFFF
+    ROUND_TIE: tl.constexpr = 1 << (ROUND_SHIFT - 1)
+    LSB_BIT: tl.constexpr = ROUND_MASK + 1
+
+    w = x.to(tl.uint32, bitcast=True)
+    ax = w & _u32(0x7FFFFFFF)
+    sign = w & _u32(0x80000000)
+    is_neg = sign != _u32(0)
+    is_nonfinite = ax >= _u32(0x7F800000)
+    is_nan = ax > _u32(0x7F800000)
+    is_zero = ax == _u32(0)
+
+    if SAT_RULE == _TL_SAT_FINITE:
+        inf_mag = _u32(MAX_NUM)
+    elif SAT_RULE == _TL_SAT_NONE_FINITE:
+        inf_mag = _u32(0x7FC00000)
+    else:
+        inf_mag = _u32(0x7F800000)
+    nonfin_bits = tl.where(is_nan, w, sign | inf_mag)
+
+    target_exp = (ax >> _u32(23)).to(tl.int32) - 127
+    is_sub = (target_exp < MIN_EXP) & ALLOW_SUB
+    exp_diff = (MAN_BITS - MIN_EXP) + target_exp
+    ed_clamped = tl.maximum(0, tl.minimum(23, exp_diff))
+    sh_sub = (23 - ed_clamped).to(tl.uint32)
+    mask_sub = (_u32(1) << sh_sub) - _u32(1)
+    keep_sub = (~mask_sub) & _u32(0x7FFFFFFF)
+    SUB_FLOOR: tl.constexpr = (
+        (SUB_MIN_EXP_STORE << 23)
+        if SUB_MIN_EXP_STORE > 0
+        else (1 << max(23 + SUB_MIN_EXP_STORE - 1, 0))
+    )
+
+    if KIND == _TL_SLOT_BINARYK_RNA:
+        q_nrm = (ax + _u32(ROUND_TIE)) & _u32(KEEP_MASK)
+        q_nrm = tl.where(
+            is_zero,
+            _u32(0),
+            tl.where(
+                q_nrm > _u32(MAX_NUM),
+                _u32(OVF_AWAY_BITS),
+                tl.where(
+                    q_nrm < _u32(MIN_NUM),
+                    tl.where(ax >= _u32(HALF_NUM), _u32(MIN_NUM), _u32(0)),
+                    q_nrm,
+                ),
+            ),
+        )
+        if ALLOW_SUB:
+            tie_sub = (mask_sub + _u32(1)) >> _u32(1)
+            q_sub_raw = tl.where(exp_diff >= 23, ax, (ax + tie_sub) & keep_sub)
+            q_sub = tl.where(
+                exp_diff >= -1,
+                tl.where(
+                    (q_sub_raw >> _u32(23)).to(tl.int32) < SUB_MIN_EXP_STORE,
+                    _u32(SUB_FLOOR),
+                    q_sub_raw,
+                ),
+                _u32(0),
+            )
+            mag = tl.where(is_sub, q_sub, q_nrm)
+        else:
+            mag = q_nrm
+    elif KIND == _TL_SLOT_BINARYK_RO:
+        sticky_n = tl.where((ax & _u32(ROUND_MASK)) != _u32(0), _u32(LSB_BIT), _u32(0))
+        q_nrm = (ax & _u32(KEEP_MASK)) | sticky_n
+        q_nrm = tl.where(
+            is_zero,
+            _u32(0),
+            tl.where(
+                q_nrm > _u32(MAX_NUM),
+                _u32(OVF_AWAY_BITS),
+                tl.where(q_nrm < _u32(MIN_NUM), _u32(MIN_NUM), q_nrm),
+            ),
+        )
+        if ALLOW_SUB:
+            lsb_sub = mask_sub + _u32(1)
+            sticky_s = tl.where((ax & mask_sub) != _u32(0), lsb_sub, _u32(0))
+            q_sub_pos = tl.where(exp_diff >= 23, ax, (ax & keep_sub) | sticky_s)
+            q_sub_raw = tl.where(exp_diff > 0, q_sub_pos, ax & _u32(0x7F800000))
+            q_sub = tl.where(
+                is_zero,
+                _u32(0),
+                tl.where(
+                    (q_sub_raw >> _u32(23)).to(tl.int32) < SUB_MIN_EXP_STORE,
+                    _u32(SUB_FLOOR),
+                    q_sub_raw,
+                ),
+            )
+            mag = tl.where(is_sub, q_sub, q_nrm)
+        else:
+            mag = q_nrm
+    else:
+        q_nrm_up = (ax + _u32(ROUND_MASK)) & _u32(KEEP_MASK)
+        q_nrm_up = tl.where(
+            is_zero,
+            _u32(0),
+            tl.where(
+                q_nrm_up < _u32(MIN_NUM),
+                _u32(MIN_NUM),
+                tl.where(q_nrm_up > _u32(MAX_NUM), _u32(OVF_AWAY_BITS), q_nrm_up),
+            ),
+        )
+        q_nrm_dn = ax & _u32(KEEP_MASK)
+        q_nrm_dn = tl.where(
+            q_nrm_dn < _u32(MIN_NUM),
+            _u32(0),
+            tl.where(q_nrm_dn > _u32(MAX_NUM), _u32(MAX_NUM), q_nrm_dn),
+        )
+        if ALLOW_SUB:
+            q_sub_up_raw = tl.where(exp_diff >= 23, ax, (ax + mask_sub) & keep_sub)
+            q_sub_up = tl.where(
+                is_zero,
+                _u32(0),
+                tl.where(
+                    (q_sub_up_raw >> _u32(23)).to(tl.int32) < SUB_MIN_EXP_STORE,
+                    _u32(SUB_FLOOR),
+                    q_sub_up_raw,
+                ),
+            )
+            q_sub_dn_raw = tl.where(
+                exp_diff < 0, _u32(0), tl.where(exp_diff >= 23, ax, ax & keep_sub)
+            )
+            q_sub_dn = tl.where(
+                (q_sub_dn_raw >> _u32(23)).to(tl.int32) < SUB_MIN_EXP_STORE, _u32(0), q_sub_dn_raw
+            )
+            mag_up = tl.where(is_sub, q_sub_up, q_nrm_up)
+            mag_dn = tl.where(is_sub, q_sub_dn, q_nrm_dn)
+        else:
+            mag_up = q_nrm_up
+            mag_dn = q_nrm_dn
+        if KIND == _TL_SLOT_BINARYK_RZ:
+            mag = mag_dn
+        elif KIND == _TL_SLOT_BINARYK_RU:
+            mag = tl.where(is_neg, mag_dn, mag_up)
+        else:
+            mag = tl.where(is_neg, mag_up, mag_dn)
+
+    if PRESERVE_NEG0:
+        signed_bits = sign | mag
+    else:
+        signed_bits = tl.where(mag == _u32(0), _u32(0), sign | mag)
+    res_bits = tl.where(is_nonfinite, nonfin_bits, signed_bits)
+    if not IS_SIGNED:
+        res_bits = tl.where(is_neg & (~is_nan), _u32(0), res_bits)
+    return res_bits.to(tl.float32, bitcast=True)
+
+
 # ---------------------------------------------------------------------------
 # SuperFP RNE fast cast
 # ---------------------------------------------------------------------------
@@ -948,6 +904,29 @@ def apply_rne_slot(
             FAST_MAX_FINITE=F1,
             FAST_CLAMP_HI=F2,
             FAST_OVF_BITS=I4,
+        )
+    if (
+        KIND == _TL_SLOT_FIXEDPOINT_RU
+        or KIND == _TL_SLOT_FIXEDPOINT_RD
+        or KIND == _TL_SLOT_FIXEDPOINT_RZ
+    ):
+        return cast_fixedpoint_directed_fast(x, KIND=KIND, MAGIC=F0, LO=F1, HI=F2)
+    if (
+        KIND == _TL_SLOT_BINARYK_RNA
+        or KIND == _TL_SLOT_BINARYK_RU
+        or KIND == _TL_SLOT_BINARYK_RD
+        or KIND == _TL_SLOT_BINARYK_RZ
+        or KIND == _TL_SLOT_BINARYK_RO
+    ):
+        return cast_binaryK_directed(
+            x,
+            KIND=KIND,
+            IS_SIGNED=IS_SIGNED != 0,
+            MIN_NUM=I0,
+            MAX_NUM=I1,
+            OVF_AWAY_BITS=I2,
+            HALF_NUM=I3,
+            PACKED=I4,
         )
     return x
 

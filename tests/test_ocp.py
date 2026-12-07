@@ -74,9 +74,11 @@ def test_ocp_presets_and_properties() -> None:
     assert OFP8_E5M2.saturation is SaturationMode.SAT_NONE
     assert OFP8_E5M2.domain is Domain.EXTENDED
 
-    assert OCP_E2M3.K == 6 and OCP_E2M3.max_finite == 7.5 and not OCP_E2M3.preserve_neg_zero
-    assert OCP_E3M2.K == 6 and OCP_E3M2.max_finite == 28.0 and not OCP_E3M2.preserve_neg_zero
-    assert OCP_E2M1.K == 4 and OCP_E2M1.max_finite == 6.0 and not OCP_E2M1.preserve_neg_zero
+    assert OCP_E2M3.K == 6 and OCP_E2M3.max_finite == 7.5 and OCP_E2M3.preserve_neg_zero
+    assert OCP_E3M2.K == 6 and OCP_E3M2.max_finite == 28.0 and OCP_E3M2.preserve_neg_zero
+    assert OCP_E2M1.K == 4 and OCP_E2M1.max_finite == 6.0 and OCP_E2M1.preserve_neg_zero
+    assert E8M0.max_finite == 2.0**127
+    assert E8M0.saturation is SaturationMode.SAT_FINITE and E8M0.domain is Domain.FINITE
 
     with pytest.raises(ValueError):
         OCPFloat(3, 0, 7)
@@ -192,16 +194,23 @@ def test_ofp8_e5m2_boundaries(device: str) -> None:
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("fmt", [OCP_E2M3, OCP_E3M2, OCP_E2M1])
-def test_mx_fp6_fp4_unsigned_zero_and_clamp(device: str, fmt: OCPFloat) -> None:
+def test_mx_fp6_fp4_signed_zero_and_clamp(device: str, fmt: OCPFloat) -> None:
     x = torch.tensor(
         [-0.0, -1e-20, 1e-20, fmt.max_finite, 1e6, -1e6, math.inf, -math.inf], device=device
     )
     q = Quant(fmt)(x).cpu()
-    assert not torch.signbit(q[0]).item() and q[0].item() == 0.0
-    assert not torch.signbit(q[1]).item() and q[1].item() == 0.0
+    assert torch.signbit(q[0]).item() and q[0].item() == 0.0
+    assert torch.signbit(q[1]).item() and q[1].item() == 0.0
+    assert not torch.signbit(q[2]).item() and q[2].item() == 0.0
     assert q[3].item() == fmt.max_finite
     assert q[4].item() == fmt.max_finite and q[5].item() == -fmt.max_finite
     assert q[6].item() == fmt.max_finite and q[7].item() == -fmt.max_finite
+
+    # Explicit preserve_neg_zero=False clears -0.0 to +0.0
+    unsigned_z = dataclasses.replace(fmt, preserve_neg_zero=False)
+    qu = Quant(unsigned_z)(x).cpu()
+    assert not torch.signbit(qu[0]).item() and qu[0].item() == 0.0
+    assert not torch.signbit(qu[1]).item() and qu[1].item() == 0.0
 
 
 @pytest.mark.parametrize("device", DEVICES)

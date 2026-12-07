@@ -416,7 +416,7 @@ namespace
   inline bool can_use_cuda_1pass(int64_t cols, int64_t block_size, bool is_double)
   {
     if (block_size == 0)
-      return cols >= 1 && cols <= (is_double ? 2048 : 4096);
+      return cols >= 1 && cols <= (is_double ? 16384 : 65536);
     return block_size >= 1 && block_size <= 256;
   }
 } // namespace

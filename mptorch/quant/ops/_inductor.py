@@ -67,6 +67,18 @@ def _rn_add_f32(ops: Any, a: Any, b: Any) -> Any:
     )
 
 
+def _rp_add_f32(ops: Any, a: Any, b: Any) -> Any:
+    return ops.inline_asm_elementwise(
+        a, b, asm="add.rp.f32 $0, $1, $2;", constraints="=f,f,f", dtype=torch.float32
+    )
+
+
+def _rm_add_f32(ops: Any, a: Any, b: Any) -> Any:
+    return ops.inline_asm_elementwise(
+        a, b, asm="add.rm.f32 $0, $1, $2;", constraints="=f,f,f", dtype=torch.float32
+    )
+
+
 def _emit_binaryK_rne_fast(
     ops: Any,
     x: Any,
@@ -94,13 +106,19 @@ def _emit_binaryK_rne_fast(
     cx = ops.minimum(ax, ops.constant(p.fast_clamp_hi, torch.float32))
     t = _rn_mul_f32(ops, cx, ops.constant(p.fast_split_c, torch.float32))
     hi_normal = _rn_sub_f32(ops, t, _rn_sub_f32(ops, t, cx))
-
-    magic = ops.constant(p.fast_magic, torch.float32)
-    hi_sub = _rn_sub_f32(ops, _rn_add_f32(ops, cx, magic), magic)
+    hi_normal_bits = ops.to_dtype_bitcast(hi_normal, torch.int32, torch.float32)
 
     is_sub = ops.lt(ax_bits, c_min_num)
-    mag = ops.where(is_sub, hi_sub, hi_normal)
-    mag_bits = ops.to_dtype_bitcast(mag, torch.int32, torch.float32)
+    if p.subnormals_mode == 0:  # SUBNORMALS
+        magic = ops.constant(p.fast_magic, torch.float32)
+        hi_sub = _rn_sub_f32(ops, _rn_add_f32(ops, cx, magic), magic)
+        hi_sub_bits = ops.to_dtype_bitcast(hi_sub, torch.int32, torch.float32)
+        mag_bits = ops.where(is_sub, hi_sub_bits, hi_normal_bits)
+    else:
+        c_half_num = ops.constant(p.half_num, torch.int32)
+        uflow_bits = ops.where(ops.gt(ax_bits, c_half_num), c_min_num, c_zero)
+        mag_bits = ops.where(is_sub, uflow_bits, hi_normal_bits)
+
     is_ovf = ops.gt(mag_bits, c_max_num)
     out_mag = ops.where(is_ovf, c_ovf, mag_bits)
 
@@ -121,11 +139,299 @@ def _emit_binaryK_rne_fast(
     return res
 
 
-def _emit_fixedpoint_rne_fast(
+def _emit_binaryK_directed(
+    ops: Any,
+    x: Any,
+    orig_dtype: torch.dtype,
+    p: Any,
+    round_mode: int,
+    preserve_neg_zero: bool,
+) -> Any:
+    """Bit-exact Inductor IR lowering for BinaryK / OCPFloat directed modes
+    (RNA, RU, RD, RZ, RO) in binary32."""
+    if orig_dtype is not torch.float32:
+        x = ops.to_dtype(x, torch.float32)
+
+    c_zero = ops.constant(0, torch.int32)
+    c_one = ops.constant(1, torch.int32)
+    c_abs_mask = ops.constant(0x7FFFFFFF, torch.int32)
+    c_sign_mask = ops.constant(-0x80000000, torch.int32)
+    c_inf = ops.constant(0x7F800000, torch.int32)
+    c_man_mask = ops.constant(0x007FFFFF, torch.int32)
+    c_23 = ops.constant(23, torch.int32)
+    c_min_num = ops.constant(p.min_num, torch.int32)
+    c_half_num = ops.constant(p.half_num, torch.int32)
+    c_max_num = ops.constant(p.max_num, torch.int32)
+    c_ovf_away = ops.constant(p.ovf_away_bits, torch.int32)
+    c_round_mask = ops.constant(p.round_mask, torch.int32)
+    c_keep_mask = ops.constant((~p.round_mask) & 0x7FFFFFFF, torch.int32)
+    c_round_tie = ops.constant(p.round_tie, torch.int32)
+    c_lsb = ops.constant(p.round_mask + 1, torch.int32)
+
+    x_bits = ops.to_dtype_bitcast(x, torch.int32, torch.float32)
+    ax = ops.bitwise_and(x_bits, c_abs_mask)
+    sign_bits = ops.bitwise_and(x_bits, c_sign_mask)
+    is_neg = ops.lt(x_bits, c_zero)
+    is_nonfinite = ops.ge(ax, c_inf)
+    is_nan = ops.gt(ax, c_inf)
+    is_zero_in = ops.eq(ax, c_zero)
+
+    # Non-finite (Inf saturation; NaN passes through unchanged)
+    if p.saturation_rule == 0:  # SAT_FINITE
+        inf_mag = c_max_num
+    elif p.saturation_rule == 3:  # SAT_NONE_FINITE
+        inf_mag = ops.constant(0x7FC00000, torch.int32)
+    else:
+        inf_mag = c_inf
+    nonfin_bits = ops.where(is_nan, x_bits, ops.bitwise_or(sign_bits, inf_mag))
+
+    allow_sub = p.subnormals_mode == 0
+    target_exp = ops.sub(ops.rshift(ax, c_23), ops.constant(127, torch.int32))
+    is_sub = ops.lt(target_exp, ops.constant(p.min_exp, torch.int32)) if allow_sub else None
+
+    # Precompute subnormal shift parameters (all in [0, 23], non-negative int32)
+    if allow_sub:
+        exp_diff = ops.sub(ops.constant(p.man_bits - p.min_exp, torch.int32), ops.neg(target_exp))
+        ed_clamped = ops.maximum(c_zero, ops.minimum(c_23, exp_diff))
+        sh_sub = ops.sub(c_23, ed_clamped)
+        mask_sub = ops.sub(ops.lshift(c_one, sh_sub), c_one)
+        keep_sub = ops.bitwise_and(ops.bitwise_not(mask_sub), c_abs_mask)
+        sub_min_exp_store = p.subnormal_min_exponent_store
+        if sub_min_exp_store > 0:
+            sub_floor_word = ops.constant(sub_min_exp_store << 23, torch.int32)
+        else:
+            sub_floor_word = ops.constant(1 << max(23 + sub_min_exp_store - 1, 0), torch.int32)
+        c_sub_min_store = ops.constant(sub_min_exp_store, torch.int32)
+
+    if round_mode == RoundMode.RNA.value:
+        # Normal arm: add tie, clear mask
+        q_nrm = ax if p.round_bypass else ops.bitwise_and(ops.add(ax, c_round_tie), c_keep_mask)
+        q_nrm = ops.where(
+            is_zero_in,
+            c_zero,
+            ops.where(
+                ops.gt(q_nrm, c_max_num),
+                c_ovf_away,
+                ops.where(
+                    ops.lt(q_nrm, c_min_num),
+                    ops.where(ops.ge(ax, c_half_num), c_min_num, c_zero),
+                    q_nrm,
+                ),
+            ),
+        )
+        if allow_sub:
+            assert is_sub is not None
+            tie_sub = ops.rshift(ops.add(mask_sub, c_one), c_one)
+            q_sub_raw = ops.where(
+                ops.ge(exp_diff, c_23),
+                ax,
+                ops.bitwise_and(ops.add(ax, tie_sub), keep_sub),
+            )
+            # exp_diff == -1 rounds up to min subnormal (tie goes away)
+            not_uflow = ops.ge(exp_diff, ops.constant(-1, torch.int32))
+            q_sub = ops.where(
+                not_uflow,
+                ops.where(
+                    ops.lt(ops.rshift(q_sub_raw, c_23), c_sub_min_store),
+                    sub_floor_word,
+                    q_sub_raw,
+                ),
+                c_zero,
+            )
+            mag_bits = ops.where(is_sub, q_sub, q_nrm)
+        else:
+            mag_bits = q_nrm
+    elif round_mode == RoundMode.RO.value:
+        # Normal arm: truncate + OR sticky into kept LSB
+        if p.round_bypass:
+            q_nrm = ax
+        else:
+            sticky_n = ops.where(ops.ne(ops.bitwise_and(ax, c_round_mask), c_zero), c_lsb, c_zero)
+            q_nrm = ops.bitwise_or(ops.bitwise_and(ax, c_keep_mask), sticky_n)
+        q_nrm = ops.where(
+            is_zero_in,
+            c_zero,
+            ops.where(
+                ops.gt(q_nrm, c_max_num),
+                c_ovf_away,
+                ops.where(ops.lt(q_nrm, c_min_num), c_min_num, q_nrm),
+            ),
+        )
+        if allow_sub:
+            assert is_sub is not None
+            lsb_sub = ops.add(mask_sub, c_one)
+            sticky_sub = ops.where(ops.ne(ops.bitwise_and(ax, mask_sub), c_zero), lsb_sub, c_zero)
+            q_sub_pos = ops.where(
+                ops.ge(exp_diff, c_23),
+                ax,
+                ops.bitwise_or(ops.bitwise_and(ax, keep_sub), sticky_sub),
+            )
+            q_sub_raw = ops.where(
+                ops.gt(exp_diff, c_zero),
+                q_sub_pos,
+                ops.bitwise_and(ax, ops.bitwise_and(ops.bitwise_not(c_man_mask), c_abs_mask)),
+            )
+            q_sub = ops.where(
+                is_zero_in,
+                c_zero,
+                ops.where(
+                    ops.lt(ops.rshift(q_sub_raw, c_23), c_sub_min_store),
+                    sub_floor_word,
+                    q_sub_raw,
+                ),
+            )
+            mag_bits = ops.where(is_sub, q_sub, q_nrm)
+        else:
+            mag_bits = q_nrm
+    else:
+        # RU, RD, RZ: combine magnitude-away and magnitude-toward-zero
+        # Away arm
+        q_nrm_up = ax if p.round_bypass else ops.bitwise_and(ops.add(ax, c_round_mask), c_keep_mask)
+        q_nrm_up = ops.where(
+            is_zero_in,
+            c_zero,
+            ops.where(
+                ops.lt(q_nrm_up, c_min_num),
+                c_min_num,
+                ops.where(ops.gt(q_nrm_up, c_max_num), c_ovf_away, q_nrm_up),
+            ),
+        )
+        # Toward-zero arm
+        q_nrm_dn = ax if p.round_bypass else ops.bitwise_and(ax, c_keep_mask)
+        q_nrm_dn = ops.where(
+            ops.lt(q_nrm_dn, c_min_num),
+            c_zero,
+            ops.where(ops.gt(q_nrm_dn, c_max_num), c_max_num, q_nrm_dn),
+        )
+        if allow_sub:
+            assert is_sub is not None
+            q_sub_up_raw = ops.where(
+                ops.ge(exp_diff, c_23),
+                ax,
+                ops.bitwise_and(ops.add(ax, mask_sub), keep_sub),
+            )
+            q_sub_up = ops.where(
+                is_zero_in,
+                c_zero,
+                ops.where(
+                    ops.lt(ops.rshift(q_sub_up_raw, c_23), c_sub_min_store),
+                    sub_floor_word,
+                    q_sub_up_raw,
+                ),
+            )
+            q_sub_dn_raw = ops.where(
+                ops.lt(exp_diff, c_zero),
+                c_zero,
+                ops.where(ops.ge(exp_diff, c_23), ax, ops.bitwise_and(ax, keep_sub)),
+            )
+            q_sub_dn = ops.where(
+                ops.lt(ops.rshift(q_sub_dn_raw, c_23), c_sub_min_store),
+                c_zero,
+                q_sub_dn_raw,
+            )
+            mag_up = ops.where(is_sub, q_sub_up, q_nrm_up)
+            mag_dn = ops.where(is_sub, q_sub_dn, q_nrm_dn)
+        else:
+            mag_up = q_nrm_up
+            mag_dn = q_nrm_dn
+
+        if round_mode == RoundMode.RZ.value:
+            mag_bits = mag_dn
+        elif round_mode == RoundMode.RU.value:
+            mag_bits = ops.where(is_neg, mag_dn, mag_up)
+        else:  # RoundMode.RD
+            mag_bits = ops.where(is_neg, mag_up, mag_dn)
+
+    if preserve_neg_zero:
+        signed_bits = ops.bitwise_or(sign_bits, mag_bits)
+    else:
+        signed_bits = ops.where(
+            ops.eq(mag_bits, c_zero), c_zero, ops.bitwise_or(sign_bits, mag_bits)
+        )
+
+    res_bits = ops.where(is_nonfinite, nonfin_bits, signed_bits)
+    if not p.is_signed:
+        res_bits = ops.where(ops.and_(is_neg, ops.le(ax, c_inf)), c_zero, res_bits)
+    res = ops.to_dtype_bitcast(res_bits, torch.float32, torch.int32)
+    if orig_dtype is not torch.float32:
+        res = ops.to_dtype(res, orig_dtype)
+    return res
+
+
+def _emit_superfp_rne_fast(
+    ops: Any,
+    x: Any,
+    orig_dtype: torch.dtype,
+    sp: Any,
+) -> Any:
+    if orig_dtype is not torch.float32:
+        x = ops.to_dtype(x, torch.float32)
+
+    c_zero = ops.constant(0, torch.int32)
+    c_one = ops.constant(1, torch.int32)
+    c_23 = ops.constant(23, torch.int32)
+    c_abs_mask = ops.constant(0x7FFFFFFF, torch.int32)
+    c_sign_mask = ops.constant(-0x80000000, torch.int32)
+    c_inf = ops.constant(0x7F800000, torch.int32)
+    c_exp_mask = ops.constant(0x7F800000, torch.int32)
+    c_lo = ops.constant(sp.lo_bits, torch.int32)
+    c_normal = ops.constant(sp.normal_bits, torch.int32)
+    c_min = ops.constant(sp.min_bits, torch.int32)
+    c_half = ops.constant(sp.half_bits, torch.int32)
+    c_ovf = ops.constant(sp.fast_ovf_bits, torch.int32)
+
+    x_bits = ops.to_dtype_bitcast(x, torch.int32, torch.float32)
+    ab = ops.bitwise_and(x_bits, c_abs_mask)
+    sign_bits = ops.bitwise_and(x_bits, c_sign_mask)
+
+    # Supernormal region: nearest power of two, ties to even exponent.
+    # ab < normal_bits <= 0x7F000000 so positive int32 arithmetic cannot overflow bit 31.
+    even_field = ops.bitwise_xor(ops.bitwise_and(ops.rshift(ab, c_23), c_one), c_one)
+    q_sup_mag = ops.bitwise_and(
+        ops.add(ops.add(ab, ops.constant(0x003FFFFF, torch.int32)), even_field),
+        c_exp_mask,
+    )
+    q_sup = ops.bitwise_or(q_sup_mag, sign_bits)
+
+    # Normal region (including inf): Veltkamp split + saturate
+    ax = ops.to_dtype_bitcast(ab, torch.float32, torch.int32)
+    xc = ops.minimum(ax, ops.constant(sp.fast_clamp_hi, torch.float32))
+    t = _rn_mul_f32(ops, xc, ops.constant(sp.fast_split_c, torch.float32))
+    nrm = _rn_sub_f32(ops, t, _rn_sub_f32(ops, t, xc))
+    nrm_bits = ops.to_dtype_bitcast(nrm, torch.int32, torch.float32)
+    max_bits = ops.constant(
+        int(torch.tensor(sp.fast_max_finite, dtype=torch.float32).view(torch.int32).item()),
+        torch.int32,
+    )
+    q_nrm = ops.bitwise_or(ops.where(ops.gt(nrm_bits, max_bits), c_ovf, nrm_bits), sign_bits)
+
+    # Rare region: NaN passes through, below half flushes to +0.0, else floor
+    q_rare = ops.where(
+        ops.gt(ab, c_inf),
+        x_bits,
+        ops.where(ops.gt(ab, c_half), ops.bitwise_or(c_min, sign_bits), c_zero),
+    )
+
+    in_sup = ops.and_(ops.ge(ab, c_lo), ops.lt(ab, c_normal))
+    in_nrm = ops.and_(ops.ge(ab, c_normal), ops.le(ab, c_inf))
+    res_bits = ops.where(in_sup, q_sup, ops.where(in_nrm, q_nrm, q_rare))
+
+    if not sp.is_signed:
+        is_neg_nonnan = ops.and_(ops.lt(x_bits, c_zero), ops.le(ab, c_inf))
+        res_bits = ops.where(is_neg_nonnan, c_zero, res_bits)
+
+    res = ops.to_dtype_bitcast(res_bits, torch.float32, torch.int32)
+    if orig_dtype is not torch.float32:
+        res = ops.to_dtype(res, orig_dtype)
+    return res
+
+
+def _emit_fixedpoint_fast(
     ops: Any,
     x: Any,
     orig_dtype: torch.dtype,
     fp: Any,
+    round_mode: int,
 ) -> Any:
     if orig_dtype is not torch.float32:
         x = ops.to_dtype(x, torch.float32)
@@ -139,12 +445,25 @@ def _emit_fixedpoint_rne_fast(
     ax_bits = ops.bitwise_and(x_bits, c_abs_mask)
     is_nan = ops.gt(ax_bits, c_inf)
 
+    magic = ops.constant(fp.magic, torch.float32)
     clamped = ops.minimum(
         ops.maximum(x, ops.constant(fp.lo, torch.float32)),
         ops.constant(fp.hi, torch.float32),
     )
-    magic = ops.constant(fp.magic, torch.float32)
-    rounded = _rn_sub_f32(ops, _rn_add_f32(ops, clamped, magic), magic)
+    if round_mode == RoundMode.RNE.value:
+        rounded = _rn_sub_f32(ops, _rn_add_f32(ops, clamped, magic), magic)
+    else:
+        if round_mode == RoundMode.RU.value:
+            added = _rp_add_f32(ops, clamped, magic)
+        elif round_mode == RoundMode.RD.value:
+            added = _rm_add_f32(ops, clamped, magic)
+        else:  # RoundMode.RZ
+            added = ops.where(
+                ops.ge(clamped, ops.constant(0.0, torch.float32)),
+                _rm_add_f32(ops, clamped, magic),
+                _rp_add_f32(ops, clamped, magic),
+            )
+        rounded = _rn_sub_f32(ops, added, magic)
 
     r_bits = ops.to_dtype_bitcast(rounded, torch.int32, torch.float32)
     is_neg_zero = ops.eq(r_bits, c_neg_zero)
@@ -157,7 +476,7 @@ def _emit_fixedpoint_rne_fast(
 
 
 def register_inductor_lowerings() -> None:
-    """Register TorchInductor lowerings for deterministic RNE elementwise quantizers."""
+    """Register TorchInductor lowerings for deterministic binary32 quantizers."""
     global _REGISTERED
     if _REGISTERED:
         return
@@ -166,7 +485,25 @@ def register_inductor_lowerings() -> None:
     from torch._inductor import ir, lowering
     from torch._inductor.virtualized import ops
 
-    from mptorch.quant._triton.casts import make_binaryK_params, make_fixedpoint_fast_params
+    from ._params import (
+        make_binaryK_params,
+        make_fixedpoint_fast_params,
+        make_superfp_fast_params,
+    )
+
+    _BINARYK_DIRECTED = (
+        RoundMode.RNA.value,
+        RoundMode.RU.value,
+        RoundMode.RD.value,
+        RoundMode.RZ.value,
+        RoundMode.RO.value,
+    )
+    _FP_FAST_MODES = (
+        RoundMode.RNE.value,
+        RoundMode.RU.value,
+        RoundMode.RD.value,
+        RoundMode.RZ.value,
+    )
 
     def _build_binaryK(
         a: Any,
@@ -182,9 +519,8 @@ def register_inductor_lowerings() -> None:
     ) -> Any:
         if not _lowering_enabled(a):
             return None
-        if round_mode != RoundMode.RNE.value or subnormals_mode != SubnormalsMode.SUBNORMALS.value:
-            return None
         sat, dom = _decode_sat_code(saturation_mode)
+        sub_enum = SubnormalsMode(subnormals_mode)
         p = make_binaryK_params(
             K,
             P,
@@ -192,16 +528,74 @@ def register_inductor_lowerings() -> None:
             is_signed=is_signed,
             saturation_mode=sat,
             domain=dom,
-            subnormals_mode=SubnormalsMode.SUBNORMALS,
+            subnormals_mode=sub_enum,
             reserved_codes=reserved_codes,
         )
-        if not p.fast_rne:
+        orig_dtype = a.get_dtype()
+        loader = a.make_loader()
+        if round_mode == RoundMode.RNE.value:
+            if not p.fast_rne:
+                return None
+            if sub_enum != SubnormalsMode.SUBNORMALS and p.min_num == 0:
+                return None
+
+            def inner_rne(idx: Any) -> Any:
+                return _emit_binaryK_rne_fast(ops, loader(idx), orig_dtype, p, preserve_neg_zero)
+
+            return ir.Pointwise.create(
+                device=a.get_device(),
+                dtype=orig_dtype,
+                inner_fn=inner_rne,
+                ranges=a.get_size(),
+            )
+        if round_mode in _BINARYK_DIRECTED:
+            if p.man_bits < 1 or p.man_bits > 22 or p.min_num == 0 or p.max_num == 0:
+                return None
+
+            def inner_dir(idx: Any) -> Any:
+                return _emit_binaryK_directed(
+                    ops, loader(idx), orig_dtype, p, round_mode, preserve_neg_zero
+                )
+
+            return ir.Pointwise.create(
+                device=a.get_device(),
+                dtype=orig_dtype,
+                inner_fn=inner_dir,
+                ranges=a.get_size(),
+            )
+        return None
+
+    def _build_superfp(
+        a: Any,
+        man_bits: int,
+        exp_bits: int,
+        normal_binades: int,
+        bias: int,
+        is_signed: bool,
+        round_mode: int,
+        saturation_mode: int,
+    ) -> Any:
+        if not _lowering_enabled(a):
+            return None
+        if round_mode != RoundMode.RNE.value:
+            return None
+        sat, dom = _decode_sat_code(saturation_mode)
+        sp = make_superfp_fast_params(
+            man_bits,
+            exp_bits,
+            normal_binades,
+            bias,
+            is_signed=is_signed,
+            saturation_mode=sat,
+            domain=dom,
+        )
+        if not sp.fast_rne:
             return None
         orig_dtype = a.get_dtype()
         loader = a.make_loader()
 
         def inner_fn(idx: Any) -> Any:
-            return _emit_binaryK_rne_fast(ops, loader(idx), orig_dtype, p, preserve_neg_zero)
+            return _emit_superfp_rne_fast(ops, loader(idx), orig_dtype, sp)
 
         return ir.Pointwise.create(
             device=a.get_device(),
@@ -220,7 +614,7 @@ def register_inductor_lowerings() -> None:
     ) -> Any:
         if not _lowering_enabled(a):
             return None
-        if round_mode != RoundMode.RNE.value:
+        if round_mode not in _FP_FAST_MODES:
             return None
         fp = make_fixedpoint_fast_params(wl, fl, is_signed, symmetric)
         if not fp.on:
@@ -229,7 +623,7 @@ def register_inductor_lowerings() -> None:
         loader = a.make_loader()
 
         def inner_fn(idx: Any) -> Any:
-            return _emit_fixedpoint_rne_fast(ops, loader(idx), orig_dtype, fp)
+            return _emit_fixedpoint_fast(ops, loader(idx), orig_dtype, fp, round_mode)
 
         return ir.Pointwise.create(
             device=a.get_device(),
@@ -247,6 +641,7 @@ def register_inductor_lowerings() -> None:
         torch.ops.mptorch.binaryK_quant_.default,
         torch.ops.mptorch.ocp_quant_.default,
         torch.ops.mptorch.fixedpoint_quant_.default,
+        torch.ops.mptorch.superfp_quant_.default,
     ):
         lowering.add_layout_constraint(_op, _inplace_layout_constraint)
 
@@ -405,6 +800,65 @@ def register_inductor_lowerings() -> None:
         if out is None:
             return lowering.fallback_handler(torch.ops.mptorch.fixedpoint_quant_.default)(
                 a, wl, fl, prng_bits, is_signed, symmetric, round_mode
+            )
+        lowering.mutate_to(a, out)
+        return None
+
+    @lowering.register_lowering(torch.ops.mptorch.superfp_quant.default, type_promotion_kind=None)
+    def _lower_superfp_quant(
+        a: Any,
+        man_bits: int,
+        exp_bits: int,
+        normal_binades: int,
+        bias: int,
+        prng_bits: int,
+        is_signed: bool,
+        round_mode: int,
+        saturation_mode: int,
+    ) -> Any:
+        out = _build_superfp(
+            a, man_bits, exp_bits, normal_binades, bias, is_signed, round_mode, saturation_mode
+        )
+        if out is None:
+            return lowering.fallback_handler(torch.ops.mptorch.superfp_quant.default)(
+                a,
+                man_bits,
+                exp_bits,
+                normal_binades,
+                bias,
+                prng_bits,
+                is_signed,
+                round_mode,
+                saturation_mode,
+            )
+        return out
+
+    @lowering.register_lowering(torch.ops.mptorch.superfp_quant_.default, type_promotion_kind=None)
+    def _lower_superfp_quant_(
+        a: Any,
+        man_bits: int,
+        exp_bits: int,
+        normal_binades: int,
+        bias: int,
+        prng_bits: int,
+        is_signed: bool,
+        round_mode: int,
+        saturation_mode: int,
+    ) -> Any:
+        out = _build_superfp(
+            a, man_bits, exp_bits, normal_binades, bias, is_signed, round_mode, saturation_mode
+        )
+        if out is None:
+            return lowering.fallback_handler(torch.ops.mptorch.superfp_quant_.default)(
+                a,
+                man_bits,
+                exp_bits,
+                normal_binades,
+                bias,
+                prng_bits,
+                is_signed,
+                round_mode,
+                saturation_mode,
             )
         lowering.mutate_to(a, out)
         return None

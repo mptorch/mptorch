@@ -391,6 +391,59 @@ namespace mptorch_cuda_scaled
     }
   }
 
+  // Rowwise single-launch wide kernel (4096 < cols <= 65536 fp32,
+  // 2048 < cols <= 16384 fp64): 512 threads per row with zero dynamic shared
+  // memory, eliminating the separate amax/scale kernels and scale DRAM buffer
+  // while keeping rows L2-resident between sweeps.
+  template <typename scalar_t, bool IsSR, class Quant>
+  __global__ __launch_bounds__(512, 2) void scaled_1pass_row_wide_kernel(
+      const scalar_t *__restrict__ a, scalar_t *__restrict__ o, int64_t rows, int64_t cols,
+      OnePassScaleParams<carrier_t<scalar_t>> sp, Quant quant, at::PhiloxCudaState rng_args)
+  {
+    using T = carrier_t<scalar_t>;
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= rows)
+      return;
+
+    uint64_t seed = 0, offset = 0;
+    if constexpr (IsSR)
+    {
+      auto seeds = at::cuda::philox::unpack(rng_args);
+      seed = std::get<0>(seeds);
+      offset = std::get<1>(seeds);
+    }
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int64_t base = row * cols;
+
+    T amax = T(0);
+    for (int64_t col = tid; col < cols; col += 512)
+      amax = max_nan(amax, abs_c(static_cast<T>(a[base + col])));
+    amax = subwarp_max_nan<T, 32>(amax);
+    __shared__ T smem[16];
+    if (lane == 0)
+      smem[warp] = amax;
+    __syncthreads();
+    if (warp == 0)
+    {
+      T bmax = (lane < 16) ? smem[lane] : T(0);
+      bmax = subwarp_max_nan<T, 16>(bmax);
+      if (lane == 0)
+        smem[0] = mptorch::compute_scale_elem<T>(bmax, sp.target, sp.has_margin, sp.margin_denom,
+                                                 sp.eps, sp.pow2);
+    }
+    __syncthreads();
+    const T s = smem[0];
+
+    for (int64_t col = tid; col < cols; col += 512)
+    {
+      const T v = static_cast<T>(a[base + col]);
+      o[base + col] = apply_onepass<scalar_t, IsSR>(v, s, base + col, quant, seed, offset);
+    }
+  }
+
   // Blockwise 1-pass (1 <= block_size <= 256): 1 warp per (row, block), 8 blocks
   // per 256-thread CTA. For block_size <= 32, each lane holds its element in a
   // register with zero shared memory; for 32 < block_size <= 256, dynamic shared
@@ -482,11 +535,16 @@ namespace mptorch_cuda_scaled
         scaled_1pass_row_warp_kernel<scalar_t, IsSR>
             <<<grid, 256, smem, stream>>>(a, o, rows, cols, sp, quant, rng_args);
       }
-      else
+      else if (cols <= (std::is_same_v<T, double> ? 2048 : 4096))
       {
         const size_t smem = static_cast<size_t>(cols) * sizeof(T);
         scaled_1pass_row_cta_kernel<scalar_t, IsSR>
             <<<static_cast<int>(rows), 256, smem, stream>>>(a, o, rows, cols, sp, quant, rng_args);
+      }
+      else
+      {
+        scaled_1pass_row_wide_kernel<scalar_t, IsSR>
+            <<<static_cast<int>(rows), 512, 0, stream>>>(a, o, rows, cols, sp, quant, rng_args);
       }
     }
     else

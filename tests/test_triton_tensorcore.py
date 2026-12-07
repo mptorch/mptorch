@@ -26,6 +26,7 @@ from mptorch.quant import (
     QLinear,
     QMatmul,
     Quant,
+    ScaledQuant,
     block_pack,
     qmm,
 )
@@ -267,3 +268,75 @@ def test_tensorcore_torch_compile_fullgraph(device):
     a = torch.randn(2, 32, 128, device=device)
     b = torch.randn(2, 128, 64, device=device)
     torch.testing.assert_close(mm_c(a, b), mm(a, b), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("device", cuda_devices)
+@pytest.mark.parametrize("granularity", ["tensor", "row"])
+@pytest.mark.parametrize("pow2", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_scaled_fp8_tensorcore_qlinear_and_qmatmul(device, granularity, pow2, dtype):
+    _requires_sm89(device)
+    torch.manual_seed(99 + int(pow2))
+    sq_a = ScaledQuant(OFP8_E4M3, granularity=granularity, pow2=pow2)
+    sq_w = ScaledQuant(OFP8_E4M3, granularity=granularity, pow2=pow2)
+    sq_g = ScaledQuant(OFP8_E5M2, granularity="tensor", pow2=pow2)
+
+    # Small magnitude inputs (1e-4) that would underflow unscaled FP8
+    x_tc = (torch.randn(37, 128, dtype=torch.float32) * 1e-4).to(dtype).to(device)
+    w_init = (torch.randn(64, 128, dtype=torch.float32) * 1e-4).to(dtype).to(device)
+
+    gf_tc = GemmFormats(
+        fwd_mac=FusedMac(None, tensor_core=True),
+        input_quant=sq_a,
+        weight_quant=sq_w,
+        igrad_mac=FusedMac(None, tensor_core=True) if granularity == "tensor" else FusedMac(None),
+        wgrad_mac=FusedMac(None, tensor_core=True) if granularity == "tensor" else FusedMac(None),
+        igrad_quant=sq_g,
+        wgrad_quant=sq_g,
+    )
+    gf_ref = GemmFormats(
+        fwd_mac=FusedMac(None),
+        input_quant=sq_a,
+        weight_quant=sq_w,
+        igrad_mac=FusedMac(None),
+        wgrad_mac=FusedMac(None),
+        igrad_quant=sq_g,
+        wgrad_quant=sq_g,
+    )
+    l_tc = QLinear(128, 64, bias=True, device=device, dtype=dtype, formats=gf_tc)
+    l_ref = QLinear(128, 64, bias=True, device=device, dtype=dtype, formats=gf_ref)
+    with torch.no_grad():
+        l_tc.weight.copy_(w_init)
+        l_ref.weight.copy_(w_init)
+        assert l_tc.bias is not None and l_ref.bias is not None
+        l_ref.bias.copy_(l_tc.bias)
+
+    x_tc_r = x_tc.clone().requires_grad_(True)
+    x_ref_r = x_tc.clone().requires_grad_(True)
+    go = (torch.randn(37, 64, dtype=torch.float32) * 1e-4).to(dtype).to(device)
+
+    y_tc = l_tc(x_tc_r)
+    y_tc.backward(go)
+    y_ref = l_ref(x_ref_r)
+    y_ref.backward(go)
+
+    tol = 2e-2 if dtype == torch.bfloat16 else 1e-3
+    torch.testing.assert_close(y_tc, y_ref, rtol=tol, atol=1e-6)
+    assert x_tc_r.grad is not None and x_ref_r.grad is not None
+    assert l_tc.weight.grad is not None and l_ref.weight.grad is not None
+    torch.testing.assert_close(x_tc_r.grad, x_ref_r.grad, rtol=tol, atol=1e-6)
+    torch.testing.assert_close(l_tc.weight.grad, l_ref.weight.grad, rtol=tol, atol=1e-6)
+
+    # Also test batched QMatmul with tensor-scaled FP8 TC
+    if granularity == "tensor" and dtype == torch.float32:
+        mf_tc = GemmFormats(
+            fwd_mac=FusedMac(None, tensor_core=True),
+            input_quant=sq_a,
+            weight_quant=sq_w,
+        )
+        mf_ref = GemmFormats(fwd_mac=FusedMac(None), input_quant=sq_a, weight_quant=sq_w)
+        a = torch.randn(3, 33, 64, device=device) * 1e-4
+        b = torch.randn(3, 64, 49, device=device) * 1e-4
+        torch.testing.assert_close(
+            QMatmul(mf_tc)(a, b), QMatmul(mf_ref)(a, b), rtol=1e-3, atol=1e-6
+        )

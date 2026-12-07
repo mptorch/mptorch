@@ -8,8 +8,19 @@ from .ocp import OCPFloat
 
 # The element and scale formats of OCP MX v1.0 and NVFP4, written as the
 # binaryK formats with the same bit layout. OCP uses IEEE 754's biases, one
-# below P3109's defaults.
-E8M0 = BinaryK(8, 1, bias=127, is_signed=False, subnormals=SubnormalsMode.EXTENDED_NORMALS)
+# below P3109's defaults. E8M0 uses finite saturation so standalone scalar
+# Quant(E8M0) reaches 2^127 (0xFE) rather than reserving 0xFE for +Inf;
+# inside BlockFormat, code 0x00 additionally represents 2^-127 per MX v1.0
+# Table 7.
+E8M0 = BinaryK(
+    8,
+    1,
+    bias=127,
+    is_signed=False,
+    saturation=SaturationMode.SAT_FINITE,
+    domain=Domain.FINITE,
+    subnormals=SubnormalsMode.EXTENDED_NORMALS,
+)
 E4M3 = BinaryK(8, 4, bias=7)
 E5M2 = BinaryK(8, 3, bias=15)
 E2M1 = BinaryK(4, 2, bias=1)
@@ -17,8 +28,8 @@ E2M3 = BinaryK(6, 4, bias=1)
 E3M2 = BinaryK(6, 3, bias=3)
 
 # Exact OCP floating-point formats (OFP8 rev 1.0 section 5.2.1 and MX v1.0
-# section 5.3). OFP8_E4M3 and OFP8_E5M2 preserve -0.0 and NaN sign bits;
-# MX FP6 and FP4 have all-finite codes and unsigned zero.
+# section 5.3). All five presets preserve the source sign bit on zeros
+# (matching OFP8 Table 2 and MX v1.0 Tables 4-5 S.00...0 zero encodings).
 OFP8_E4M3 = OCPFloat(
     3, 4, 7, 1, saturation=SaturationMode.SAT_FINITE, domain=Domain.FINITE, preserve_neg_zero=True
 )
@@ -26,13 +37,13 @@ OFP8_E5M2 = OCPFloat(
     2, 5, 15, 4, saturation=SaturationMode.SAT_NONE, domain=Domain.EXTENDED, preserve_neg_zero=True
 )
 OCP_E2M3 = OCPFloat(
-    3, 2, 1, 0, saturation=SaturationMode.SAT_FINITE, domain=Domain.FINITE, preserve_neg_zero=False
+    3, 2, 1, 0, saturation=SaturationMode.SAT_FINITE, domain=Domain.FINITE, preserve_neg_zero=True
 )
 OCP_E3M2 = OCPFloat(
-    2, 3, 3, 0, saturation=SaturationMode.SAT_FINITE, domain=Domain.FINITE, preserve_neg_zero=False
+    2, 3, 3, 0, saturation=SaturationMode.SAT_FINITE, domain=Domain.FINITE, preserve_neg_zero=True
 )
 OCP_E2M1 = OCPFloat(
-    1, 2, 1, 0, saturation=SaturationMode.SAT_FINITE, domain=Domain.FINITE, preserve_neg_zero=False
+    1, 2, 1, 0, saturation=SaturationMode.SAT_FINITE, domain=Domain.FINITE, preserve_neg_zero=True
 )
 
 # OCP MX v1.0's concrete formats (blocks of 32, E8M0 scale) and NVFP4 (blocks

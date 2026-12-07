@@ -620,15 +620,34 @@ def _param_grad(
 
 def _softmax_forward(x: torch.Tensor, dim: int, f: SoftmaxFormats) -> torch.Tensor:
     dtype = x.dtype
-    xc = x.to(_carrier_dtype(f.carrier, dtype))
     if not f._inner:
+        xc = x.to(_carrier_dtype(f.carrier, dtype))
         return _finish(f.div, torch.softmax(xc, dim), dtype)
+    if x.is_cuda:
+        from .._triton import triton_available
+
+        if triton_available():
+            from .._triton.norm import try_triton_softmax_forward
+
+            out = try_triton_softmax_forward(x, dim, f)
+            if out is not None:
+                return out
+    xc = x.to(_carrier_dtype(f.carrier, dtype))
     d = _r(f.sub, xc - xc.amax(dim, keepdim=True))
     e = _r(f.exp, torch.exp(d))
     return _finish(f.div, e / _total(f._specs[0], e, (dim,)), dtype)
 
 
 def _softmax_grad(x: torch.Tensor, dim: int, f: SoftmaxFormats, g: torch.Tensor) -> torch.Tensor:
+    if g.is_cuda:
+        from .._triton import triton_available
+
+        if triton_available():
+            from .._triton.norm import try_triton_softmax_backward
+
+            out = try_triton_softmax_backward(x, dim, f, g)
+            if out is not None:
+                return out
     gc = g.to(_carrier_dtype(f.carrier, g.dtype))
     y = torch.softmax(x.to(gc.dtype), dim)  # the unrounded function's
     s = _total(f._specs[1], _r(f.bwd_mul, gc * y), (dim,))
@@ -644,19 +663,41 @@ def _layer_dims(x: torch.Tensor, shape: Sequence[int]) -> tuple[int, ...]:
 
 def _layer_norm_forward(x, weight, bias, shape, eps, f: NormFormats, rms: bool):
     dtype = x.dtype
-    c = _carrier_dtype(f.carrier, dtype)
-    xc = x.to(c)
     if not f._inner:
+        c = _carrier_dtype(f.carrier, dtype)
+        xc = x.to(c)
         w = None if weight is None else weight.to(c)
         if rms:
             return _finish(f.out, F.rms_norm(xc, shape, w, eps), dtype)
         b = None if bias is None else bias.to(c)
         return _finish(f.out, F.layer_norm(xc, shape, w, b, eps), dtype)
+    if x.is_cuda:
+        from .._triton import triton_available
+
+        if triton_available():
+            from .._triton.norm import try_triton_norm_forward
+
+            out = try_triton_norm_forward(x, weight, bias, math.prod(shape), eps, f, rms=rms)
+            if out is not None:
+                return out
+    c = _carrier_dtype(f.carrier, dtype)
+    xc = x.to(c)
     xhat, _, _ = _normalized(xc, _layer_dims(x, shape), eps, f, rms)
     return _finish(f.out, _affine(xhat, weight, bias, f, None), dtype)
 
 
 def _layer_norm_grads(x, weight, bias, g, needs, shape, eps, f: NormFormats, rms: bool):
+    if g.is_cuda:
+        from .._triton import triton_available
+
+        if triton_available():
+            from .._triton.norm import try_triton_norm_backward
+
+            out = try_triton_norm_backward(
+                x, weight, bias, g, needs, math.prod(shape), eps, f, rms=rms
+            )
+            if out is not None:
+                return out
     c = _carrier_dtype(f.carrier, g.dtype)
     xc, gc = x.to(c), g.to(c)
     dims = _layer_dims(x, shape)
@@ -685,18 +726,68 @@ def _group_view(x: torch.Tensor, groups: int) -> torch.Tensor:
 
 def _group_norm_forward(x, weight, bias, groups, eps, f: NormFormats):
     dtype = x.dtype
-    c = _carrier_dtype(f.carrier, dtype)
-    xc = x.to(c)
     if not f._inner:
+        c = _carrier_dtype(f.carrier, dtype)
+        xc = x.to(c)
         w = None if weight is None else weight.to(c)
         b = None if bias is None else bias.to(c)
         return _finish(f.out, F.group_norm(xc, groups, w, b, eps), dtype)
+    if x.is_cuda:
+        from .._triton import triton_available
+
+        if triton_available():
+            from .._triton.norm import try_triton_norm_forward
+
+            c_per_group = x.shape[1] // groups
+            spatial = math.prod(x.shape[2:]) if x.dim() > 2 else 1
+            out = try_triton_norm_forward(
+                x,
+                weight,
+                bias,
+                c_per_group * spatial,
+                eps,
+                f,
+                rms=False,
+                is_groupnorm=True,
+                groups=groups,
+                c_per_group=c_per_group,
+                spatial=spatial,
+            )
+            if out is not None:
+                return out
+    c = _carrier_dtype(f.carrier, dtype)
+    xc = x.to(c)
     xhat, _, _ = _normalized(_group_view(xc, groups), (2,), eps, f, False)
     t = _affine(xhat.reshape(x.shape), weight, bias, f, _channel_view(x))
     return _finish(f.out, t, dtype)
 
 
 def _group_norm_grads(x, weight, bias, g, needs, groups, eps, f: NormFormats):
+    if g.is_cuda:
+        from .._triton import triton_available
+
+        if triton_available():
+            from .._triton.norm import try_triton_norm_backward
+
+            c_per_group = x.shape[1] // groups
+            spatial = math.prod(x.shape[2:]) if x.dim() > 2 else 1
+            out = try_triton_norm_backward(
+                x,
+                weight,
+                bias,
+                g,
+                needs,
+                c_per_group * spatial,
+                eps,
+                f,
+                rms=False,
+                is_groupnorm=True,
+                groups=groups,
+                c_per_group=c_per_group,
+                spatial=spatial,
+            )
+            if out is not None:
+                return out
     c = _carrier_dtype(f.carrier, g.dtype)
     xc, gc = x.to(c), g.to(c)
     view = _channel_view(x)

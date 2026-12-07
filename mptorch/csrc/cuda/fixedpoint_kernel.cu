@@ -2,6 +2,7 @@
 // quant_entry.cpp over raw pointers (no ATen Tensor headers in this unit).
 
 #include "../common/cast_fixedpoint.h"
+#include "../common/fixedpoint_gemm.h"
 #include "quant_kernel.h"
 #include "utils.cuh"
 #include <cuda_bf16.h>
@@ -17,11 +18,28 @@ namespace
         using word_t = typename FloatTraits<T>::word_t;
 
         FixedPointParamsT<T> p;
+        mptorch::gemm::FixedPointFast fast;
         bool is_signed;
         int prng_bits;
 
         __device__ __forceinline__ T eval(T x_f) const
         {
+#if defined(MPTORCH_FAST_CAST) && defined(__CUDA_ARCH__)
+            if constexpr (std::is_same_v<T, float>)
+            {
+                if (fast.on)
+                {
+                    if constexpr (RM == RoundMode::RNE)
+                        return (x_f != x_f) ? x_f : mptorch::gemm::cast_fixedpoint_rne_fast(x_f, fast);
+                    if constexpr (RM == RoundMode::RU)
+                        return mptorch::gemm::cast_fixedpoint_up_fast(x_f, fast);
+                    if constexpr (RM == RoundMode::RD)
+                        return mptorch::gemm::cast_fixedpoint_down_fast(x_f, fast);
+                    if constexpr (RM == RoundMode::RZ)
+                        return mptorch::gemm::cast_fixedpoint_zero_fast(x_f, fast);
+                }
+            }
+#endif
             if (RM == RoundMode::RNE)
                 return cast_fixedpoint_nearest_even(x_f, is_signed, p);
             if (RM == RoundMode::RNA)
@@ -78,26 +96,29 @@ namespace
 
         const FixedPointParamsT<carrier_t<scalar_t>> p = make_fixedpoint_params<carrier_t<scalar_t>>(
             wl, fl, is_signed, symmetric);
+        mptorch::gemm::FixedPointFast fast{};
+        if constexpr (std::is_same_v<carrier_t<scalar_t>, float>)
+            fast = mptorch::gemm::make_fixedpoint_fast(wl, fl, is_signed, p);
 
         switch (round_mode)
         {
         case RoundMode::RNE:
-            launch_kernels(FixedPointQuantizer<scalar_t, RoundMode::RNE>{p, is_signed, 0});
+            launch_kernels(FixedPointQuantizer<scalar_t, RoundMode::RNE>{p, fast, is_signed, 0});
             break;
         case RoundMode::RNA:
-            launch_kernels(FixedPointQuantizer<scalar_t, RoundMode::RNA>{p, is_signed, 0});
+            launch_kernels(FixedPointQuantizer<scalar_t, RoundMode::RNA>{p, fast, is_signed, 0});
             break;
         case RoundMode::RU:
-            launch_kernels(FixedPointQuantizer<scalar_t, RoundMode::RU>{p, is_signed, 0});
+            launch_kernels(FixedPointQuantizer<scalar_t, RoundMode::RU>{p, fast, is_signed, 0});
             break;
         case RoundMode::RD:
-            launch_kernels(FixedPointQuantizer<scalar_t, RoundMode::RD>{p, is_signed, 0});
+            launch_kernels(FixedPointQuantizer<scalar_t, RoundMode::RD>{p, fast, is_signed, 0});
             break;
         case RoundMode::RZ:
-            launch_kernels(FixedPointQuantizer<scalar_t, RoundMode::RZ>{p, is_signed, 0});
+            launch_kernels(FixedPointQuantizer<scalar_t, RoundMode::RZ>{p, fast, is_signed, 0});
             break;
         default: // RO
-            launch_kernels(FixedPointQuantizer<scalar_t, RoundMode::RO>{p, is_signed, 0});
+            launch_kernels(FixedPointQuantizer<scalar_t, RoundMode::RO>{p, fast, is_signed, 0});
             break;
         }
     }
@@ -114,7 +135,8 @@ namespace
 
         const FixedPointParamsT<carrier_t<scalar_t>> p = make_fixedpoint_params<carrier_t<scalar_t>>(
             wl, fl, is_signed, symmetric);
-        auto quantizer = FixedPointQuantizer<scalar_t, RoundMode::SR>{p, is_signed, prng_bits};
+        mptorch::gemm::FixedPointFast fast{};
+        auto quantizer = FixedPointQuantizer<scalar_t, RoundMode::SR>{p, fast, is_signed, prng_bits};
 
         int64_t max_threads = std::max(vec_size, rem_size);
         int grid = grid_for(max_threads, BLOCK_SIZE);

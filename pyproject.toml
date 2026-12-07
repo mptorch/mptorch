@@ -166,6 +166,8 @@ exclude = [
     "mptorch/quant/_triton/casts.py",
     "mptorch/quant/_triton/flash_attn.py",
     "mptorch/quant/_triton/fused_gemm.py",
+    "mptorch/quant/_triton/hadamard.py",
+    "mptorch/quant/_triton/norm.py",
     "mptorch/quant/_triton/tensorcore_gemm.py",
     "dev/benchmarks/sweeps/ocp_cast_sweep.py",
     "dev/benchmarks/sweeps/triton_cast_sweep.py",

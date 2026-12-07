@@ -11,6 +11,7 @@ from mptorch import (
     OFP8_E5M2,
     BinaryK,
     FixedPoint,
+    RoundMode,
     SaturationMode,
     SuperFP,
 )
@@ -234,3 +235,34 @@ def test_qlinear_fused_torch_compile_fullgraph(device, monkeypatch):
     _assert_bit_equal(y_c.detach(), y_e.detach())
     _assert_bit_equal(gx_c, x2.grad.detach())
     _assert_bit_equal(gw_c, layer.weight.grad.detach())
+
+
+@pytest.mark.parametrize("device", cuda_devices)
+@pytest.mark.parametrize(
+    "fmt,rm",
+    [
+        pytest.param(OFP8_E4M3, RoundMode.RNA, id="ocp_rna"),
+        pytest.param(OFP8_E4M3, RoundMode.RU, id="ocp_ru"),
+        pytest.param(OFP8_E4M3, RoundMode.RD, id="ocp_rd"),
+        pytest.param(OFP8_E4M3, RoundMode.RZ, id="ocp_rz"),
+        pytest.param(OFP8_E4M3, RoundMode.RO, id="ocp_ro"),
+        pytest.param(FixedPoint(8, 4), RoundMode.RU, id="fp_ru"),
+        pytest.param(FixedPoint(8, 4), RoundMode.RD, id="fp_rd"),
+        pytest.param(FixedPoint(8, 4), RoundMode.RZ, id="fp_rz"),
+    ],
+)
+def test_qlinear_fused_directed_rounding_bit_exact(device, fmt, rm, monkeypatch):
+    torch.manual_seed(55)
+    gf = GemmFormats(
+        fwd_mac=FusedMac(None),
+        input_quant=Quant(fmt, rm),
+        weight_quant=Quant(fmt, rm),
+    )
+    layer = QLinear(128, 64, bias=True, device=device, dtype=torch.float32, formats=gf)
+    x = torch.randn(37, 128, device=device, dtype=torch.float32) * 0.5
+    with torch.no_grad():
+        monkeypatch.setenv("MPTORCH_TRITON_FUSE_GEMM", "1")
+        y_fused = layer(x)
+        monkeypatch.setenv("MPTORCH_TRITON_FUSE_GEMM", "0")
+        y_ref = layer(x)
+    _assert_bit_equal(y_fused, y_ref)

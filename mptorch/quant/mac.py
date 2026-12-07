@@ -679,7 +679,7 @@ class BlockMac:
                 )
             if self.carrier is torch.float64:
                 raise ValueError("BlockMac(..., tensor_core=True) does not support float64 carrier")
-            from ._triton.tensorcore_gemm import mxfp8_format_is_e5m2
+            from .ops._params import mxfp8_format_is_e5m2
 
             if mxfp8_format_is_e5m2(a.fmt) is None or mxfp8_format_is_e5m2(b.fmt) is None:
                 raise ValueError(

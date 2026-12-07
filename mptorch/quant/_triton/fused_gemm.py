@@ -21,7 +21,7 @@ from . import triton_available
 from .casts import (
     SLOT_NONE,
     apply_rne_slot,
-    encode_rne_slot,
+    encode_det_slot,
 )
 
 _TL_SLOT_NONE = tl.constexpr(SLOT_NONE)
@@ -350,10 +350,10 @@ def can_fuse_quant_gemm(
         return None
     if not triton_available():
         return None
-    enc_a = encode_rne_slot(quant_a)
+    enc_a = encode_det_slot(quant_a)
     if enc_a is None:
         return None
-    enc_b = encode_rne_slot(quant_b)
+    enc_b = encode_det_slot(quant_b)
     if enc_b is None:
         return None
     _check_slot_findings(quant_a, a.dtype)

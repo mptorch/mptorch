@@ -75,12 +75,22 @@ def _compare(sq: ScaledQuant, x: torch.Tensor, seed: int = 77) -> None:
 
 @pytest.mark.parametrize("device", cuda_devices)
 @pytest.mark.parametrize("fmt", FAMILIES)
-@pytest.mark.parametrize("cols", [1, 7, 32, 128, 129, 513, 1024, 2048, 4096, 4097])
+@pytest.mark.parametrize("cols", [1, 7, 32, 128, 129, 513, 1024, 2048, 4096, 4097, 8192, 16384])
 def test_rowwise_widths_all_families(device, fmt, cols):
     torch.manual_seed(cols)
     x = torch.randn(11, cols, device=device, dtype=torch.float32) * 0.05
     sq = ScaledQuant(fmt, granularity="row")
     _compare(sq, x)
+
+
+@pytest.mark.parametrize("device", cuda_devices)
+@pytest.mark.parametrize("cols", [8193, 50257])
+def test_rowwise_wide_vocab_sizes(device, cols):
+    torch.manual_seed(cols)
+    x = torch.randn(4, cols, device=device, dtype=torch.float32) * 0.05
+    for fmt in (OFP8_E4M3, BinaryK(8, 4, saturation=SAT), FixedPoint(8, 5)):
+        sq = ScaledQuant(fmt, granularity="row")
+        _compare(sq, x)
 
 
 @pytest.mark.parametrize("device", cuda_devices)

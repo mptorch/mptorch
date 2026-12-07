@@ -16,6 +16,8 @@ from mptorch import (
     FixedPoint,
     RoundMode,
     SaturationMode,
+    SubnormalsMode,
+    SuperFP,
 )
 from mptorch.quant import Quant
 from tests.markers import cuda_devices
@@ -52,6 +54,34 @@ FORMATS = [
         id="ocp_e5m2_sat",
     ),
     pytest.param(OCP_E2M1, id="ocp_e2m1"),
+    pytest.param(
+        BinaryK(
+            8,
+            4,
+            bias=7,
+            saturation=SaturationMode.SAT_FINITE,
+            subnormals=SubnormalsMode.NORMALS,
+        ),
+        id="binaryK_normals",
+    ),
+    pytest.param(
+        BinaryK(
+            8,
+            4,
+            bias=7,
+            saturation=SaturationMode.SAT_FINITE,
+            subnormals=SubnormalsMode.EXTENDED_NORMALS,
+        ),
+        id="binaryK_ext_normals",
+    ),
+    pytest.param(
+        SuperFP(3, 4, 4, 7, saturation=SaturationMode.SAT_FINITE),
+        id="superfp_sat",
+    ),
+    pytest.param(
+        SuperFP(3, 4, 4, 7, is_signed=False, saturation=SaturationMode.SAT_FINITE),
+        id="superfp_unsigned",
+    ),
     pytest.param(FixedPoint(8, 5), id="fixedpoint_signed"),
     pytest.param(FixedPoint(8, 5, is_signed=False), id="fixedpoint_unsigned"),
 ]
@@ -143,10 +173,83 @@ def test_inductor_fuses_pointwise_and_quant(device):
 
 
 @pytest.mark.parametrize("device", cuda_devices)
-def test_inductor_fallback_non_rne_and_fp64(device):
+@pytest.mark.parametrize(
+    "fmt,rm",
+    [
+        pytest.param(OFP8_E4M3, RoundMode.RNA, id="ocp_e4m3_rna"),
+        pytest.param(OFP8_E4M3, RoundMode.RU, id="ocp_e4m3_ru"),
+        pytest.param(OFP8_E4M3, RoundMode.RD, id="ocp_e4m3_rd"),
+        pytest.param(OFP8_E4M3, RoundMode.RZ, id="ocp_e4m3_rz"),
+        pytest.param(OFP8_E4M3, RoundMode.RO, id="ocp_e4m3_ro"),
+        pytest.param(OFP8_E5M2, RoundMode.RU, id="ocp_e5m2_ru"),
+        pytest.param(
+            BinaryK(8, 4, is_signed=False, saturation=SaturationMode.SAT_FINITE),
+            RoundMode.RD,
+            id="binaryK_unsigned_rd",
+        ),
+        pytest.param(
+            BinaryK(
+                8,
+                4,
+                bias=7,
+                saturation=SaturationMode.SAT_FINITE,
+                subnormals=SubnormalsMode.NORMALS,
+            ),
+            RoundMode.RU,
+            id="binaryK_normals_ru",
+        ),
+        pytest.param(FixedPoint(8, 5), RoundMode.RU, id="fixedpoint_ru"),
+        pytest.param(FixedPoint(8, 5), RoundMode.RD, id="fixedpoint_rd"),
+        pytest.param(FixedPoint(8, 5), RoundMode.RZ, id="fixedpoint_rz"),
+        pytest.param(FixedPoint(8, 5, is_signed=False), RoundMode.RZ, id="fixedpoint_unsigned_rz"),
+    ],
+)
+def test_inductor_directed_and_superfp_bit_identity(device, fmt, rm):
+    torch._dynamo.reset()
+    x = _special_and_random(device, torch.float32)
+    q = Quant(fmt, rm)
+    compiled = torch.compile(q, fullgraph=True)
+    _assert_same_bits(compiled(x), q(x))
+
+
+@pytest.mark.parametrize("device", cuda_devices)
+def test_inductor_fuses_superfp_and_directed_no_fallback(device):
+    """SuperFP RNE and directed FixedPoint/OCPFloat should fuse with no C++ fallback."""
+    from torch.profiler import ProfilerActivity
+
+    x = torch.randn(16, 1024, device=device, dtype=torch.float32)
+    cases = [
+        (
+            Quant(SuperFP(3, 4, 4, 7, saturation=SaturationMode.SAT_FINITE)),
+            "mptorch::superfp_quant",
+        ),
+        (Quant(OFP8_E4M3, RoundMode.RU), "mptorch::ocp_quant"),
+        (Quant(FixedPoint(8, 5), RoundMode.RD), "mptorch::fixedpoint_quant"),
+    ]
+    for q, op_name in cases:
+        torch._dynamo.reset()
+
+        def fn(t, _q=q):
+            return _q(t * 1.25 + 0.5)
+
+        compiled = torch.compile(fn, fullgraph=True)
+        _assert_same_bits(compiled(x), fn(x))
+        with torch.profiler.profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as p:
+            _ = compiled(x)
+        torch.cuda.synchronize()
+        names = [e.key for e in p.key_averages()]
+        assert not any(op_name in n for n in names), (
+            f"Expected Inductor to fuse {op_name}, but saw fallback in {names}"
+        )
+
+
+@pytest.mark.parametrize("device", cuda_devices)
+def test_inductor_fallback_sr_and_fp64(device):
     x32 = torch.randn(256, device=device, dtype=torch.float32)
-    q_ru = Quant(OFP8_E4M3, RoundMode.RU)
-    _assert_same_bits(torch.compile(q_ru, fullgraph=True)(x32), q_ru(x32))
+    q_sr = Quant(BinaryK(8, 4, saturation=SaturationMode.SAT_FINITE), RoundMode.SR)
+    # Deterministic check: just ensure it compiles and runs without error
+    out = torch.compile(q_sr, fullgraph=True)(x32)
+    assert out.shape == x32.shape
 
     x64 = torch.randn(256, device=device, dtype=torch.float64)
     q64 = Quant(BinaryK(8, 4, saturation=SaturationMode.SAT_FINITE))
