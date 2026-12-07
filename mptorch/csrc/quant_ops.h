@@ -3,8 +3,8 @@
 // Declarations of every op's per-backend implementations (CPU, CUDA and
 // MPS), in the order of the schemas in quant_ops.cpp; the Meta kernels are
 // declared in meta/meta_ops.h. The registration files (cpu/cpu_ops.cpp,
-// cuda/cuda_ops.cpp, mps/mps_ops.cpp) and the entry point files include
-// this header. Every backend is declared in every build; a build without
+// cuda/cuda_ops_{conv,gemm,quant}.cpp, mps/mps_ops.cpp) and the entry point
+// files include this header. Every backend is declared in every build; a build without
 // CUDA or MPS simply never references those declarations, since only a
 // registration file names them. narrow_float64 has no MPS kernel: MPS has no
 // float64 tensor to narrow.

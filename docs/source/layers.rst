@@ -132,19 +132,21 @@ resolving formats once at creation time and handling transposes and leading
 batch dimensions automatically. Assign your operand and gradient quantizers
 afterward so operand and in-kernel precision remain orthogonal.
 
-On CUDA when ``triton`` is installed, setting ``MPTORCH_TRITON_FUSE_GEMM=1``
-fuses deterministic RNE ``Quant`` operand casts directly into Triton carrier
-GEMM tile loads on ``FusedMac(None)`` passes in ``QLinear`` and ``QMatmul``
-whenever the quantized operand does not need to be saved materialized
-(inference / ``torch.no_grad()``, frozen weights, or recomputed operands),
-preserving exact bit-for-bit equality while eliminating intermediate operand
-buffers (~3× lower extra peak VRAM). By default this remains off so
-``FusedMac(None)`` uses the faster C++ carrier SGEMM kernel. For hardware
-FP8/MXFP8 Tensor Core acceleration on CUDA ``sm_89+`` (which uses hardware MMA
-accumulation order rather than sequential FP32 FMA), pass ``tensor_core=True``
-explicitly to ``FusedMac(None, tensor_core=True)`` (with
-``OFP8_E4M3``/``OFP8_E5M2`` quantizers) or
-``BlockMac(MXFP8_E4M3, acc=None, tensor_core=True)``.
+On CUDA when ``triton`` is installed (disable all Triton paths with
+``MPTORCH_TRITON=0``; select a single portable tile config without sweeping via
+``MPTORCH_TRITON_FAST_AUTOTUNE=1``), setting ``MPTORCH_TRITON_FUSE_GEMM=1``
+fuses deterministic ``Quant`` operand casts (``RNE`` and directed modes)
+directly into Triton carrier GEMM tile loads on ``FusedMac(None)`` passes in
+``QLinear`` and ``QMatmul`` whenever the quantized operand does not need to be
+saved materialized (inference / ``torch.no_grad()``, frozen weights, or
+recomputed operands), preserving exact bit-for-bit equality while eliminating
+intermediate operand buffers (~3× lower extra peak VRAM). By default this
+remains off so ``FusedMac(None)`` uses the faster C++ carrier SGEMM kernel. For
+hardware FP8/MXFP8 Tensor Core acceleration on CUDA ``sm_89+`` (which uses
+hardware MMA accumulation order rather than sequential FP32 FMA), pass
+``tensor_core=True`` explicitly to ``FusedMac(None, tensor_core=True)`` (with
+``OFP8_E4M3``/``OFP8_E5M2`` ``Quant`` or per-tensor/per-row ``ScaledQuant``
+slots) or ``BlockMac(MXFP8_E4M3, acc=None, tensor_core=True)``.
 
 .. literalinclude:: ../snippets/layers_gemm_formats.py
    :language: python

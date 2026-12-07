@@ -24,10 +24,10 @@ rounding of the exact result whenever the carrier step is exact. Setting
 ``carrier_rounding=RoundMode.RO`` makes the carrier step exact for elementary ops
 within the bounds documented in :doc:`/kernels/pointwise`.
 
-For a ``Quant`` slot using a ``BinaryK``, ``SuperFP``, or ``FixedPoint`` format on
-CPU, CUDA, or MPS, ``qadd``, ``qsub``, ``qmul``, ``qdiv``, and ``qsqrt`` execute as a
-single fused kernel (``csrc/common/pointwise.h``) that is bit-identical to the
-two-pass path. :mod:`mptorch.quant.functional.pwl` provides the same fusion for tables.
+For a ``Quant`` slot using a ``BinaryK``, ``OCPFloat``, ``SuperFP``, or ``FixedPoint``
+format on CPU, CUDA, or MPS, ``qadd``, ``qsub``, ``qmul``, ``qdiv``, and ``qsqrt``
+execute as a single fused kernel (``csrc/common/pointwise.h``) that is bit-identical to
+the two-pass path. :mod:`mptorch.quant.functional.pwl` provides the same fusion for tables.
 
 Each op is an autograd ``Function``. Its backward pass evaluates PyTorch's derivative
 of the unrounded function in the carrier and rounds once with the gradient slot,

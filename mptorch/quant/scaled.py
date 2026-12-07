@@ -69,10 +69,12 @@ class ScaledQuant:
     (``mptorch::_compute_scale``—including a native Metal kernel on MPS that
     checks positive-finiteness on the bits, immune to subnormal flush-to-zero),
     and tensor-wide scaling or last-axis row/block scaling runs in a fused
-    scaled-quantize kernel (scale, round, unscale, and store in one pass).
-    Other axes run unfused passes producing identical results, except on MPS
-    where PyTorch's unfused ops flush binary32 subnormals while the fused
-    kernels do not.
+    scaled-quantize kernel (scale, round, unscale, and store in one pass). On
+    CUDA, last-axis ``"row"`` (including wide rows) and ``"block"`` scaling
+    further fuse amax reduction and quantize into a single 1-pass kernel
+    (``*_quant_scaled_1pass``). Other axes run unfused passes producing
+    identical results, except on MPS where PyTorch's unfused ops flush
+    binary32 subnormals while the fused kernels do not.
 
     Slices whose max magnitude is zero, infinite, or NaN—or whose computed
     scale would overflow or underflow the carrier—fall back to a scale of 1.
@@ -90,9 +92,10 @@ class ScaledQuant:
 
     Args:
         fmt: Target format (:class:`~mptorch.BinaryK`,
-            :class:`~mptorch.SuperFP`, or :class:`~mptorch.FixedPoint`). Block
-            formats manage their own scales and are rejected here (use
-            :class:`Quant` or :class:`BlockQuant`).
+            :class:`~mptorch.OCPFloat`, :class:`~mptorch.SuperFP`, or
+            :class:`~mptorch.FixedPoint`). Block formats manage their own
+            scales and are rejected here (use :class:`Quant` or
+            :class:`BlockQuant`).
         rounding: Rounding mode for the format cast. Defaults to
             ``RoundMode.RNE``.
         target: Magnitude to map ``max|x|`` onto. Defaults to ``None``

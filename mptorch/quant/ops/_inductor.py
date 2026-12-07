@@ -1,10 +1,12 @@
-"""TorchInductor lowerings for deterministic binary32 RNE elementwise quantizers.
+"""TorchInductor lowerings for deterministic binary32 elementwise quantizers.
 
 Allows ``torch.compile`` on CUDA to fuse ``binaryK_quant`` / ``binaryK_quant_``,
-``ocp_quant`` / ``ocp_quant_``, and ``fixedpoint_quant`` / ``fixedpoint_quant_``
-directly into adjacent Triton pointwise kernels (e.g., ``exp``/``sub``/``div``
-in softmax, activations, and norms), eliminating DRAM round-trips while keeping
-exact bit-for-bit parity via non-contracting PTX ``.rn.f32`` inline assembly.
+``ocp_quant`` / ``ocp_quant_``, ``superfp_quant`` / ``superfp_quant_``, and
+``fixedpoint_quant`` / ``fixedpoint_quant_`` (across supported deterministic
+rounding modes) directly into adjacent Triton pointwise kernels (e.g.,
+``exp``/``sub``/``div`` in softmax, activations, and norms), eliminating DRAM
+round-trips while keeping exact bit-for-bit parity via non-contracting PTX
+``.rn.f32`` / ``.rp.f32`` / ``.rm.f32`` inline assembly.
 
 Registered lazily when ``torch._inductor.lowering`` is imported so importing
 ``mptorch`` pays zero TorchInductor import overhead. Disable with

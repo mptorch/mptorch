@@ -70,10 +70,10 @@ namespace mptorch::gemm_cuda
     // so that the format and the rounding are the policy's and not the
     // kernel's. For each BLOCKSIZE steps of K the block stages one tile of A
     // and one of B in shared memory; with two buffers, the next tiles' global
-    // loads overlap the current tiles' arithmetic. One element per thread is
-    // kept on CUDA: 2x2 and 4x2 register blocking on sm_89 yielded <=0.3% on
-    // FP32-ALU-bound binaryK RNE at ~7.7x higher nvcc compile time (whereas
-    // Metal benefits from 2D register blocking in mps/gemm.metal).
+    // loads overlap the current tiles' arithmetic. This general policy kernel
+    // keeps one element per thread; dedicated 2D register-blocked binary32
+    // kernels live in cuda/carrier_sgemm_kernel.cuh and cuda/inst/regblock_*.cu
+    // (and Metal uses 2D register blocking in mps/gemm.metal).
     constexpr int BLOCKSIZE = 16;
 
     // The K-loop's unroll factor for every binary64 kernel (the K-loop's

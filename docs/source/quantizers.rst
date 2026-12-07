@@ -42,8 +42,8 @@ to highest level:
 The functions
 -------------
 
-:func:`~mptorch.quant.binaryK_quantize` and
-:func:`~mptorch.quant.superfp_quantize` accept a tensor and the format's
+:func:`~mptorch.quant.binaryK_quantize`, :func:`~mptorch.quant.ocp_quantize`,
+and :func:`~mptorch.quant.superfp_quantize` accept a tensor and the format's
 parameters directly, returning a new tensor with the same shape and dtype.
 
 .. literalinclude:: ../snippets/quantizers_functions.py
@@ -115,6 +115,26 @@ whereas ``FixedPoint(8, 6)`` fits ``bfloat16`` cleanly without warning. On
 machines with a CUDA GPU, the snippet also verifies bit-identical CPU and CUDA
 outputs.
 
+OCP floating-point quantization
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+:func:`~mptorch.quant.ocp_quantize` (and in-place
+:func:`~mptorch.quant.ocp_quantize_`) rounds to an :class:`~mptorch.OCPFloat`
+format (:ref:`ocp-float`) across CPU, CUDA, and MPS, taking ``man_bits``,
+``exp_bits``, ``bias``, ``reserved_codes``, ``prng_bits``, ``rounding_mode``,
+``saturation_mode``, ``preserve_neg_zero``, ``carrier``, and ``domain``. Most
+callers use the presets ``OFP8_E4M3``, ``OFP8_E5M2``, ``OCP_E2M3``,
+``OCP_E3M2``, and ``OCP_E2M1`` through :class:`~mptorch.quant.Quant` or
+:class:`~mptorch.quant.ScaledQuant`.
+
+.. literalinclude:: ../snippets/quantizers_ocp.py
+   :language: python
+   :caption: docs/snippets/quantizers_ocp.py
+
+.. literalinclude:: ../snippets/quantizers_ocp.out
+   :language: text
+   :caption: output
+
 float64 and the carrier
 -----------------------
 
@@ -156,13 +176,16 @@ Quant: a format and a rounding mode, as a function
 :class:`~mptorch.quant.Quant` binds a format object and a rounding mode into a
 reusable callable ``Tensor -> Tensor``—the standard object to place in a
 layer's ``*_quant`` slots. It accepts :class:`~mptorch.BinaryK`,
-:class:`~mptorch.SuperFP`, :class:`~mptorch.FixedPoint`, and
-:class:`~mptorch.BlockFormat` (quantizing along the last axis), along with
-optional ``carrier``, ``inplace``, and ``prng_bits`` keywords. Passing
-``prng_bits`` overrides the format's ``prng_bits`` cleanly (for example,
+:class:`~mptorch.OCPFloat`, :class:`~mptorch.SuperFP`,
+:class:`~mptorch.FixedPoint`, and :class:`~mptorch.BlockFormat` (quantizing
+along the last axis), along with optional ``carrier``, ``inplace``, and
+``prng_bits`` keywords. Passing ``prng_bits`` overrides the format's
+``prng_bits`` cleanly (for example,
 ``Quant(Binary8p4, RoundMode.SR, prng_bits=16)``); pairing a stochastic
 rounding mode (``SR``, ``SR_B``, ``SR_C``) with ``prng_bits=0`` emits a
-``UserWarning`` because zero random bits always rounds toward zero.
+``UserWarning`` because 0-bit stochastic rounding is deterministic per IEEE
+P3109 (``SR`` → ``RZ``, ``SR_B`` → ``RNA``, ``SR_C`` → nearest with ties toward
+zero).
 
 .. literalinclude:: ../snippets/quantizers_quant.py
    :language: python
@@ -181,6 +204,7 @@ In place
 --------
 
 :func:`~mptorch.quant.binaryK_quantize_`,
+:func:`~mptorch.quant.ocp_quantize_`,
 :func:`~mptorch.quant.superfp_quantize_`, and
 :func:`~mptorch.quant.fixedpoint_quantize_` (or
 ``Quant(fmt, rounding, inplace=True)``) overwrite the input tensor in place and
@@ -236,10 +260,10 @@ divide the scale back out.
 quantizer usable in any ``*_quant`` slot. Its main options are:
 
 - ``target``: where ``max(|x|)`` is mapped. Defaults to the format's
-  ``max_finite`` (or ``max_value`` for ``FixedPoint``). Pass ``448.0`` when
-  simulating OCP E4M3 under ``Domain.FINITE`` (where ``BinaryK`` extends to
-  ``480.0``), or ``57344.0`` for OCP E5M2 (whose maximum sits below P3109
-  ``BinaryK``'s ``98304.0``).
+  ``max_finite`` (or ``max_value`` for ``FixedPoint``). Use ``OFP8_E4M3`` /
+  ``OFP8_E5M2`` directly (whose ``max_finite`` is already ``448.0`` /
+  ``57344.0``), or pass ``target=448.0`` / ``57344.0`` when simulating OCP
+  layouts with ``BinaryK`` under ``Domain.FINITE``.
 - ``margin``: number of binades of headroom below ``target`` (scales to
   ``target / 2**margin``).
 - ``pow2``: if ``True``, rounds the scale down to a power of two so scaling and
@@ -293,14 +317,17 @@ quantizer usable in any ``*_quant`` slot. Its main options are:
    a fused scale kernel (``_compute_scale``) to compute scale factors in one
    on-device pass (replacing ~18 eager PyTorch ops without host sync or
    subnormal flushing on MPS), followed by a fused scaled-quantize kernel
-   (``binaryK_quant_scaled`` and its ``superfp`` / ``fixedpoint`` siblings)
-   whenever ``granularity="tensor"`` or ``axis`` is the last dimension—multiplying,
-   rounding, dividing, and storing in one pass. Other axes fall back to separate
-   PyTorch passes with bit-identical outputs (except on MPS, where both fused
-   kernels preserve ``binary32`` subnormals that PyTorch's separate MPS ops
-   flush). On CPU, the fused scaled-quantize kernel also dispatches eligible
-   ``BinaryK`` (all deterministic modes) and ``FixedPoint`` (``RNE``) formats
-   to SIMD vector loops.
+   (``binaryK_quant_scaled`` and its ``ocp`` / ``superfp`` / ``fixedpoint``
+   siblings) whenever ``granularity="tensor"`` or ``axis`` is the last
+   dimension—multiplying, rounding, dividing, and storing in one pass. On CUDA,
+   last-axis ``granularity="row"`` (including wide rows) and
+   ``granularity="block"`` further fuse amax reduction and quantize into a
+   single **1-pass** kernel (``*_quant_scaled_1pass``). Other axes fall back to
+   separate PyTorch passes with bit-identical outputs (except on MPS, where
+   both fused kernels preserve ``binary32`` subnormals that PyTorch's separate
+   MPS ops flush). On CPU, the fused scaled-quantize kernel also dispatches
+   eligible ``BinaryK`` (all deterministic modes) and ``FixedPoint`` (``RNE``)
+   formats to SIMD vector loops.
 
    Measured speedups:
 
@@ -339,8 +366,11 @@ Four functions provide block quantization and storage:
   ``block_quantize``.
 
 :class:`~mptorch.quant.BlockQuant` wraps ``block_quantize`` as a callable (and
-exposes ``.pack(...)`` for cached packing). ``Quant(block_fmt)`` is shorthand
-for ``block_quantize`` along the last axis.
+exposes ``.pack(...)`` for cached packing), accepting optional ``axis``,
+``tensor_scale``, ``carrier``, and ``prng_bits`` keywords (overriding
+``fmt.elem.prng_bits`` for stochastic rounding, and emitting the same
+``UserWarning`` as ``Quant`` if paired with ``prng_bits=0``).
+``Quant(block_fmt)`` is shorthand for ``block_quantize`` along the last axis.
 
 **Packed byte layout:** A :class:`~mptorch.quant.BlockPacked` stores ``data``
 (element codes) and ``scales`` (scale codes) as ``uint8`` tensors, with the

@@ -74,10 +74,18 @@ Rows × K       CUDA    1 CPU thread     16 CPU threads
 Stochastic rounding and ``KAHAN`` add 3–4× on CUDA (2–17× on 1 CPU thread,
 outside SIMD tiles). Reducing an entire tensor to a single scalar runs as one
 serial chain (~6.4 ns/step on 1 Ryzen thread under ``RNE`` into ``Binary16p11``,
-or 12.6 ns with ``carrier_rounding=RoundMode.RO``). Built on these sums,
-softmax and norms cost 7–17× PyTorch's fused CUDA kernels in forward (2–9×
-forward+backward)—typically only a few percent of total step time in models
-whose matrix products are also simulated.
+or 12.6 ns with ``carrier_rounding=RoundMode.RO``). When executed via separate
+C++/CUDA passes (e.g. without Triton or on CPU), softmax and norms cost 7–17×
+PyTorch's fused CUDA kernels in forward (2–9× forward+backward)—typically only
+a few percent of total step time in models whose matrix products are also
+simulated. On CUDA when ``triton`` is installed (disable with
+``MPTORCH_TRITON=0``), eligible ``binary32`` ``qsoftmax``, ``qlayernorm``,
+``qrmsnorm``, and ``qgroupnorm`` calls (forward and closed-form backward)
+dispatch automatically to single-kernel Triton implementations supporting
+inline deterministic quantizer slots and exact-order sequential register
+accumulation for ``FusedMac`` / ``SplitMac`` reductions (matching ``qsum`` bit
+for bit), alongside fast parallel ``tl.sum`` when no accumulation MAC is
+configured.
 
 Softmax
 -------

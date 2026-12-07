@@ -125,7 +125,7 @@ Layer, GEMM, reduction, and activation tests follow a three-tier structure:
 | `test_pointwise.py` | Unfused carrier-rounded pointwise ops (`qadd`, `qsub`, `qmul`, `qdiv`, `qsqrt`) and autograd. |
 | `test_pointwise_fused.py` | Fused single-pass pointwise (`*_pointwise`) and PWL table (`*_pwl`) kernels across dtypes, rounding modes, odd carrier, and broadcasting. |
 | `test_pwl.py` | `PWLTable` fitting (uniform & minimax), evaluation, `rsqrt` range reduction, `silu_table`/`gelu_table`, and table-backed activations. |
-| `test_activations.py` | `qrelu`, `qgelu`, `qsilu`, `qsigmoid`, `qtanh`, `qexp`, `qlog`, `QEmbedding`, and activation modules/formats. |
+| `test_activations.py` | `qrelu`, `qgelu`, `qsilu`, `qsigmoid`, `qtanh`, `qhardsigmoid`, `qhardswish`, `QEmbedding`, and activation modules/formats. |
 | `test_reductions.py` | `qsum`, `qmean`, and `ReductionFormats` across dimensions, `keepdim`, accumulators, odd carrier, SR, and compile. |
 | `test_softmax_norm.py` | `qsoftmax`, `qlayernorm`, `qrmsnorm`, `qgroupnorm`, `qbatchnorm`, `SoftmaxFormats`, `NormFormats`, closed-form backward, and `torch.compile`. |
 | `test_norm_variants.py` | `NormFormats(deviation=...)` and `NormFormats(inverse=...)` norm computation variants. |
@@ -166,7 +166,7 @@ Layer, GEMM, reduction, and activation tests follow a three-tier structure:
 | `test_triton_fused_gemm.py` | Fused load-quantize + carrier FP32 GEMM (`FusedMac(None)`): bit-for-bit parity, VRAM savings, `opcheck`, and `torch.compile`. |
 | `test_triton_tensorcore.py` | Opt-in FP8 and MXFP8 Tensor Core GEMMs (`tensor_core=True`, `sm_89+`): accuracy, `ScaledQuant` epilogue, `opcheck`, `torch.compile`, and autotune config validation. |
 | `test_triton_flash_attention.py` | Triton FlashAttention-2 forward/backward parity (causal, GQA, custom formats), `opcheck`, and `torch.compile`. |
-| `test_triton_norm.py` | Single-kernel Triton `qsoftmax`, `qlayernorm`, and `qrmsnorm` bit-exact forward/backward parity, `opcheck`, and `torch.compile`. |
+| `test_triton_norm.py` | Single-kernel Triton `qsoftmax`, `qlayernorm`, `qrmsnorm`, and `qgroupnorm` bit-exact forward/backward parity, `opcheck`, and `torch.compile`. |
 | `test_triton_hadamard.py` | Single-kernel Triton Hadamard rotation and fused rotated quantization parity, VRAM savings, `opcheck`, and `torch.compile`. |
 
 ### Apple Silicon MPS Backend Parity (2)

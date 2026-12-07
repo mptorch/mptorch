@@ -171,8 +171,8 @@ def test_gemm_formats_autoconvert_in_layers():
     "rm,det_tag",
     [
         (RoundMode.SR, "RZ"),
-        (RoundMode.SR_B, "RNE"),
-        (RoundMode.SR_C, "RNA"),
+        (RoundMode.SR_B, "RNA"),
+        (RoundMode.SR_C, "ties toward zero"),
     ],
 )
 def test_zero_prng_bits_under_stochastic_warns(rm, det_tag):

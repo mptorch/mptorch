@@ -3,7 +3,7 @@
 Implements the exact O(K log r) Sylvester-order Walsh-Hadamard butterfly in
 SRAM/registers with inline 32-bit hash signs (matching ``rotation._signs`` bit
 for bit), strided loading for arbitrary ``dim`` (eliminating ``movedim`` copies),
-and optional fused epilogue RNE quantization for ``_RotatedQuant``.
+and optional fused epilogue deterministic quantization for ``_RotatedQuant``.
 """
 
 from __future__ import annotations

@@ -8,9 +8,9 @@
 // (getDefaultCUDAGenerator()) and launch there, so without a guard a tensor
 // on cuda:1 with cuda:0 current would run on cuda:0 against cuda:1's memory:
 // an illegal address without peer access, and an SR draw from cuda:0's
-// generator. cuda_ops.cpp registers every op through OnOperandDevice, which
-// makes the first CUDA tensor argument's device current for the call and
-// restores the caller's on return or throw; the entry points, which never
+// generator. cuda_ops_{conv,gemm,quant}.cpp register every op through
+// OnOperandDevice, which makes the first CUDA tensor argument's device current
+// for the call and restores the caller's on return or throw; the entry points, which never
 // name a device, follow it. Operands on different devices are each op's own
 // check (check_matmul_inputs in common/gemm_host.h, and the checks of
 // common/gemm_conv_host.h and common/block_host.h): the guard only picks the

@@ -199,8 +199,9 @@ One pass
 On CPU, CUDA, and MPS, ``qadd``, ``qsub``, ``qmul``, ``qdiv``, ``qsqrt``, and
 ``PWLTable`` evaluations (``qpwl``, activation ``table``, norm ``inverse``) run
 through dedicated **fused one-pass kernels** whenever the slot is a
-:class:`~mptorch.quant.Quant` of ``BinaryK``, ``SuperFP``, or ``FixedPoint``
-(and, for tables, ``tails`` is ``"extend"``, ``"clamp"``, or ``torch.relu``).
+:class:`~mptorch.quant.Quant` of ``BinaryK``, ``OCPFloat``, ``SuperFP``, or
+``FixedPoint`` (and, for tables, ``tails`` is ``"extend"``, ``"clamp"``, or
+``torch.relu``).
 
 The fused kernel reads strided/broadcast operands directly, runs the carrier
 step and format cast together, and writes a contiguous result in one memory

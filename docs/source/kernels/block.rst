@@ -57,6 +57,11 @@ When ``acc=None``, the step uses plain carrier addition or FMA. All four
 accumulate algorithms from :doc:`arithmetic` (``NAIVE``, ``KAHAN``, ``BLOCK``,
 ``TREE``) apply, and :math:`c_{ij} = s_K`.
 
+On CUDA ``sm_89+`` with Triton installed, ``BlockMac(MXFP8_E4M3, acc=None,
+tensor_core=True)`` (and ``MXFP8_E5M2``) opts into native hardware FP8 Tensor
+Core MMA with per-block ``E8M0`` rescaling (hardware MMA accumulation order
+rather than sequential FP32 FMA; never enabled by default).
+
 Why the blocks run along K
 --------------------------
 
@@ -216,7 +221,10 @@ Key implementation details:
   scaling by :math:`1/\sqrt{r}`—avoiding CUDA TF32 matmul drift. Random signs
   come from a deterministic integer hash of ``seed`` and channel index on the
   operand's device (without touching PyTorch's RNG streams), yielding
-  bit-identical results across CPU, CUDA, and MPS.
+  bit-identical results across CPU, CUDA, and MPS. On CUDA when ``triton`` is
+  installed (disable with ``MPTORCH_TRITON=0``), eligible rotations (:math:`r \le
+  1024`) and fused rotate-plus-quantize steps run in a single SRAM/register
+  Triton FWHT kernel with strided loading for arbitrary ``dim``.
 - **Integration:** ``presets.mx(rotation=Hadamard(128))`` enables rotation
   across all linear layers, :meth:`~mptorch.quant.QLinear.freeze_packed_`
   stores rotated weight codes (recording the rotation in checkpoints), and

@@ -34,10 +34,11 @@ Named presets importable directly from ``mptorch`` include IEEE P3109 layouts
 floating-point formats.
 
 The enums :class:`~mptorch.RoundMode`, :class:`~mptorch.SaturationMode`,
-:class:`~mptorch.SubnormalsMode`, and :class:`~mptorch.AccumulateAlgorithm`
-mirror the C++ enums in ``mptorch/csrc/common/modes.h`` by name and integer
-value. :class:`~mptorch.Domain` and :class:`~mptorch.Overflow` are Python-only
-enums folded into kernel arguments during format resolution.
+:class:`~mptorch.Domain`, :class:`~mptorch.SubnormalsMode`, and
+:class:`~mptorch.AccumulateAlgorithm` mirror the C++ enums in
+``mptorch/csrc/common/modes.h`` by name and integer value.
+:class:`~mptorch.Overflow` is a Python-only enum passed as a boolean flag to
+fixed-point MAC kernels.
 
 .. module:: mptorch
 

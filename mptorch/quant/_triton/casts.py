@@ -1,10 +1,10 @@
 """Triton device casts & host parameter builders mirroring ``mptorch/csrc/common/``.
 
 Every cast matches the corresponding binary32 CUDA cast bit for bit (including
-unsigned zero, NaN payload preservation, saturation rules, and Philox4x32-10
-stochastic rounding). Non-contracting PTX ``.rn.f32`` inline assembly is used
-for Veltkamp splits and subnormal magic-additions so Triton's default FP fusion
-cannot contract them into FMAs.
+P3109 unsigned zero, OCP ``preserve_neg_zero``, NaN payload preservation,
+saturation rules, and Philox4x32-10 stochastic rounding). Non-contracting PTX
+``.rn.f32`` inline assembly is used for Veltkamp splits and subnormal
+magic-additions so Triton's default FP fusion cannot contract them into FMAs.
 """
 
 from __future__ import annotations

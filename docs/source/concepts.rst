@@ -4,7 +4,7 @@ Formats and rounding
 This guide covers the foundations used throughout MPTorch:
 
 - how MPTorch simulates narrow arithmetic using IEEE 754 carriers;
-- the four number format families—scalar formats and shared-scale block
+- the five number format families—four scalar families and shared-scale block
   formats;
 - the nine rounding modes, including IEEE P3109 stochastic rounding;
 - carrier bounds, storage dtypes, and Apple GPU (MPS) behavior.
@@ -175,7 +175,10 @@ P3109 way:
   extend one binade past their namesakes.
 
 The MX block presets (see `Block formats`_) build on ``E4M3`` and ``E5M2``
-while enforcing OCP's exact maximum values and NaN codes.
+while enforcing OCP's exact maximum values and NaN codes. For standalone
+elementwise, pointwise, or scaled quantization with exact OCP OFP8 rev 1.0 and
+MX v1.0 special codes and signed zeros, see `OCPFloat: exact OCP OFP8 and MX
+element formats`_.
 
 The script below checks P3109's 8-bit formats ``Binary8p4`` and ``Binary8p3``
 in both extended and finite domains:
@@ -416,7 +419,9 @@ codes can consume one or two full binades, lowering ``max_finite`` accordingly.
    payloads instead of collapsing to one canonical code. For zero, however,
    MPTorch matches P3109's unsigned zero: every zero returned by a kernel is
    :math:`+0.0` (never :math:`-0.0`), for ``BinaryK``, ``SuperFP``, and
-   ``FixedPoint`` alike.
+   ``FixedPoint`` alike. (By contrast, :class:`~mptorch.OCPFloat` supports
+   ``preserve_neg_zero=True``—enabled on all five OCP presets—to preserve
+   :math:`-0.0` per OFP8 rev 1.0 Table 2 and MX v1.0 Tables 4–5.)
 
 **Rounding below :math:`x_{\min}`.** Let :math:`x_{\min}` be the format's
 smallest positive value (:math:`2^{1-\text{bias}-(P-1)}` under ``SUBNORMALS``,
@@ -445,6 +450,59 @@ input :math:`0 < |x| < x_{\min}`, the two candidate magnitudes are ``0`` and
    wider ``binary64`` formats. You can inspect any format's full value table
    with ``dev/benchmarks/formats/binaryK_values.py --verify`` (and its
    ``superfp_values.py`` / ``fixedpoint_values.py`` siblings).
+
+.. _ocp-float:
+
+OCPFloat: exact OCP OFP8 and MX element formats
+-----------------------------------------------
+
+:class:`~mptorch.OCPFloat` models Open Compute Project floating-point formats
+exactly—following `OFP8 rev 1.0 <https://www.opencompute.org/documents/ocp-8-bit-floating-point-specification-ofp8-revision-1-0-2023-12-01-pdf-1>`__
+and the `OCP Microscaling (MX) v1.0 Specification
+<https://opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf>`__.
+Unlike ``BinaryK`` (which follows IEEE P3109's single-NaN, unsigned-zero bit
+assignment), ``OCPFloat`` parameterizes the top-binade reserved special codes
+and signed-zero behavior directly:
+
+- ``man_bits``, ``exp_bits``, ``bias``: signed binary float fields with IEEE
+  subnormals (:math:`e = 0`).
+- ``reserved_codes``: how many top-binade codes per sign are reserved for
+  special values:
+
+  - ``0``: all bit patterns are finite (``OCP_E2M3``, ``OCP_E3M2``,
+    ``OCP_E2M1``).
+  - ``1``: the single all-ones pattern per sign (``0x7F``/``0xFF`` for E4M3) is
+    NaN, giving ``max_finite = 448.0`` with no infinities (``OFP8_E4M3``).
+  - ``2**man_bits`` (e.g. ``4`` for E5M2): the entire top exponent field is
+    reserved for :math:`\pm\infty` and NaNs, matching IEEE 754 and giving
+    ``max_finite = 57344.0`` (``OFP8_E5M2``).
+
+- ``saturation`` / ``domain``: same :class:`~mptorch.SaturationMode` and
+  :class:`~mptorch.Domain` rules as ``BinaryK`` (finite presets default to
+  ``SAT_FINITE`` / ``Domain.FINITE``; extended ``OFP8_E5M2`` defaults to
+  ``SAT_NONE`` / ``Domain.EXTENDED``).
+- ``preserve_neg_zero``: when ``True`` (set on all five presets), negative
+  inputs that round to zero preserve :math:`-0.0` (matching OFP8 Table 2, MX
+  v1.0 Tables 4–5, and ``torch.float8_e4m3fn`` / ``torch.float8_e5m2``); when
+  ``False``, zeros normalize to :math:`+0.0`.
+
+MPTorch exports all five standard presets directly from ``mptorch``:
+``OFP8_E4M3``, ``OFP8_E5M2``, ``OCP_E2M3``, ``OCP_E3M2``, and ``OCP_E2M1``.
+They work in :func:`~mptorch.quant.ocp_quantize`, :class:`~mptorch.quant.Quant`,
+:class:`~mptorch.quant.ScaledQuant`, fused pointwise and PWL ops,
+:class:`~mptorch.BlockFormat`, TorchInductor lowerings, and opt-in ``sm_89+``
+Tensor Core GEMMs (``FusedMac(None, tensor_core=True)``) across CPU, CUDA, and
+MPS. Conformance against `gfloat
+<https://github.com/graphcore-research/gfloat>`__ is verified in
+``tests/test_ocp_gfloat.py``.
+
+.. literalinclude:: ../snippets/formats_ocp.py
+   :language: python
+   :caption: docs/snippets/formats_ocp.py
+
+.. literalinclude:: ../snippets/formats_ocp.out
+   :language: text
+   :caption: output
 
 SuperFP: precision at the top, range below
 ------------------------------------------
@@ -599,8 +657,8 @@ NVFP4 (`Pretraining Large Language Models with NVFP4
 
 A ``BlockFormat`` combines three components:
 
-- an **element format** (:class:`~mptorch.BinaryK`, :class:`~mptorch.SuperFP`,
-  or signed symmetric :class:`~mptorch.FixedPoint`);
+- an **element format** (:class:`~mptorch.BinaryK`, :class:`~mptorch.OCPFloat`,
+  :class:`~mptorch.SuperFP`, or signed symmetric :class:`~mptorch.FixedPoint`);
 - a **scale format** (:class:`~mptorch.BinaryK`, :class:`~mptorch.SuperFP`, or
   ``None``);
 - a **block size** (``block_size`` elements along the *packed* axis, plus
@@ -968,7 +1026,9 @@ Once the block scale :math:`\sigma` is fixed (:math:`s`, or :math:`s\, S_t`),
 each element is divided by :math:`\sigma` (exact for power-of-two scales,
 rounded to the carrier for mantissa scales), cast to the element format in the
 call's rounding mode under ``SaturationMode.SAT_FINITE``, and clamped to
-``elem_max``:
+``elem_max`` (unless ``overflow=True`` is set on the ``BlockFormat``, in which
+case values overflowing ``elem_max`` encode to ``inf_code`` when set or
+``nan_code`` for non-saturating MX encoding):
 
 .. math::
 
@@ -1203,10 +1263,15 @@ probability to nearest and differ only on exact halves. All three converge to
 :math:`\eta` as :math:`N` grows.
 
 Key rules for ``prng_bits`` (set on the format, e.g.
-``BinaryK(8, 4, prng_bits=8)``, and ignored by deterministic modes):
+``BinaryK(8, 4, prng_bits=8)``, or overridden via ``prng_bits=...`` on
+:class:`~mptorch.quant.Quant`, :class:`~mptorch.quant.ScaledQuant`, or
+:class:`~mptorch.quant.BlockQuant`, and ignored by deterministic modes):
 
-- **``prng_bits=0`` is deterministic:** ``SR`` becomes ``RZ``, ``SR_B`` becomes
-  ``RNA``, and ``SR_C`` rounds to nearest with ties toward zero.
+- **``prng_bits=0`` is deterministic and warns:** ``SR`` becomes ``RZ``,
+  ``SR_B`` becomes ``RNA``, and ``SR_C`` rounds to nearest with ties toward
+  zero. Pairing any stochastic mode with ``prng_bits=0`` emits a
+  ``UserWarning`` on ``Quant``, ``ScaledQuant``, ``BlockQuant``, and MAC
+  constructors so default presets are not accidentally used deterministically.
 - **Carrier bit budget:** Mantissa bits plus ``prng_bits`` must fit the
   carrier's mantissa: at most 23 bits in ``binary32`` and 52 in ``binary64``
   (for ``FixedPoint``, magnitude bits plus ``prng_bits`` must be at most 24 or
@@ -1513,9 +1578,9 @@ MPTorch deliberately separates **tensor quantization** from **in-kernel
 arithmetic** so they compose cleanly:
 
 - :doc:`quantizers` covers elementwise quantizers (``binaryK_quantize``,
-  ``superfp_quantize``, ``fixedpoint_quantize``, ``Quant``, ``ScaledQuant``,
-  ``Quantizer``) and block quantizers (``block_quantize``, ``block_pack``,
-  ``block_unpack``, ``BlockQuant``).
+  ``ocp_quantize``, ``superfp_quantize``, ``fixedpoint_quantize``, ``Quant``,
+  ``ScaledQuant``, ``Quantizer``) and block quantizers (``block_quantize``,
+  ``block_pack``, ``block_unpack``, ``BlockQuant``).
 - :doc:`kernels/index` covers in-kernel dot-product arithmetic (``SplitMac``,
   ``FusedMac``, ``BlockMac``, ``qmatmul``, ``block_matmul``, implicit-GEMM
   convolutions), pointwise ops, reductions/norms, and attention.

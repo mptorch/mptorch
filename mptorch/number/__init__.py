@@ -1,9 +1,10 @@
 """Number formats, rounding modes, and carrier/storage compatibility checks.
 
-The format classes are :class:`BinaryK` and :class:`SuperFP` (floating-point
-formats), :class:`FixedPoint`, and :class:`BlockFormat` (blocks of elements
-sharing a scale), together with presets for OCP MX v1.0, NVFP4, and
-:func:`bfp`. Every format object is frozen and hashable.
+The format classes are :class:`BinaryK`, :class:`OCPFloat`, and
+:class:`SuperFP` (floating-point formats), :class:`FixedPoint`, and
+:class:`BlockFormat` (blocks of elements sharing a scale), together with
+presets for OCP OFP8, OCP MX v1.0, NVFP4, and :func:`bfp`. Every format object
+is frozen and hashable.
 
 :class:`RoundMode`, :class:`SaturationMode`, :class:`Domain`,
 :class:`SubnormalsMode`, and :class:`AccumulateAlgorithm` mirror the C++
@@ -26,6 +27,7 @@ the output tensor when it is narrower than the carrier. They raise
 #   base         the base classes Number and FloatFormat, FormatRangeWarning, and the
 #                helpers that raise or warn about a format from inside a call
 #   binaryk      BinaryK and its carrier and storage checks
+#   ocp          OCPFloat (exact OCP OFP8 / MX element formats) and its checks
 #   superfp      SuperFP and its carrier and storage checks
 #   fixedpoint   FixedPoint and its carrier and storage checks
 #   block        BlockFormat, ScaleRounding, and the code layout the block kernels decode

@@ -69,6 +69,18 @@ formats differ slightly:
 As long as a model's tensors stay within range (or use ``ScaledQuant`` targeting
 448 and 57344), neither boundary difference affects training.
 
+.. note::
+
+   **Exact OCP formats:** If you need exact bit-for-bit parity with
+   ``torch.float8_e4m3fn`` and ``torch.float8_e5m2`` across *all* :math:`2^{32}`
+   ``float32`` inputs—including ``-0.0``, NaN, and E5M2's top-binade special
+   codes—use the :class:`~mptorch.OCPFloat` presets ``mptorch.OFP8_E4M3`` and
+   ``mptorch.OFP8_E5M2`` (see :doc:`concepts`, "OCPFloat: exact OCP OFP8 and MX
+   element formats"). ``OFP8_E4M3`` / ``OFP8_E5M2`` work in ``Quant``,
+   ``ScaledQuant``, pointwise/PWL ops, and opt-in ``sm_89+`` Tensor Core GEMMs
+   (``FusedMac(None, tensor_core=True)``); use ``BinaryK`` ``E4M3`` / ``E5M2``
+   when you also want custom simulated P3109 MACs.
+
 2. What rounding to FP8 costs
 -----------------------------
 

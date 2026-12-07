@@ -166,7 +166,7 @@ def check_ocp(
     stacklevel: int = 3,
     domain: Domain | None = None,
 ) -> None:
-    """Check whether a carrier can hold an :class:`OCPFloat` format."""
+    """Check whether a carrier can hold an :class:`~mptorch.OCPFloat` format."""
     saturation, resolved = _resolve_domain(saturation, domain, "check_ocp")
     error, warning = _ocp_findings(
         man_bits, exp_bits, bias, reserved_codes, saturation, resolved, prng_bits, carrier
@@ -208,7 +208,7 @@ def check_ocp_storage(
     elementwise: bool = True,
     domain: Domain | None = None,
 ) -> None:
-    """Check whether a narrower storage dtype can hold an :class:`OCPFloat`'s results."""
+    """Check whether a narrower storage dtype can hold an :class:`~mptorch.OCPFloat`'s results."""
     saturation, resolved = _resolve_domain(saturation, domain, "check_ocp_storage")
     _check_ocp_storage(
         man_bits,

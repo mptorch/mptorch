@@ -1,0 +1,13 @@
+OFP8_E4M3  man=3 exp=4 bias=7  reserved=1 sat=SAT_FINITE max_finite=448
+OFP8_E5M2  man=2 exp=5 bias=15 reserved=4 sat=SAT_NONE   max_finite=57344
+OCP_E2M3   man=3 exp=2 bias=1  reserved=0 sat=SAT_FINITE max_finite=7.5
+OCP_E3M2   man=2 exp=3 bias=3  reserved=0 sat=SAT_FINITE max_finite=28
+OCP_E2M1   man=1 exp=2 bias=1  reserved=0 sat=SAT_FINITE max_finite=6
+
+OFP8_E4M3: [-0.0, 448.0, 448.0, 448.0] neg_zero: True
+E4M3     : [0.0, 448.0, inf, inf] neg_zero: False
+OFP8_E5M2: [-0.0, 57344.0, inf, inf] neg_zero: True
+E5M2     : [0.0, 57344.0, 65536.0, inf] neg_zero: False
+
+Exact bit match vs torch.float8_e4m3fn: True
+Exact bit match vs torch.float8_e5m2  : True

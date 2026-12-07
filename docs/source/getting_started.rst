@@ -139,6 +139,35 @@ will rebuild again:
    $ export USE_CUDA=0
    $ uv sync
 
+Runtime environment variables
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Several environment variables control runtime kernel dispatch without
+rebuilding:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 32 68
+
+   * - Variable
+     - Effect
+   * - ``MPTORCH_CPU_SIMD=0``
+     - Disable CPU SIMD vectorization (AVX-512, AVX2, NEON) and fall back to
+       the scalar C++ loops. Read at import time.
+   * - ``MPTORCH_TRITON=0``
+     - Disable all optional Triton CUDA kernels (FlashAttention, single-kernel
+       softmax/norms, FWHT Hadamard, fused GEMMs, Tensor Core GEMMs) and
+       TorchInductor elementwise quantizer lowerings.
+   * - ``MPTORCH_TRITON_FUSE_GEMM=1``
+     - Enable opt-in Triton load-quantize + carrier FP32 GEMM fusion on CUDA
+       (default off; reduces extra peak VRAM ~3× with bit-identical results).
+   * - ``MPTORCH_TRITON_FAST_AUTOTUNE=1``
+     - Select a single portable Triton tile configuration instead of running
+       the full autotune sweep (useful in tests and CI).
+   * - ``MPTORCH_INDUCTOR_LOWERING=0``
+     - Disable custom TorchInductor lowerings for deterministic binary32
+       elementwise quantizers under ``torch.compile`` on CUDA.
+
 A first example
 ---------------
 
@@ -194,9 +223,9 @@ Several core terms appear throughout the documentation with specific meanings:
 
 format
    An immutable, hashable description of representable numbers—such as
-   :class:`~mptorch.BinaryK`, :class:`~mptorch.SuperFP`,
-   :class:`~mptorch.FixedPoint`, or :class:`~mptorch.BlockFormat`. Format
-   objects compare by value.
+   :class:`~mptorch.BinaryK`, :class:`~mptorch.OCPFloat`,
+   :class:`~mptorch.SuperFP`, :class:`~mptorch.FixedPoint`, or
+   :class:`~mptorch.BlockFormat`. Format objects compare by value.
 
 rounding mode
    A member of :class:`~mptorch.RoundMode` specifying how non-representable

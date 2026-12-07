@@ -28,8 +28,8 @@ extern "C"
 // The schema of each op, in TorchScript schema syntax. The dispatcher
 // parses these to type-check calls from Python, and each backend then binds
 // an implementation under its own dispatch key with TORCH_LIBRARY_IMPL
-// (cpu/cpu_ops.cpp, cuda/cuda_ops.cpp, mps/mps_ops.cpp, meta/meta_ops.cpp,
-// autograd_ops.cpp). The mode arguments are ints, not strings: they carry the
+// (cpu/cpu_ops.cpp, cuda/cuda_ops_{conv,gemm,quant}.cpp, mps/mps_ops.cpp,
+// meta/meta_ops.cpp, autograd_ops.cpp). The mode arguments are ints, not strings: they carry the
 // RoundMode, SaturationMode and SubnormalsMode values of common/modes.h,
 // which mptorch.number mirrors one to one on the Python side. The *_mixed
 // ops take int[] lists with one entry per palette slot, and a prec_idx

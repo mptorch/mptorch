@@ -1,8 +1,8 @@
 // The CUDA entry points of the eight NAIVE GEMM ops: four single-format ops
 // (binaryK and superfp, each with a split or a fused mac) and their four
 // palette twins, in which each output element has its own format, picked
-// from a list (the palette). cuda/cuda_ops.cpp registers them for the CUDA
-// dispatch key.
+// from a list (the palette). cuda/cuda_ops_gemm.cpp registers them for the
+// CUDA dispatch key.
 //
 // An entry point does only the two things that differ between the ops: it
 // packs its flat schema arguments into an Args struct (common/gemm_args.h)

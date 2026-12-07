@@ -3,7 +3,7 @@
 // running sums to the accumulate format, and a fused one, whose steps are
 // rounded once. Every sum is exact; the product is the carrier's. Each
 // rounding saturates or, with `wrap`, wraps the accumulate format around.
-// cuda/cuda_ops.cpp registers them, through MPT_CUDA_IMPL.
+// cuda/cuda_ops_gemm.cpp registers them, through MPT_CUDA_IMPL.
 //
 // As in cuda/custom_matmul_entry.cpp, an entry point packs its schema
 // arguments and names the backend, and the driver

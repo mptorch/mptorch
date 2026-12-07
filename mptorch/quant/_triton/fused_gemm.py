@@ -348,7 +348,7 @@ def can_fuse_quant_gemm(
     run through the fused Triton load-quantize + carrier GEMM, else ``None``.
 
     At least one of ``quant_a`` or ``quant_b`` must be a non-None Triton-encoded
-    RNE ``Quant`` slot so plain unquantized carrier GEMMs stay on cuBLAS/SGEMM.
+    deterministic ``Quant`` slot so plain unquantized carrier GEMMs stay on cuBLAS/SGEMM.
     """
     if quant_a is None and quant_b is None:
         return None

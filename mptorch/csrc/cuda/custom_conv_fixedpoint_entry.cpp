@@ -2,7 +2,7 @@
 // convolution (forward, input gradient or weight gradient) on the
 // fixed-point GEMM's arithmetic (common/fixedpoint_gemm.h), as the other
 // conv ops run their GEMM twins' (common/gemm_conv_host.h).
-// cuda/cuda_ops.cpp registers them, through MPT_CUDA_IMPL.
+// cuda/cuda_ops_conv.cpp registers them, through MPT_CUDA_IMPL.
 //
 // An entry point packs its schema arguments and names the backend, and the
 // driver (common/fixedpoint_conv_host.h's run_custom_conv_fixedpoint) does

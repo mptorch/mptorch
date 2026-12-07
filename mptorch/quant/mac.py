@@ -248,8 +248,8 @@ def _apply_prng_bits(fmt: Number, prng_bits: int | None) -> Number:
 
 _SR_ZERO_BEHAVIOR: dict[RoundMode, str] = {
     RoundMode.SR: "rounds toward zero (RZ)",
-    RoundMode.SR_B: "rounds to nearest, ties to even (RNE)",
-    RoundMode.SR_C: "rounds to nearest, ties away from zero (RNA)",
+    RoundMode.SR_B: "rounds to nearest, ties away from zero (RNA)",
+    RoundMode.SR_C: "rounds to nearest, ties toward zero",
 }
 
 
@@ -257,9 +257,9 @@ def _warn_zero_prng_bits(fmt: Number | None, rounding: RoundMode, *, role: str =
     """Warn when a stochastic rounding mode meets a format with ``prng_bits=0``.
 
     IEEE P3109 defines 0-bit stochastic rounding as deterministic (``SR`` -> ``RZ``,
-    ``SR_B`` -> ``RNE``, ``SR_C`` -> ``RNA``), which is rarely what a caller asking
-    for stochastic rounding on a default format preset (such as ``E4M3`` or
-    ``BinaryK(8, 4)``) intended.
+    ``SR_B`` -> ``RNA``, ``SR_C`` -> nearest with ties toward zero), which is rarely
+    what a caller asking for stochastic rounding on a default format preset (such as
+    ``E4M3`` or ``BinaryK(8, 4)``) intended.
     """
     if fmt is None or not rounding.is_stochastic:
         return
@@ -294,10 +294,10 @@ class Quant:
 
     Args:
         fmt: Simulated format to round to (:class:`~mptorch.BinaryK`,
-            :class:`~mptorch.SuperFP`, :class:`~mptorch.FixedPoint`, or
-            :class:`~mptorch.BlockFormat`). Block formats quantize along the
-            last axis; use :class:`BlockQuant` for another axis or a fixed
-            tensor scale.
+            :class:`~mptorch.OCPFloat`, :class:`~mptorch.SuperFP`,
+            :class:`~mptorch.FixedPoint`, or :class:`~mptorch.BlockFormat`).
+            Block formats quantize along the last axis; use :class:`BlockQuant`
+            for another axis or a fixed tensor scale.
         rounding: Rounding mode applied by the cast. Defaults to
             ``RoundMode.RNE``.
         carrier: Carrier dtype used for rounding, as in
@@ -332,7 +332,7 @@ class Quant:
         >>> q(torch.tensor([1.0, 0.3, 0.7]))
         tensor([1.0000, 0.3125, 0.6875])
         >>> formats = QAffineFormats()
-        >>> formats.input_quant = Quant(SuperFP(3, 4, 8, 7), RoundMode.SR)
+        >>> formats.input_quant = Quant(SuperFP(3, 4, 8, 7), RoundMode.SR, prng_bits=8)
     """
 
     fmt: Number

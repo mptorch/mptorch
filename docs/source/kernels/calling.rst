@@ -22,20 +22,25 @@ them once and reuse them so MPTorch can cache the resolved kernel calls:
    ``SuperFP`` (one format per slot), or both hold ``FixedPoint`` formats for
    exact-sum fixed-point GEMMs (:doc:`arithmetic`, "Fixed-point macs").
 
-:class:`~mptorch.quant.FusedMac` ``(fma, *, rounding=RNE, accumulate_algorithm=NAIVE, carrier=None, block_size=None, outer=None, carrier_rounding=RNE, overflow=SATURATE)``
+:class:`~mptorch.quant.FusedMac` ``(fma, *, rounding=RNE, accumulate_algorithm=NAIVE, carrier=None, block_size=None, outer=None, carrier_rounding=RNE, overflow=SATURATE, tensor_core=False)``
    Rounds each fused multiply-add to ``fma`` (a format, a palette, or ``None``
-   for unrounded carrier FMAs). ``fma`` is required.
+   for unrounded carrier FMAs). ``fma`` is required. Set ``tensor_core=True``
+   with ``fma=None`` to opt into hardware FP8 Tensor Core GEMMs on CUDA
+   ``sm_89+`` (with ``OFP8_E4M3``/``OFP8_E5M2`` ``Quant`` or tensor/row
+   ``ScaledQuant`` operands).
 
 :class:`~mptorch.quant.Palette` ``(formats)``
    Up to eight formats of a single family selected per output element via
    ``prec_idx``. Plain Python lists/tuples work anywhere a ``Palette`` does;
    the class validates shared fields up front.
 
-:class:`~mptorch.quant.BlockMac` ``(a, b=None, acc=None, *, fused=False, rounding=RNE, accumulate_algorithm=NAIVE, carrier=None, block_size=None, outer=None, tensor_scale_epilogue=False)``
+:class:`~mptorch.quant.BlockMac` ``(a, b=None, acc=None, *, fused=False, rounding=RNE, accumulate_algorithm=NAIVE, carrier=None, block_size=None, outer=None, tensor_scale_epilogue=False, tensor_core=False)``
    Multiplies two block-format operands. ``a`` and ``b`` (defaulting to ``a``)
    each accept a :class:`~mptorch.BlockFormat` or
    :class:`~mptorch.quant.BlockQuant`. ``acc`` is a ``BinaryK`` format or
-   ``None``; products always use carrier multiplication (:doc:`block`).
+   ``None``; products always use carrier multiplication (:doc:`block`). Set
+   ``tensor_core=True`` with ``acc=None`` to opt into hardware MXFP8 Tensor
+   Core GEMMs on CUDA ``sm_89+``.
 
 Shared keyword arguments across the macs:
 
@@ -54,6 +59,10 @@ Shared keyword arguments across the macs:
 - ``overflow``: ``Overflow.SATURATE`` (default) or ``Overflow.WRAP`` for
   fixed-point macs (which require ``NAIVE``, single formats, and
   ``carrier_rounding=RoundMode.RNE``).
+- ``tensor_core``: ``False`` (default) or ``True`` on ``FusedMac(None)`` and
+  ``BlockMac(..., acc=None)`` to opt into hardware FP8/MXFP8 Tensor Core MMA on
+  CUDA ``sm_89+`` (hardware accumulation order rather than sequential FP32
+  FMA; requires Triton and raises on unsupported devices).
 
 qmatmul, qmm and qbmm
 ---------------------
@@ -279,9 +288,16 @@ Practical notes when compiling or exporting:
   with ``fullgraph=True``. All MPTorch operator results match eager execution
   bit for bit (surrounding PyTorch reductions like bias gradients may differ in
   the last bits under Inductor, just like plain ``nn.Linear``).
-- **Operator boundaries:** Inductor fuses surrounding PyTorch ops around
-  MPTorch operators, not through them. In practice, quantizer passes add only
-  ~1–3% of GPU time on GPT-2 small.
+- **TorchInductor quantizer lowerings:** On CUDA with Triton enabled,
+  MPTorch lazily registers custom TorchInductor lowerings
+  (``mptorch/quant/ops/_inductor.py``) for deterministic ``binary32``
+  elementwise quantizers (``binaryK_quant[_]``, ``ocp_quant[_]``,
+  ``superfp_quant[_]``, and ``fixedpoint_quant[_]``), allowing Inductor to fuse
+  quantizers directly into adjacent Triton pointwise kernels (e.g. activations,
+  residuals, and norms) with bit-identical results via non-contracting PTX
+  rounding instructions. Disable with ``MPTORCH_INDUCTOR_LOWERING=0`` or
+  ``MPTORCH_TRITON=0``. Simulated GEMM and block operators remain opaque custom
+  ops around which Inductor fuses surrounding PyTorch ops.
 - **Exported layers are inference-only:** ``torch.export.export`` inlines each
   layer's autograd function, leaving raw forward GEMM operators; run exported
   programs under ``torch.no_grad()``.
@@ -325,12 +341,20 @@ Performance notes
 - **GPU GEMM fast paths:** Normal-range fast paths accelerate ``BinaryK``
   deterministic modes across CUDA and MPS (**1.39–3.61×** on CUDA;
   **2.27–2.61×** on Apple GPU split ``RU``/``RD``/``RZ``/``RO`` with out-of-line
-  cold slow paths). On CUDA, ``BinaryK`` ``RNE`` uses a 3-op in-range Veltkamp
-  fast path (**+10%**), and ``NAIVE`` stochastic GEMMs amortize Philox state
-  across each 16-step slab (**1.07–1.21×**). On Apple GPUs, dense deterministic
-  ``NAIVE`` GEMMs use 2D register blocking (``4×2`` / ``2×2`` outputs per
-  thread, **1.07–1.44×**), and ``SuperFP`` ``RNE`` runs a subnormal-safe
-  word-compare fast path (**1.25–1.34×**).
+  cold slow paths). On CUDA, dedicated 2D register-blocked ``binary32`` kernels
+  (``8×8`` / ``4×4`` per thread) accelerate carrier-accumulated SGEMMs,
+  ``BinaryK`` (``RNE``, directed, and ``SR``), ``SuperFP``, ``FixedPoint``
+  (with hardware-directed ``RU``/``RD``/``RZ`` magic-add casts), block-format
+  GEMMs, implicit-GEMM ``QConvNd``, and ``M == 1`` GEMVs in strict sequential
+  ``k`` order. ``BinaryK`` ``RNE`` uses a 3-op in-range Veltkamp fast path
+  (**+10%**), and ``NAIVE`` stochastic GEMMs amortize Philox state across each
+  16-step slab (**1.07–1.21×**). On Apple GPUs, dense deterministic ``NAIVE``
+  GEMMs use 2D register blocking (``4×2`` / ``2×2`` outputs per thread,
+  **1.07–1.44×**), and ``SuperFP`` ``RNE`` runs a subnormal-safe word-compare
+  fast path (**1.25–1.34×**). On CUDA with Triton installed, optional Triton
+  kernels further accelerate FlashAttention-2/3, softmax/norms, Hadamard
+  rotations, opt-in low-VRAM load-quantize GEMMs (``MPTORCH_TRITON_FUSE_GEMM=1``),
+  and opt-in ``sm_89+`` FP8/MXFP8 Tensor Core GEMMs (``tensor_core=True``).
 - **Simulator expectations:** MPTorch kernels prioritize exactness and
   flexibility over peak throughput and are orders of magnitude slower than
   cuBLAS. Linear layers fold leading batch dimensions into one GEMM, which is

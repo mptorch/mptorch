@@ -28,11 +28,14 @@ Key capabilities
 - **Floating-point formats.** :class:`~mptorch.BinaryK` implements the
   ``binaryK`` family of IEEE P3109, the draft standard for machine-learning
   arithmetic: any *K*-bit float with *P* bits of precision, signed or unsigned,
-  with or without infinities. MPTorch also supports custom exponent biases and
-  non-standard subnormal modes. :class:`~mptorch.SuperFP` provides a second
-  family that keeps a full mantissa only in its top binades and spends the
-  remaining codes on powers of two below them, trading mantissa precision for
-  a much wider dynamic range.
+  with or without infinities, plus optional custom exponent biases and
+  subnormal modes. :class:`~mptorch.OCPFloat` implements exact OCP OFP8 rev 1.0
+  and MX v1.0 element formats (``OFP8_E4M3``, ``OFP8_E5M2``, ``OCP_E2M3``,
+  ``OCP_E3M2``, ``OCP_E2M1``) with configurable reserved top-binade codes and
+  signed-zero preservation. :class:`~mptorch.SuperFP` provides a third family
+  that keeps a full mantissa only in its top binades and spends the remaining
+  codes on powers of two below them, trading mantissa precision for a much
+  wider dynamic range.
 - **Fixed-point formats.** :class:`~mptorch.FixedPoint` supports arbitrary word
   and fractional lengths in two's complement, symmetric, or unsigned form. Both
   its elementwise quantizer and its exact-sum fixed-point GEMM kernels support
@@ -40,9 +43,9 @@ Key capabilities
 - **Block-scaled formats.** :class:`~mptorch.BlockFormat` groups consecutive
   elements (or 2D tiles) under a shared scale. Built-in presets cover the OCP
   Microscaling (MX) formats, NVIDIA's NVFP4, and block floating point
-  (:func:`~mptorch.bfp`). Elements can be ``BinaryK``, ``SuperFP``, or
-  ``FixedPoint``; scales can be ``BinaryK`` or ``SuperFP`` with seven
-  configurable scale-selection rules (see :ref:`block-formats`).
+  (:func:`~mptorch.bfp`). Elements can be ``BinaryK``, ``OCPFloat``,
+  ``SuperFP``, or ``FixedPoint``; scales can be ``BinaryK`` or ``SuperFP`` with
+  seven configurable scale-selection rules (see :ref:`block-formats`).
 - **Quantizers.** Round tensors using nine rounding modes—including three
   IEEE P3109 stochastic modes with configurable random bit widths—along with
   per-tensor/row/block scaling (:class:`~mptorch.quant.ScaledQuant`), packed
@@ -65,7 +68,11 @@ Key capabilities
 
   Dedicated functional ops also cover pointwise math, activations (including
   piecewise-linear lookup tables), softmax, normalization layers, and standard
-  or FlashAttention-2 scaled dot-product attention (see :doc:`kernels/index`).
+  or FlashAttention-2/3 scaled dot-product attention (see :doc:`kernels/index`).
+  On CUDA when ``triton`` is installed, optional Triton kernels further
+  accelerate FlashAttention, softmax/norms, Hadamard rotations, TorchInductor
+  elementwise quantizer fusion, opt-in low-VRAM load-quantize GEMMs, and opt-in
+  ``sm_89+`` hardware FP8/MXFP8 Tensor Core GEMMs (``tensor_core=True``).
 - **Drop-in mixed-precision layers.** :class:`~mptorch.quant.QLinear`,
   ``QConv1d``/``2d``/``3d``, :class:`~mptorch.quant.QMatmul`, and quantized
   activation, embedding, normalization, and multi-head attention modules

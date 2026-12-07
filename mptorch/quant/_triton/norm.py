@@ -1,10 +1,10 @@
 """Single-kernel Triton implementations of quantized softmax and norms.
 
 Covers ``qsoftmax``, ``qlayernorm``, ``qrmsnorm``, and ``qgroupnorm`` (forward
-and closed-form backward) in binary32 carrier with inline RNE quantizer slots
-and exact-order sequential register accumulation for ``FusedMac`` / ``SplitMac``
-reductions (matching ``qsum`` bit for bit) alongside fast parallel ``tl.sum``
-when no accumulation mac is configured.
+and closed-form backward) in binary32 carrier with inline deterministic
+quantizer slots and exact-order sequential register accumulation for
+``FusedMac`` / ``SplitMac`` reductions (matching ``qsum`` bit for bit)
+alongside fast parallel ``tl.sum`` when no accumulation mac is configured.
 """
 
 from __future__ import annotations

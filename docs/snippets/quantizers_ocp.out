@@ -1,0 +1,15 @@
+x                 tensor([-1.00000e-09, -1.30000e+00,  1.50000e-01,  1.30000e+00,  3.14159e+00,
+         5.00000e+02])
+OFP8_E4M3 (Quant) tensor([-0.00000e+00, -1.25000e+00,  1.56250e-01,  1.25000e+00,  3.25000e+00,
+         4.48000e+02])
+OFP8_E5M2 (Quant) tensor([-0.00000e+00, -1.25000e+00,  1.56250e-01,  1.25000e+00,  3.00000e+00,
+         5.12000e+02])
+OCP_E2M1  (Quant) tensor([-0.00000, -1.50000,  0.00000,  1.50000,  3.00000,  6.00000])
+
+Quant == ocp_quantize: True
+in place:             True True
+SR (prng_bits=8):     tensor([-0.00000e+00, -1.37500e+00,  1.40625e-01,  1.37500e+00,  3.25000e+00,
+         4.48000e+02])
+
+tiny grad zeros: plain 100.0%, ScaledQuant(OFP8_E4M3) 0.0%
+CPU == CUDA across all deterministic modes: True

@@ -88,10 +88,12 @@ weight gradient as :math:`G_{\text{flat}}\,\tilde{X}^{\top}` summed across the
 batch.
 
 Instead of materializing :math:`\tilde{X}`, ``conv_formats`` stages operand
-tiles directly (:math:`16 \times 16` on GPU, :math:`32 \times 32` on CPU) by
-mapping each tile coordinate back into :math:`x`, :math:`W`, or :math:`G` on
-the fly. Coordinate division uses precomputed host-side multiply-high/shift
-constants, avoiding integer division inside the kernel.
+tiles directly (:math:`64 \times 64` 2D register-blocked tiles on CUDA for
+eligible ``binary32`` paths, :math:`16 \times 16` general tiles on GPU, and
+:math:`32 \times 32` on CPU) by mapping each tile coordinate back into :math:`x`,
+:math:`W`, or :math:`G` on the fly. Coordinate division uses precomputed
+host-side multiply-high/shift constants, avoiding integer division inside the
+kernel.
 
 Because the inner accumulation loop is identical to dense GEMM:
 

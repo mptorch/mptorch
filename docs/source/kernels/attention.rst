@@ -206,14 +206,19 @@ Tiling, batching, backward, and restrictions
   the diagonal are skipped cleanly (bit-identical to masking them, and static
   in shape so ``torch.compile`` builds one graph). Explicit ``attn_mask``
   tensors evaluate all tiles.
-- **Optional Triton CUDA FlashAttention-2 kernel:** On CUDA when ``triton`` is
-  installed (disable with ``MPTORCH_TRITON=0``), eligible carrier-accumulation
-  ``FlashFormats`` recipes (``float32``/``float16``/``bfloat16``,
-  ``head_dim in {16, 32, 64, 128}``, RNE ``Quant`` operand/probability slots,
-  no custom softmax MAC or event counting) dispatch automatically to a
-  single-kernel Triton FlashAttention-2 forward and two-kernel backward
-  registered via ``torch.library.triton_op`` for O(1) ``torch.compile`` time
-  and O(L) activation memory.
+- **Optional Triton CUDA FlashAttention-2/3 kernel:** On CUDA when ``triton``
+  is installed (disable with ``MPTORCH_TRITON=0``), eligible
+  carrier-accumulation ``FlashFormats`` recipes (``float32``/``float16``/``bfloat16``,
+  ``head_dim in {16, 32, 64, 128}``, no custom softmax MAC or event counting)
+  dispatch automatically to a single-kernel Triton FlashAttention forward and
+  backward registered via ``torch.library.triton_op`` for O(1)
+  ``torch.compile`` time and O(L) activation memory. The Triton kernel supports
+  broadcastable boolean and additive float ``attn_mask`` (forward and backward),
+  all deterministic ``binary32`` ``Quant`` slots (``RNE`` and directed modes),
+  inline SRAM per-tile / per-row ``ScaledQuant`` (FlashAttention-3 style dynamic
+  scaling), inline ``SoftmaxFormats`` / ``scores`` / ``FlashFormats`` pointwise
+  slots, and opt-in ``sm_89+`` hardware FP8 Tensor Core ``Q@K^T`` and ``P@V``
+  (``tensor_core=True``).
 - **Automatic batched-tile fast path:** When both GEMMs and softmax sums use
   MPTorch macs (use ``FusedMac(None)`` for carrier-precision GEMMs) and every
   quantizer slot is a deterministic elementwise :class:`~mptorch.quant.Quant`,

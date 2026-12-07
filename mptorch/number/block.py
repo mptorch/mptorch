@@ -252,10 +252,11 @@ class BlockFormat(Number):
     only with float64 tensors or ``carrier=torch.float64``.
 
     Args:
-        elem: Element format (:class:`BinaryK`, :class:`SuperFP`, or
-            :class:`FixedPoint`). Must be at most 16 bits and fit entirely in
-            binary64 (and binary32 for calls rounding in binary32). A
-            :class:`FixedPoint` element must be signed and symmetric.
+        elem: Element format (:class:`BinaryK`, :class:`OCPFloat`,
+            :class:`SuperFP`, or :class:`FixedPoint`). Must be at most 16 bits
+            and fit entirely in binary64 (and binary32 for calls rounding in
+            binary32). A :class:`FixedPoint` element must be signed and
+            symmetric.
         scale: Scale format (:class:`BinaryK`, :class:`SuperFP`, or ``None``),
             at most 8 bits. Accepts E8M0 or another unsigned ``BinaryK`` with
             ``P = 1`` (power-of-two scale), a ``BinaryK`` with a mantissa
@@ -274,8 +275,11 @@ class BlockFormat(Number):
             lie strictly above the code for ``elem_max``. Defaults to
             ``None``.
         inf_code: Magnitude code representing infinity; must also lie strictly
-            above ``elem_max``. Decoded on unpack, never produced on encode.
-            Defaults to ``None``.
+            above ``elem_max``. Decoded on unpack; produced on encode only when
+            ``overflow=True``. Defaults to ``None``.
+        overflow: If ``True``, elements that overflow ``elem_max`` encode to
+            ``inf_code`` (when set) or ``nan_code`` instead of clamping to
+            ``elem_max`` (non-saturating MX encoding). Defaults to ``False``.
         scale_rounding: Rule choosing each block's scale. ``OCP`` requires a
             power-of-two scale; ``FOUR_OVER_SIX_*`` rules require a cast
             scale. Defaults to ``None`` (resolved from ``scale``: ``OCP`` for
@@ -310,8 +314,8 @@ class BlockFormat(Number):
             within ``[2**-1023, 2**1023]``, cast scales must have a positive
             value below NaN, and ``scale_rounding`` must be compatible with
             ``scale``.
-        TypeError: If ``elem`` is not a ``BinaryK``, ``SuperFP``, or
-            ``FixedPoint``; ``scale`` is not a ``BinaryK``, ``SuperFP``, or
+        TypeError: If ``elem`` is not a ``BinaryK``, ``OCPFloat``, ``SuperFP``,
+            or ``FixedPoint``; ``scale`` is not a ``BinaryK``, ``SuperFP``, or
             ``None``; or ``scale_rounding`` is not a ``ScaleRounding`` or
             ``None``.
 

@@ -1,13 +1,13 @@
 #pragma once
 
-// Dedicated 2D register-blocked binary32 SGEMM kernels for carrier-accumulated
-// paths (IdentityAdder with no per-step format cast):
-//   - Dense FusedMac<IdentityAdder<float>> (fma_quant=false)
-//   - Block-format GEMM with IdentityAdder<float> (both fused=true fmaf and
-//     fused=false __fadd_rn(__fmul_rn))
-//   - AccumulateAlgorithm::BLOCK with carrier FusedMac<IdentityAdder<float>>
-//     inner sum (block_size >= 16, multiple of 16) and BinaryK or Identity outer
-//     format in deterministic rounding modes.
+// Dedicated 2D register-blocked binary32 GEMM, implicit-GEMM conv, and M==1
+// GEMV kernels on CUDA:
+//   - Carrier-accumulated paths (IdentityAdder with no per-step format cast):
+//     dense FusedMac<IdentityAdder<float>>, block-format GEMM (fused & split),
+//     and AccumulateAlgorithm::BLOCK with carrier inner sum.
+//   - Simulated-format 2D regblock paths: BinaryK (RNE, directed, and SR),
+//     SuperFP, FixedPoint, and block-format BinaryK GEMMs, plus implicit-GEMM
+//     QConvNd (regblock_conv_gemm.cu) and M==1 GEMV (regblock_gemv.cu).
 //
 // Each thread computes an 8x8 (BM=128, BN=128) or 4x4 (BM=64, BN=64) tile of
 // outputs in registers over double-buffered, bank-conflict-free shared memory
@@ -15,7 +15,8 @@
 // sequential k = 0..K-1 order, guaranteeing bit-identical results against CPU
 // and the 16x16 reference kernel on arbitrary float32/float16/bfloat16 inputs.
 //
-// Included only by cuda/inst/carrier_sgemm.cu (ATen-free, ~4s compile).
+// Included by cuda/inst/{carrier_sgemm,regblock_conv_gemm,
+// regblock_directed_gemm,regblock_gemv}.cu (ATen-free).
 
 #include "../common/fixedpoint_gemm.h"
 #include "../common/gemm_accumulate.h"

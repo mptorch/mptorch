@@ -4,8 +4,8 @@
 // quant_ops.cpp's TORCH_LIBRARY block, and each backend registers its
 // implementations under its own dispatch key in a block like this one, so a
 // call to torch.ops.mptorch.<op> reaches the CPU, CUDA or MPS function
-// according to the device of its tensors. cuda/cuda_ops.cpp and
-// mps/mps_ops.cpp are this file's twins, meta/meta_ops.cpp registers the
+// according to the device of its tensors. cuda/cuda_ops_{conv,gemm,quant}.cpp
+// and mps/mps_ops.cpp are this file's twins, meta/meta_ops.cpp registers the
 // Meta key, and autograd_ops.cpp the Autograd key.
 
 #include "../quant_ops.h"

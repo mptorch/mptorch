@@ -1,7 +1,7 @@
 // The MPS dispatch-key registrations: each op declared in quant_ops.cpp
 // bound to its Apple GPU implementation, the counterpart of cpu/cpu_ops.cpp
-// and cuda/cuda_ops.cpp. Compiled only where setup.py builds the MPS backend
-// (macOS, with a torch built with MPS).
+// and cuda/cuda_ops_{conv,gemm,quant}.cpp. Compiled only where setup.py builds
+// the MPS backend (macOS, with a torch built with MPS).
 //
 // Every op runs as Metal kernels whose results are the CPU backend's bit for
 // bit, stochastic rounding included, except for what gemm.metal documents

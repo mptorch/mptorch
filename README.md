@@ -14,7 +14,8 @@ Quantization is opt-in per tensor and per pass: any format left unset falls back
 
 ### Supported format families
 
-- **`BinaryK`** — The `binaryK` family of floating-point formats from the upcoming IEEE P3109 draft Standard for Arithmetic Formats for Machine Learning (see, for instance, [Fitzgibbon, Wintersteiger and Sarnoff, arXiv:2606.04028](https://arxiv.org/abs/2606.04028)): any *K*-bit float with *P* bits of precision, signed or unsigned, in extended or finite domains. Explicit exponent biases and extra subnormal modes also cover layouts outside P3109, such as OCP E4M3 and E5M2.
+- **`BinaryK`** — The `binaryK` family of floating-point formats from the upcoming IEEE P3109 draft Standard for Arithmetic Formats for Machine Learning (see, for instance, [Fitzgibbon, Wintersteiger and Sarnoff, arXiv:2606.04028](https://arxiv.org/abs/2606.04028)): any *K*-bit float with *P* bits of precision, signed or unsigned, in extended or finite domains, with optional custom exponent biases and subnormal modes.
+- **`OCPFloat`** — Exact Open Compute Project (OCP) floating-point formats following OFP8 rev 1.0 and MX v1.0 (`OFP8_E4M3`, `OFP8_E5M2`, `OCP_E2M3`, `OCP_E3M2`, `OCP_E2M1`), including configurable top-binade reserved codes (`reserved_codes`) and signed-zero preservation (`preserve_neg_zero`).
 - **`SuperFP`** — Supernormal floats that keep a full mantissa in their top binades and use the remaining codes for powers of two below them, trading mantissa precision for dynamic range.
 - **`FixedPoint`** — Arbitrary word and fractional lengths in two's complement, symmetric, or unsigned form, with both elementwise quantizers and exact-sum fixed-point GEMMs.
 - **`BlockFormat`** — Shared-scale block and 2D tile formats with built-in presets for OCP MX (`MXFP8_E4M3`, `MXFP8_E5M2`, `MXFP6_E2M3`, `MXFP6_E3M2`, `MXFP4_E2M1`), NVIDIA `NVFP4`, and block floating point (`bfp`).
@@ -201,13 +202,23 @@ uv sync
 
 Otherwise, a subsequent plain `uv run` sees `USE_CUDA` unset and rebuilds with CUDA again.
 
+### Runtime environment variables
+
+On Linux/CUDA when `triton` is installed, MPTorch also uses optional Triton kernels for FlashAttention-2/3, single-kernel softmax/norms, Hadamard rotations, TorchInductor elementwise quantizer fusion, opt-in low-VRAM load-quantize GEMM fusion, and opt-in `sm_89+` hardware FP8/MXFP8 Tensor Core GEMMs (`tensor_core=True`). On macOS or CPU-only setups, Triton is skipped automatically.
+
+- `MPTORCH_CPU_SIMD=0` — disable CPU SIMD vectorization (AVX-512/AVX2/NEON)
+- `MPTORCH_TRITON=0` — disable all optional Triton CUDA kernels and TorchInductor quantizer lowerings
+- `MPTORCH_TRITON_FUSE_GEMM=1` — enable opt-in Triton load-quantize + carrier FP32 GEMM fusion (default off; ~3× lower extra peak VRAM)
+- `MPTORCH_TRITON_FAST_AUTOTUNE=1` — select one portable Triton tile config instead of running the full autotune sweep (useful in tests/CI)
+- `MPTORCH_INDUCTOR_LOWERING=0` — disable custom TorchInductor lowerings for deterministic elementwise quantizers
+
 ### Running the tests
 
 ```bash
 uv run pytest tests/
 ```
 
-CUDA and MPS tests are automatically skipped on machines without the corresponding GPU.
+CUDA and MPS tests are automatically skipped on machines without the corresponding GPU. See [tests/README.md](tests/README.md) for the test catalog, markers, and conventions.
 
 ## Acknowledgements
 
