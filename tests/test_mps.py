@@ -359,6 +359,8 @@ _SCALED_CASES = [
     (SuperFP(3, 4, 2, 7, prng_bits=8, saturation=SaturationMode.SAT_FINITE), RoundMode.SR),
     (FixedPoint(8, 4, prng_bits=6), RoundMode.SR),
     (FixedPoint(8, 4), RoundMode.RZ),
+    (BinaryK(8, 4, saturation=SaturationMode.SAT_FINITE), RoundMode.RU),
+    (BinaryK(8, 4, saturation=SaturationMode.SAT_FINITE), RoundMode.RO),
 ]
 _SCALED_LAYOUTS = [
     ("tensor", None, (6, 40)),
@@ -369,6 +371,7 @@ _SCALED_GRID = list(
     dict.fromkeys(
         [(c, _SCALED_LAYOUTS[2], torch.float32) for c in _SCALED_CASES]
         + [(c, lay, torch.float32) for c in _SCALED_CASES[:2] for lay in _SCALED_LAYOUTS]
+        + [(c, lay, torch.float32) for c in _SCALED_CASES[-2:] for lay in _SCALED_LAYOUTS]
         + [
             (c, _SCALED_LAYOUTS[0], dt)
             for c in (_SCALED_CASES[0], _SCALED_CASES[1])
@@ -1024,6 +1027,13 @@ BLOCK_FORMATS = {
     "fos_16x16_mae": dataclasses.replace(_SQ_NVFP4, scale_rounding=ScaleRounding.FOUR_OVER_SIX_MAE),
     "sfp4_elem": BlockFormat(SuperFP(1, 2, 1, 1), E8M0, 32),
     "sfp_scale": BlockFormat(MXFP4_E2M1.elem, SuperFP(3, 4, 2, 7), 16),
+    # Four Over Six over a superfp scale, whose candidates the rule decodes
+    "sfp_fos_mse": BlockFormat(
+        MXFP4_E2M1.elem,
+        SuperFP(3, 4, 2, 7),
+        16,
+        scale_rounding=ScaleRounding.FOUR_OVER_SIX_MSE,
+    ),
     # block floating point (``bfp``): fixed-point elements, 8-bit and
     # 12-bit codes (the latter spanning bytes), and one under a 2D tile
     "bfp8": bfp(8, 32),
@@ -1049,7 +1059,7 @@ def _block_input(
     return x.to(dtype)
 
 
-_BLOCK_REP = ("mxfp8", "nvfp4", "fos_mse", "sfp_scale", "bfp12")
+_BLOCK_REP = ("mxfp8", "nvfp4", "fos_mse", "sfp_scale", "sfp_fos_mse", "bfp12")
 _BLOCK_ELEM_GRID = list(
     dict.fromkeys(
         [
@@ -1195,6 +1205,30 @@ def test_block_gemm(pair, kind, rounding_mode):
         _assert_same_words(ref, got)
 
 
+@pytest.mark.parametrize(
+    "pair", [("mxfp8", "mxfp8"), ("fos_16x16_mae", "fos_abs_max")], ids="-".join
+)
+@pytest.mark.parametrize("rounding_mode", [RoundMode.RNE, RoundMode.SR], ids=lambda m: m.name)
+def test_block_gemm_of_operands_packed_on_the_cpu(pair, rounding_mode):
+    """Operands packed on the CPU and moved to MPS multiply to the CPU's
+    words, transposed and square-tiled ones (scales chosen by Four Over Six
+    per 2D tile, against a 1D operand under the rule) included: the packed
+    layout is every backend's."""
+    fa, fb = (BLOCK_FORMATS[p] for p in pair)
+    kw: dict[str, Any] = dict(acc=BinaryK(12, 7, prng_bits=8), rounding=rounding_mode)
+    g = torch.Generator().manual_seed(2)
+    a = torch.randn(2, 21, 80, generator=g)
+    b = torch.randn(80, 19, generator=g)
+    for ta, tb in [(False, False), (True, True)]:
+        pa = block_pack(a, fa, -2 if ta else -1)
+        pb = block_pack(b, fb, -1 if tb else -2)
+        torch.manual_seed(4)
+        ref = block_matmul(pa, pb, **kw)
+        torch.manual_seed(4)
+        got = block_matmul(pa.to("mps"), pb.to("mps"), **kw)
+        _assert_same_words(ref, got)
+
+
 def test_block_ops_refuse_float64():
     """MPS has no float64, so binary64 has no block kernel there."""
     p = block_pack(torch.randn(4, 32, device="mps"), MXFP8_E4M3)
@@ -1271,11 +1305,7 @@ _SUBNORMAL_CASES = {
 }
 
 
-@pytest.mark.parametrize(
-    "rounding_mode",
-    [RoundMode.RNE, RoundMode.RD, RoundMode.RU, RoundMode.SR, RoundMode.SR_B, RoundMode.SR_C],
-    ids=lambda m: m.name,
-)
+@pytest.mark.parametrize("rounding_mode", MODES, ids=lambda m: m.name)
 @pytest.mark.parametrize("case", list(_SUBNORMAL_CASES))
 def test_subnormal_inputs_round_exactly(case, rounding_mode):
     """A binary32 subnormal *input* rounds as on the CPU, in every mode: the

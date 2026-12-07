@@ -14,6 +14,7 @@ copies, saving, compile), what is refused, and ``profile``'s split.
 
 import copy
 import io
+import itertools
 from typing import Any
 
 import pytest
@@ -513,7 +514,9 @@ def test_superfp_mixed_one_entry_palette_matches_single_format(device):
     a, b = _superfp_operands(device)
     prec_idx = torch.zeros(a.shape[0], b.shape[1], dtype=torch.int32, device=device)
 
-    for man_bits, exp_bits, normal_binades, bias in _SUPERFP_GATE_FORMATS:
+    for (man_bits, exp_bits, normal_binades, bias), (sat, dom) in itertools.product(
+        _SUPERFP_GATE_FORMATS, SATURATIONS
+    ):
         out_m = superfp_matmul_mixed(
             a,
             b,
@@ -522,6 +525,8 @@ def test_superfp_mixed_one_entry_palette_matches_single_format(device):
             mul_exp_bits=[exp_bits],
             mul_normal_binades=normal_binades,
             mul_bias=bias,
+            saturation_mode=sat,
+            domain=dom,
         )
         out_s = superfp_matmul(
             a,
@@ -530,8 +535,12 @@ def test_superfp_mixed_one_entry_palette_matches_single_format(device):
             mul_exp_bits=exp_bits,
             mul_normal_binades=normal_binades,
             mul_bias=bias,
+            saturation_mode=sat,
+            domain=dom,
         )
-        assert torch.equal(out_m.view(torch.int32), out_s.view(torch.int32))
+        assert torch.equal(out_m.view(torch.int32), out_s.view(torch.int32)), (
+            f"SuperFP({man_bits}, {exp_bits}, {normal_binades}, {bias}) {sat.name} {dom.name}"
+        )
 
     for scale in (1.0, 12.0, 1e-17):
         sa, sb = _superfp_operands(device, scale=scale)

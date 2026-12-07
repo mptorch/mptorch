@@ -285,12 +285,13 @@ def qsum(
         keepdim: Keep reduced dimensions with size 1. Default: ``False``.
         grad_quant: Rounds the backward-pass gradient. Accepts a
             :class:`~mptorch.quant.Quant` (with its carrier unset or matching
-            ``mac.carrier``), another callable, or ``None``. Default: ``None``.
+            ``mac.carrier``), a :class:`~mptorch.Number` (converted to
+            ``Quant(fmt)``), another callable, or ``None``. Default: ``None``.
 
     Raises:
         TypeError: For a non-float tensor under a mac, a block format, or a
-            ``grad_quant`` slot that is neither a ``Quant`` nor a callable (pass
-            ``Quant(fmt)`` rather than a bare format).
+            ``grad_quant`` slot that is neither a ``Quant``, a format nor a
+            callable.
         ValueError: If ``mac`` contains a palette.
 
     Example::
@@ -338,12 +339,11 @@ def qmean(
             :class:`~mptorch.Number`, or ``None``). Default: ``None``.
         keepdim: Keep reduced dimensions with size 1, as in :func:`qsum`.
             Default: ``False``.
-        quant: Rounds the mean quotient. Accepts a :class:`~mptorch.quant.Quant`,
-            another callable, or ``None``. Default: ``None`` (PyTorch division in the
-            dtype of ``x``).
-        grad_quant: Rounds the backward-pass gradient. Accepts a
-            :class:`~mptorch.quant.Quant`, another callable, or ``None``.
-            Default: ``None``.
+        quant: Rounds the mean quotient. Accepts a :class:`~mptorch.quant.Quant`, a
+            :class:`~mptorch.Number` (converted to ``Quant(fmt)``), another callable,
+            or ``None``. Default: ``None`` (PyTorch division in the dtype of ``x``).
+        grad_quant: Rounds the backward-pass gradient. Accepts the same as
+            ``quant``. Default: ``None``.
 
     Raises:
         TypeError: As in :func:`qsum`.

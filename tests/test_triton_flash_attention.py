@@ -386,3 +386,32 @@ def test_triton_flash_fp8_tensorcore_fwd_bwd_and_compile(scaled):
     torch.testing.assert_close(dq_tc, dq_ref, rtol=3e-2, atol=1e-2 * scale_in)
     torch.testing.assert_close(dk_tc, dk_ref, rtol=3e-2, atol=1e-2 * scale_in)
     torch.testing.assert_close(dv_tc, dv_ref, rtol=3e-2, atol=1e-2 * scale_in)
+
+
+@pytest.mark.parametrize("granularity", ["tensor", "row"])
+def test_triton_flash_scaled_quant_nan_propagates_to_scale(granularity, monkeypatch):
+    """Inline ScaledQuant in Triton FlashAttention propagates NaN in amax, so a
+    tile/row holding a NaN falls back to scale=1.0 like ScaledQuant._scale
+    rather than rescaling finite elements (which NaN-ignoring tl.max does)."""
+    torch.manual_seed(0)
+    q = torch.randn(1, 1, 64, 64, device="cuda")
+    k = torch.randn(1, 1, 64, 64, device="cuda")
+    # Values > OFP8_E4M3.max_finite (448): scale=1 saturates them to 448,
+    # whereas ignoring NaN in amax would scale them cleanly to ~1000.
+    v = torch.full((1, 1, 64, 64), 1000.0, device="cuda")
+    v[0, 0, 0, 0] = float("nan")
+
+    sq = ScaledQuant(OFP8_E4M3, granularity=granularity)
+    af = AttentionFormats(
+        pv=GemmFormats(weight_quant=sq, fwd_mac=FusedMac(None)),
+        flash=FlashFormats(block_q=64, block_kv=64),
+    )
+
+    monkeypatch.setenv("MPTORCH_TRITON", "1")
+    out_tri = qattention(q, k, v, af)
+    monkeypatch.setenv("MPTORCH_TRITON", "0")
+    out_ref = qattention(q, k, v, af)
+
+    assert torch.isnan(out_tri[0, 0, :, 0]).all()
+    assert torch.isnan(out_ref[0, 0, :, 0]).all()
+    torch.testing.assert_close(out_tri[0, 0, :, 1:], out_ref[0, 0, :, 1:], rtol=1e-3, atol=1e-2)

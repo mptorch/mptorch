@@ -394,6 +394,10 @@ def triton_fused_quant_gemm_2d(
         b_ints,
         b_floats,
     ).squeeze(0)
+    # detach(): a view of the op's result, returned from a layer's autograd
+    # Function, would refuse an in-place op after the layer (factories/_hooks.py's
+    # _unviewed says why); nothing else refers to the result.
+    out = out.detach()
     if bias is not None and fuse_bias is None:
         return out + bias
     return out
@@ -412,17 +416,21 @@ def triton_fused_quant_gemm_nd(
 ) -> torch.Tensor:
     """Run the fused Triton load-quantize + carrier GEMM on 2D or batched ND tensors."""
     if a.dim() == 2 and b.dim() == 2:
-        return _triton_fused_quant_gemm_op(
-            a.unsqueeze(0),
-            b.unsqueeze(0),
-            None,
-            trans_a,
-            trans_b,
-            a_ints,
-            a_floats,
-            b_ints,
-            b_floats,
-        ).squeeze(0)
+        return (
+            _triton_fused_quant_gemm_op(
+                a.unsqueeze(0),
+                b.unsqueeze(0),
+                None,
+                trans_a,
+                trans_b,
+                a_ints,
+                a_floats,
+                b_ints,
+                b_floats,
+            )
+            .squeeze(0)
+            .detach()
+        )
     batch_shape = torch.broadcast_shapes(a.shape[:-2], b.shape[:-2])
     a_exp = a.expand(*batch_shape, a.shape[-2], a.shape[-1])
     b_exp = b.expand(*batch_shape, b.shape[-2], b.shape[-1])
@@ -444,4 +452,4 @@ def triton_fused_quant_gemm_nd(
         b_ints,
         b_floats,
     )
-    return out.reshape(*batch_shape, out.shape[1], out.shape[2])
+    return out.reshape(*batch_shape, out.shape[1], out.shape[2]).detach()

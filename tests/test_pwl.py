@@ -207,7 +207,7 @@ def test_tier1_a_fine_table_is_the_activation(device):
         (t_silu, qsilu, F.silu),
         (t_gelu, qgelu, F.gelu),
     ):
-        assert table.fit_error is not None and table.fit_error < 1e-4
+        assert table.fit_error is not None and table.fit_error < 3e-5
         bound = table.fit_error * 1.01 + 2e-6
         torch.testing.assert_close(
             op(x, ActivationFormats(table=table)), ref(x), rtol=0, atol=bound

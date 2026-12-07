@@ -457,8 +457,6 @@ _MISALIGNED_GRID = [
 @pytest.mark.parametrize("device", available_devices)
 @pytest.mark.parametrize("op,dtype,round_mode", _MISALIGNED_GRID, ids=str)
 def test_a_contiguous_view_off_a_16_byte_boundary(device, op, dtype, round_mode):
-    if device == "mps" and dtype is torch.float64:
-        pytest.skip("MPS has no float64")
     """A contiguous view that starts off a 16-byte boundary quantizes as its copy.
 
     ``x[k:]`` is contiguous and starts ``k`` elements into its storage, which
@@ -467,6 +465,8 @@ def test_a_contiguous_view_off_a_16_byte_boundary(device, op, dtype, round_mode)
     view in place is a misaligned-address fault that poisons the CUDA context,
     so the entry point must copy it (``csrc/cuda/vector_load.h``). SR draws are
     included: the copy must not move an element's index."""
+    if device == "mps" and dtype is torch.float64:
+        pytest.skip("MPS has no float64")
     kw = dict(rounding_mode=round_mode, prng_bits=4 if round_mode.is_stochastic else 0)
     storage = (torch.randn(4099 + 3, device=device) * 8).to(dtype)
     for k in (1, 2, 3):

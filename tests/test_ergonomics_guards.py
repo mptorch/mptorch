@@ -1,6 +1,7 @@
 """Tests for API ergonomics guards, default checks, and auto-conversions."""
 
 import dataclasses
+import pickle
 import warnings
 from typing import Any
 
@@ -271,6 +272,40 @@ def test_pointwise_pwl_and_reduce_accept_bare_formats():
     xg = x.clone().requires_grad_(True)
     qsum(xg, 0, grad_quant=fmt).backward()
     assert xg.grad is not None
+
+
+def test_bare_formats_compile_once():
+    """A bare format resolves to a ``Quant`` once, kept on the format object.
+    A compiled call reads it under ``fullgraph``, gives the eager words, and
+    stays one graph while eager calls resolve other formats (a read of the
+    module cache recompiled at every new format). A format no eager call has
+    resolved raises inside the trace, naming the fix, and the kept ``Quant``
+    stays out of the format's pickle."""
+    from torch._dynamo.testing import CompileCounterWithBackend
+
+    fmt = BinaryK(8, 4)
+    x = torch.rand(64) + 0.5
+    y = torch.rand(64) + 0.5
+
+    def f(a, b):
+        return qmul(qadd(a, b, fmt), b, fmt)
+
+    want = f(x, y)
+    torch._dynamo.reset()
+    counter = CompileCounterWithBackend("aot_eager")
+    compiled = torch.compile(f, backend=counter, fullgraph=True)
+    for P in (3, 5, 6):
+        assert torch.equal(compiled(x, y), want)
+        qadd(x, y, BinaryK(8, P))  # resolves another format
+    assert counter.frame_count == 1
+
+    unseen = BinaryK(9, 4)
+    with pytest.raises(Exception, match=r"build Quant\(fmt\) outside the compiled code"):
+        torch.compile(lambda a, b: qadd(a, b, unseen), backend="aot_eager", fullgraph=True)(x, y)
+
+    back = pickle.loads(pickle.dumps(fmt))
+    assert back == fmt and "_resolved_quant" not in vars(back)
+    assert torch.equal(qmul(qadd(x, y, back), y, back), want)
 
 
 # --- ScaledQuant SAT_NONE peak-overflow warning ---------------------------------------------

@@ -75,20 +75,38 @@ _SAME: Any = object()
 
 Slot = Callable[[torch.Tensor], torch.Tensor] | Number | None
 
-# Plain-dict cache for bare ``Number`` formats passed directly to pointwise,
-# PWL, and reduction functional ops (avoiding ``lru_cache``, which triggers a
-# Dynamo trace notice, while keeping repeated calls as fast as passing a
-# pre-built ``Quant``).
+# A bare ``Number`` passed to a pointwise, PWL or reduction function resolves
+# to ``Quant(fmt)`` once, so repeated calls cost what a pre-built ``Quant``
+# costs. The ``Quant`` is kept on the format object (``Number.__getstate__``
+# leaves it out of pickles and copies), and that is all a compiled call reads:
+# a read of the module dict makes Dynamo guard on its size, so every format
+# resolved anywhere recompiled every compiled function that had resolved one.
+# The dict, keyed by equality, serves formats built afresh at each eager call.
+# Not ``lru_cache``: Dynamo traces through it, and a ``Quant`` cannot be built
+# in a trace.
 _QUANT_CACHE: dict[Number, Quant] = {}
 
 
 def _cached_quant(fmt: Number) -> Quant:
+    q = fmt.__dict__.get("_resolved_quant")
+    if q is not None:
+        return q
     q = _QUANT_CACHE.get(fmt)
+    if torch.compiler.is_compiling():
+        if q is None:
+            raise TypeError(
+                # The class name: a dataclass repr calls a builtin Dynamo cannot trace.
+                f"a bare {type(fmt).__name__} reaches a pointwise slot inside torch.compile "
+                "before an eager call resolved it, and a Quant cannot be built in a trace: "
+                "build Quant(fmt) outside the compiled code and pass that"
+            )
+        return q
     if q is None:
         q = Quant(fmt)
         if len(_QUANT_CACHE) >= 256:
             _QUANT_CACHE.clear()
         _QUANT_CACHE[fmt] = q
+    object.__setattr__(fmt, "_resolved_quant", q)
     return q
 
 

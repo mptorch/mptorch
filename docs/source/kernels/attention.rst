@@ -218,7 +218,10 @@ Tiling, batching, backward, and restrictions
   inline SRAM per-tile / per-row ``ScaledQuant`` (FlashAttention-3 style dynamic
   scaling), inline ``SoftmaxFormats`` / ``scores`` / ``FlashFormats`` pointwise
   slots, and opt-in ``sm_89+`` hardware FP8 Tensor Core ``Q@K^T`` and ``P@V``
-  (``tensor_core=True``).
+  (``tensor_core=True``). Its words are its own: it takes recipes whose
+  softmax sums are the carrier's, which it adds with ``tl.sum`` where the tile
+  loop adds with ``torch.sum``, and it folds each tile's ``P@V`` into the
+  rescaled accumulator. Set ``MPTORCH_TRITON=0`` for the tile loop's words.
 - **Automatic batched-tile fast path:** When both GEMMs and softmax sums use
   MPTorch macs (use ``FusedMac(None)`` for carrier-precision GEMMs) and every
   quantizer slot is a deterministic elementwise :class:`~mptorch.quant.Quant`,

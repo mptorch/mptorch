@@ -266,3 +266,115 @@ def test_qlinear_fused_directed_rounding_bit_exact(device, fmt, rm, monkeypatch)
         monkeypatch.setenv("MPTORCH_TRITON_FUSE_GEMM", "0")
         y_ref = layer(x)
     _assert_bit_equal(y_fused, y_ref)
+
+
+def _fused_kernel_ran(fn) -> bool | None:
+    """Whether ``fn`` launched the fused Triton GEMM, or ``None`` when the
+    profiler records no CUDA activity."""
+    from torch.profiler import ProfilerActivity, profile
+
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        fn()
+        torch.cuda.synchronize()
+    names = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
+    return any("_fused_quant_gemm_kernel" in n for n in names) if names else None
+
+
+@pytest.mark.parametrize("device", cuda_devices)
+@pytest.mark.parametrize("layer_kind", ["linear", "matmul"])
+@pytest.mark.parametrize("batched", [False, True])
+def test_an_in_place_op_after_a_fused_layer(device, layer_kind, batched, monkeypatch):
+    """The fused path returns a tensor autograd does not take for a view of a
+    Function's output, so an in-place activation after the layer works and
+    the gradients are the unfused path's, word for word."""
+    q = Quant(BinaryK(8, 4, saturation=SAT))
+    gf = GemmFormats(
+        fwd_mac=FusedMac(None),
+        igrad_mac=FusedMac(None),
+        wgrad_mac=FusedMac(None),
+        input_quant=q,
+        weight_quant=q,
+        recompute_input=True,
+        recompute_weight=True,
+    )
+    lead = (3,) if batched else ()
+    torch.manual_seed(31)
+    if layer_kind == "linear":
+        layer = QLinear(137, 53, device=device, formats=gf)
+        args = [torch.randn(*lead, 19, 137, device=device)]
+    else:
+        layer = QMatmul(formats=gf).to(device)
+        args = [
+            torch.randn(*lead, 19, 37, device=device),
+            torch.randn(*lead, 37, 23, device=device),
+        ]
+
+    results = {}
+    for fuse in ("1", "0"):
+        monkeypatch.setenv("MPTORCH_TRITON_FUSE_GEMM", fuse)
+        leaves = [t.detach().clone().requires_grad_() for t in args]
+        if layer_kind == "linear":
+            layer.zero_grad(set_to_none=True)
+        out: list[torch.Tensor] = []
+
+        def step(leaves=leaves, out=out) -> None:
+            y = torch.relu_(layer(*leaves))
+            y.sum().backward()
+            out.append(y)
+
+        ran = _fused_kernel_ran(step)
+        if ran is not None:
+            assert ran == (fuse == "1")
+        grads = [t.grad for t in leaves]
+        if isinstance(layer, QLinear):
+            grads.append(layer.weight.grad)
+        results[fuse] = (out[0].detach(), grads)
+    (y1, g1), (y0, g0) = results["1"], results["0"]
+    _assert_bit_equal(y1, y0)
+    for a, b in zip(g1, g0, strict=True):
+        assert a is not None and b is not None
+        _assert_bit_equal(a, b)
+
+
+def _config_ids():
+    from mptorch.quant._triton.fused_gemm import _FUSED_GEMM_CONFIGS
+
+    return [
+        "x".join(str(c.kwargs[k]) for k in ("BLOCK_M", "BLOCK_N", "BLOCK_K"))
+        + f"-s{c.num_stages}w{c.num_warps}"
+        for c in _FUSED_GEMM_CONFIGS
+    ]
+
+
+@pytest.mark.parametrize("device", cuda_devices)
+@pytest.mark.parametrize("config", range(len(_config_ids())), ids=_config_ids())
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_every_autotune_config_gives_the_same_words(device, config, dtype, monkeypatch):
+    """Each of the autotuner's tile schedules gives the unfused path's words.
+    The suite's ``MPTORCH_TRITON_FAST_AUTOTUNE=1`` keeps only the last
+    config, and a user's autotuning may pick any of them: ``tl.dot`` in IEEE
+    float32 adds K in order whatever ``BLOCK_K`` is. The shape leaves a
+    partial tile on every axis of every config."""
+    from mptorch.quant._triton import fused_gemm
+
+    cfg = fused_gemm._FUSED_GEMM_CONFIGS[config]
+    monkeypatch.setattr(fused_gemm._fused_quant_gemm_kernel, "configs", [cfg])
+    torch.manual_seed(23)
+    gf = GemmFormats(
+        fwd_mac=FusedMac(None),
+        input_quant=Quant(OFP8_E4M3),
+        weight_quant=Quant(BinaryK(8, 4, saturation=SAT)),
+    )
+    layer = QLinear(137, 133, device=device, dtype=dtype, formats=gf)
+    x = torch.randn(3, 45, 137, device=device, dtype=dtype) * 0.25
+
+    with torch.no_grad():
+        monkeypatch.setenv("MPTORCH_TRITON_FUSE_GEMM", "1")
+        out = []
+        ran = _fused_kernel_ran(lambda: out.append(layer(x)))
+        if ran is not None:
+            assert ran
+        monkeypatch.setenv("MPTORCH_TRITON_FUSE_GEMM", "0")
+        want = layer(x)
+
+    _assert_bit_equal(out[0], want)

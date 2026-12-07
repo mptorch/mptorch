@@ -234,7 +234,9 @@ def test_inductor_fuses_superfp_and_directed_no_fallback(device):
         torch._dynamo.reset()
 
         def fn(t, _q=q):
-            return _q(t * 1.25 + 0.5)
+            # Single addition (not a*b+c) so bit-identity does not depend on
+            # Inductor contracting user arithmetic into an FMA.
+            return _q(t + 0.5)
 
         compiled = torch.compile(fn, fullgraph=True)
         _assert_same_bits(compiled(x), fn(x))
@@ -261,3 +263,40 @@ def test_inductor_fallback_sr_and_fp64(device):
         torch.compile(q64, fullgraph=True)(x64).view(torch.int64),
         q64(x64).view(torch.int64),
     )
+
+
+@pytest.mark.parametrize("device", cuda_devices)
+def test_every_saturation_code_lowers_as_the_kernels_decode_it(device):
+    """A raw op call carries any saturation code, including the pairs the
+    format classes normalize away (code 5, SatPropagate in the finite domain,
+    which the kernels decode as SatFinite: ``common/modes.h``'s
+    ``saturation_of``). Compiled must match eager for each, in every lowered
+    mode."""
+    torch._dynamo.reset()
+    x = _special_and_random(device, torch.float32)
+    ops = torch.ops.mptorch
+    codes = (0, 1, 2, 4, 5, 6)
+    binary_modes = [RoundMode.RNE, RoundMode.RNA, RoundMode.RU, RoundMode.RD, RoundMode.RZ]
+
+    def fn(t):
+        outs = []
+        for code in codes:
+            for rm in binary_modes:
+                outs.append(ops.binaryK_quant(t, 8, 4, 7, 0, True, rm.value, code, 0))
+            outs.append(ops.superfp_quant(t, 3, 4, 4, 7, 0, True, RoundMode.RNE.value, code))
+            outs.append(ops.ocp_quant(t, 3, 4, 7, 1, 0, RoundMode.RNE.value, code, True))
+        return tuple(outs)
+
+    want = fn(x)
+    got = torch.compile(fn, fullgraph=True)(x)
+    labels = [
+        f"code {code} {kind}"
+        for code in codes
+        for kind in [f"binaryK {rm.name}" for rm in binary_modes] + ["superfp", "ocp"]
+    ]
+    moved = [
+        lab
+        for lab, g, w in zip(labels, got, want, strict=True)
+        if not torch.equal(g.view(torch.int32), w.view(torch.int32))
+    ]
+    assert not moved, f"compiled differs from eager: {moved}"

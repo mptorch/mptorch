@@ -639,11 +639,11 @@ def qpwl(
         x: Input floating-point tensor.
         table: Piecewise-linear lookup table to evaluate.
         quant: Rounds the forward-pass output. Accepts a
-            :class:`~mptorch.quant.Quant`, a callable, or ``None``, as in
-            :func:`~mptorch.quant.qmul`. Default: ``None``.
-        grad_quant: Rounds the backward-pass input gradient. Accepts a
-            :class:`~mptorch.quant.Quant`, a callable, or ``None``, as in
-            :func:`~mptorch.quant.qmul`. Default: ``None``.
+            :class:`~mptorch.quant.Quant`, a :class:`~mptorch.Number` (converted to
+            ``Quant(fmt)``), a callable, or ``None``, as in :func:`~mptorch.quant.qmul`.
+            Default: ``None``.
+        grad_quant: Rounds the backward-pass input gradient. Accepts the same as
+            ``quant``. Default: ``None``.
         derivative: Optional backward callable ``derivative(g, x)``. Default: ``None``.
         carrier: Carrier dtype for computation and rounding, as in
             :func:`~mptorch.quant.qmul`. Default: ``None``.
@@ -652,8 +652,8 @@ def qpwl(
         Tensor: Evaluated tensor with the dtype and shape of ``x``.
 
     Raises:
-        TypeError: If ``table`` is not a ``PWLTable``, or if a bare format is passed
-            in a slot.
+        TypeError: If ``table`` is not a ``PWLTable``, or if a slot is none of the
+            above.
         ValueError: For an ``rsqrt`` table, which is used via ``NormFormats.inverse``.
 
     Example::

@@ -95,7 +95,8 @@ class QAffineFormats(nn.Module):
         compact_saved: If ``True``, a saved ``float32`` quantized operand whose
             format fits losslessly in ``float16`` or ``bfloat16`` is stored in
             that 16-bit dtype and widened back in backward, halving saved
-            activation memory without changing any bit of any gradient.
+            activation memory without changing any gradient word but a NaN's
+            (whose payload PyTorch's 16-bit conversions drop).
             Default: ``True``
 
     Example::

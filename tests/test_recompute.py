@@ -28,7 +28,7 @@ import pytest
 import torch
 from torch import nn
 
-from mptorch import MXFP8_E4M3, NVFP4, BinaryK, FixedPoint, RoundMode
+from mptorch import MXFP8_E4M3, NVFP4, OCP_E2M1, OFP8_E4M3, BinaryK, FixedPoint, RoundMode, SuperFP
 from mptorch.quant import (
     BlockQuant,
     GemmFormats,
@@ -51,6 +51,7 @@ from mptorch.quant import (
     matmul_formats,
 )
 from mptorch.quant.modules import _saved
+from mptorch.quant.modules._saved import _compact_dtype
 from tests.markers import available_devices, requires_cuda
 
 KINDS = ["linear", "conv1d", "conv2d", "conv3d", "matmul"]
@@ -433,6 +434,9 @@ def test_held_bytes_drop_by_the_quantized_copies():
         (BinaryK(8, 2), torch.bfloat16),
         (BinaryK(15, 8), torch.bfloat16),
         (FixedPoint(8, 4), torch.float16),
+        (OFP8_E4M3, torch.float16),
+        (OCP_E2M1, torch.float16),
+        (SuperFP(3, 4, 2, 7), torch.bfloat16),  # supernormals below float16's 2^-24
         (BinaryK(16, 11), torch.float32),  # P3109 bias=16 reaches 2^-25, below float16's 2^-24
         (BinaryK(16, 8), torch.float32),  # P3109 bias=128 reaches 2^-134, below bfloat16's 2^-133
         (BinaryK(16, 12), torch.float32),
@@ -476,6 +480,37 @@ def test_compact_saved_is_bit_identical(device, kind, rounding):
         f_off = _formats(kind, q, (False, False))
         f_off.compact_saved = False
         _equal(_step(kind, device, f_on), _step(kind, device, f_off))
+
+
+@pytest.mark.parametrize("device", available_devices)
+@pytest.mark.parametrize("fmt", [BinaryK(8, 4), BinaryK(8, 2)], ids=["float16", "bfloat16"])
+def test_compact_saved_keeps_every_word_but_nans(device, fmt):
+    """A NaN in a compacted saved copy stays a NaN in the same place, and
+    every other gradient word is the uncompacted one's. The NaN's own word is
+    not kept: PyTorch's conversion to float16 drops its payload (to bfloat16,
+    its sign too), and the CPU's arithmetic carries the operand's NaN into
+    the result."""
+    x = torch.randn(4, 8)
+    x.view(torch.int32)[1, 2] = 0x7FC01234  # quiet, with a payload
+    x.view(torch.int32)[2, 5] = 0x7FC01234 - (1 << 31)  # and negative
+    grads = {}
+    for compact in (True, False):
+        f = _formats("linear", Quant(fmt), (False, False))
+        f.compact_saved = compact
+        layer, _, _ = _layer("linear", device, f)
+        xc = x.to(device).requires_grad_()
+        out = layer(xc)
+        assert out.grad_fn.saved_tensors[0].dtype is (
+            _compact_dtype(Quant(fmt), torch.float32) if compact else torch.float32
+        )
+        out.backward(torch.ones_like(out))
+        assert layer.weight.grad is not None
+        grads[compact] = layer.weight.grad
+    on, off = grads[True], grads[False]
+    assert on.isnan().any()
+    assert torch.equal(on.isnan(), off.isnan())
+    keep = ~on.isnan()
+    assert torch.equal(on[keep].view(torch.int32), off[keep].view(torch.int32))
 
 
 def test_compact_saved_gemm_formats_and_rotation():

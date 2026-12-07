@@ -141,7 +141,9 @@ def _compact_dtype(q: object, dtype: torch.dtype) -> torch.dtype | None:
     wrapped in ``Quantizer``, ``_CountingQuant``, or ``_RotatedQuant``, where
     ``Quant`` is the final step) qualify. ``_QuantSpec.result_stored[0]``
     records every narrower dtype that cannot hold the format's entire value
-    set, so absence from that dict guarantees bit-exact round-tripping.
+    set, so absence from that dict guarantees that every value round-trips
+    word for word. A NaN stays a NaN but loses its payload (and, through
+    ``bfloat16``, its sign): PyTorch's conversions make it their own.
     """
     if dtype is not torch.float32:
         return None

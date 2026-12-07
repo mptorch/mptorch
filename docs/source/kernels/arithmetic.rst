@@ -34,7 +34,9 @@ to different formats:
 
 ``SplitMac(mul, acc)`` requires ``acc`` explicitly; passing ``acc=None`` leaves
 the running sum unrounded in the carrier:
-:math:`s_k = s_{k-1} + Q_{\text{mul}}(a_{ik} b_{kj})`.
+:math:`s_k = s_{k-1} + Q_{\text{mul}}(a_{ik} b_{kj})`. Earlier versions took a
+missing ``acc`` to be ``mul``; ``SplitMac(fmt)`` now raises a ``TypeError``, and
+``SplitMac(fmt, fmt)`` is that mac.
 
 **FusedMac:** Each step performs a single fused multiply-add rounded once,
 modeling a hardware FMA unit:
@@ -59,6 +61,11 @@ A few general rules apply to both policies:
 - **Carrier fallback.** Every operation not rounded by a format runs in the
   active carrier—``binary32`` for ``float32``/``float16``/``bfloat16`` and
   ``binary64`` for ``float64`` (or whenever ``carrier=torch.float64`` is set).
+  On CUDA carrier GEMMs (``acc=None``, ``M > 1``), when ``K`` is not a multiple
+  of the 16-element tile width, zero-padded tail steps fold an exact ``-0.0``
+  sum (e.g., an all-zero dot product whose final term underflows negatively) to
+  ``+0.0`` via ``fma(+0.0, +0.0, -0.0)``; quantized accumulators use unsigned
+  zero and are unaffected.
 
 The next two snippets verify ``SplitMac`` and ``FusedMac`` bit for bit against
 manual step-by-step reference loops:

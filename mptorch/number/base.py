@@ -41,6 +41,15 @@ class Number:
         True
     """
 
+    def __getstate__(self) -> dict[str, object]:
+        # The fields only: a pointwise call keeps the Quant it resolved a bare
+        # format to on the format object (``_resolved_quant``), and a Quant
+        # holds torch op handles, which do not pickle. Pickle, copy and
+        # deepcopy all take this state; the Quant is rebuilt when next needed.
+        state = dict(self.__dict__)
+        state.pop("_resolved_quant", None)
+        return state
+
 
 @dataclass(frozen=True)
 class FloatFormat(Number):

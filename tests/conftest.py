@@ -4,10 +4,11 @@ import pytest
 import torch
 
 # Triton 3.9 contracts a multiply and an add into an FMA in the kernels Inductor
-# generates around the ops (our kernels are not Triton's), unless told
-# otherwise, and warns that 3.10 stops by default. The suite takes 3.10's
-# default now, which is also eager's: eager runs the two as separate kernels.
-# Triton reads it when it compiles a kernel, after this module is imported.
+# generates around the ops, unless told otherwise, and warns that 3.10 stops by
+# default. The suite takes 3.10's default now, which is also eager's: eager runs
+# the two as separate kernels. Triton reads it when it compiles a kernel, after
+# this module is imported. mptorch's own Triton kernels must give the same words
+# either way: test_triton_contraction.py runs their exact tests with it on.
 os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "0")
 # Collapse Triton autotune grids to one config during unit tests so small test
 # shapes do not compile and benchmark every tile schedule from scratch.

@@ -53,7 +53,7 @@ Layer, GEMM, reduction, and activation tests follow a three-tier structure:
 | `fixedpoint_gemm_reference.py` | Exact `Fraction`-based step-by-step reference for fixed-point GEMM and stochastic rounding. |
 | `models.py` | Small Hugging Face–style transformer/vision models (Llama, GPT-2, ViT) used by instrumentation and compile tests. |
 
-## Test File Catalog (76)
+## Test File Catalog (78)
 
 ### Elementwise Quantizers & Number Formats (15)
 
@@ -86,7 +86,7 @@ Layer, GEMM, reduction, and activation tests follow a three-tier structure:
 | `test_cast_fast_paths.py` | CPU vs. CUDA bit-for-bit parity across Veltkamp float fast paths and integer fallback paths in binary32 and binary64. |
 | `test_cpu_simd.py` | CPU SIMD (AVX2/NEON) vector loops matching scalar reference loops word for word. |
 
-### GEMM, Accumulators & Fixed-Point Arithmetic (11)
+### GEMM, Accumulators & Fixed-Point Arithmetic (12)
 
 | File | What It Tests |
 | --- | --- |
@@ -100,7 +100,8 @@ Layer, GEMM, reduction, and activation tests follow a three-tier structure:
 | `test_fixedpoint_layers.py` | High-level Python API (`QLinear`, `QConv*d`, `QMatmul`, `Recipe`, `convert`, `simulate`) with `FixedPoint` MACs. |
 | `test_cpu_tile_state.py` | CPU GEMM per-output-element tile-state handling across edge shapes and accumulators. |
 | `test_gemm_grid_limits.py` | CUDA GEMM launches exceeding hardware `gridDim` limits (large batch / M / N chunking). |
-| `test_regblock_extended.py` | CUDA vs. CPU bit-for-bit parity for extended register-blocked GEMM (all formats, rounding modes, KAHAN/BLOCK/TREE, odd carrier, cross-family, palettes). |
+| `test_regblock_extended.py` | CUDA vs. CPU bit-for-bit parity for register-blocked SuperFP, block-format, fixed-point and directed binaryK GEMMs, implicit-GEMM `QConv1d/2d/3d`, and the M == 1 GEMV under `qsum`/`qmean`. |
+| `test_regblock_gates.py` | CUDA vs. CPU bit-for-bit parity at shapes past the fast kernels' launch gates (partial tiles, float4 loads, transposed, misaligned, batched broadcast, float16/bfloat16; NaN, infinity and wide-range data), each case checking through `torch.profiler` that the kernel it names ran. |
 
 ### Block Formats & Rotations (6)
 
@@ -159,14 +160,15 @@ Layer, GEMM, reduction, and activation tests follow a three-tier structure:
 | `test_compile_instrument.py` | `simulate` and converted models (Llama, GPT-2, ViT) compiling in fullgraph under `torch.compile`. |
 | `test_inductor_lowering.py` | Custom TorchInductor lowerings for elementwise quantizers (bit-for-bit parity and horizontal/vertical fusion). |
 
-### Optional Triton CUDA Kernels (5)
+### Optional Triton CUDA Kernels (6)
 
 | File | What It Tests |
 | --- | --- |
 | `test_triton_fused_gemm.py` | Fused load-quantize + carrier FP32 GEMM (`FusedMac(None)`): bit-for-bit parity, VRAM savings, `opcheck`, and `torch.compile`. |
 | `test_triton_tensorcore.py` | Opt-in FP8 and MXFP8 Tensor Core GEMMs (`tensor_core=True`, `sm_89+`): accuracy, `ScaledQuant` epilogue, `opcheck`, `torch.compile`, and autotune config validation. |
-| `test_triton_flash_attention.py` | Triton FlashAttention-2 forward/backward parity (causal, GQA, custom formats), `opcheck`, and `torch.compile`. |
-| `test_triton_norm.py` | Single-kernel Triton `qsoftmax`, `qlayernorm`, `qrmsnorm`, and `qgroupnorm` bit-exact forward/backward parity, `opcheck`, and `torch.compile`. |
+| `test_triton_flash_attention.py` | Triton FlashAttention-2 forward/backward against the tile loop within a tolerance (its row sums are `tl.sum`'s, the loop's `torch.sum`'s), causal, GQA, custom formats, `opcheck`, and `torch.compile`. |
+| `test_triton_norm.py` | Single-kernel Triton `qsoftmax`, `qlayernorm`, `qrmsnorm`, and `qgroupnorm`: bit-exact forward (rows with NaN and infinities included), backward within a tolerance (it recomputes the unrounded statistics in its own order), `opcheck`, and `torch.compile`. |
+| `test_triton_contraction.py` | The bit-exact Triton modules run again in a child process with Triton's default FP contraction on, which `conftest.py` turns off for the suite. |
 | `test_triton_hadamard.py` | Single-kernel Triton Hadamard rotation and fused rotated quantization parity, VRAM savings, `opcheck`, and `torch.compile`. |
 
 ### Apple Silicon MPS Backend Parity (2)

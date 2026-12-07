@@ -376,9 +376,14 @@ Controlled by ``compact_saved`` on :class:`~mptorch.quant.QAffineFormats`,
   out-of-place :class:`~mptorch.quant.Quant` slots (including ones wrapped in
   ``Quantizer``, rotation, or event counting) whose target format fits
   completely inside ``float16`` or ``bfloat16`` with zero storage findings
-  (such as ``BinaryK(8, 4)``, ``E4M3``, ``E5M2``, ``BinaryK(16, 11)``, or
-  ``FixedPoint(8, 4)``). Narrowing and widening therefore preserve every bit of
-  every gradient while halving saved activation memory.
+  (such as ``BinaryK(8, 4)``, ``E4M3``, ``E5M2``, ``OFP8_E4M3``, or
+  ``FixedPoint(8, 4)``; not ``BinaryK(16, 11)``, whose smallest value
+  :math:`2^{-25}` is below ``float16``'s). Narrowing and widening therefore
+  preserve every gradient word but a NaN's while halving saved activation
+  memory: a NaN keeps its place, but PyTorch's conversion to ``float16`` drops
+  its payload, and to ``bfloat16`` its sign as well, which the CPU's arithmetic
+  then carries into the gradient's NaNs (CUDA's arithmetic makes every NaN its
+  canonical one anyway).
 - **When it does not apply:** ``ScaledQuant``, ``BlockQuant``, non-``float32``
   tensors, formats that do not fit losslessly in ``float16`` or ``bfloat16``,
   and custom callables keep their original dtype. Pass ``compact_saved=False``

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import torch
 import triton
 import triton.language as tl
 
@@ -131,15 +132,34 @@ _DIR_FP_KIND = {
 }
 
 
+_UNENCODED = object()
+
+
 def encode_det_slot(slot: Any) -> tuple[tuple[int, ...], tuple[float, ...]] | None:
     """Encode a deterministic binary32 ``Quant`` slot (RNE or directed) into flat
-    constexpr-safe tuples, or return ``None`` if unsupported."""
+    constexpr-safe tuples, or return ``None`` if unsupported.
+
+    The encoding depends only on the slot's frozen fields, so it is built once
+    per slot and kept in the slot's ``__dict__`` beside its resolved ``_spec``
+    (rebuilding it cost 1-3.6 us a slot, several slots a call). While Dynamo
+    traces, it is built without being kept: the trace runs once, and keeping
+    it would be a mutation in the traced code."""
     from mptorch.quant.mac import Quant
 
     if slot is None:
         return EMPTY_SLOT_INTS, EMPTY_SLOT_FLOATS
     if type(slot) is not Quant or slot.inplace:
         return None
+    if torch.compiler.is_compiling():
+        return _encode_det_slot(slot)
+    enc = slot.__dict__.get("_triton_det", _UNENCODED)
+    if enc is _UNENCODED:
+        enc = _encode_det_slot(slot)
+        object.__setattr__(slot, "_triton_det", enc)
+    return enc
+
+
+def _encode_det_slot(slot: Any) -> tuple[tuple[int, ...], tuple[float, ...]] | None:
     if slot.carrier is not None and slot.carrier != _torch_float32():
         return None
     if slot.rounding == RoundMode.RNE:

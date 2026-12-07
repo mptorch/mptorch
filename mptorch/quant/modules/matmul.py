@@ -121,6 +121,9 @@ class CustomArithMatmul(torch.autograd.Function):
             need_b = ctx.needs_input_grad[0]
 
             if getattr(formats.fwd_math, "_tensor_core_hook", False):
+                from .._triton import require_fp8_tensor_core
+
+                require_fp8_tensor_core(a.device)
                 from .._triton.tensorcore_gemm import (
                     compute_fp8_tc_scale,
                     fp8_slot_spec,

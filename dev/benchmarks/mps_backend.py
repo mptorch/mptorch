@@ -9,9 +9,10 @@
     python3 dev/benchmarks/mps_backend.py bench-odd  # the odd ops against their default twins
     python3 dev/benchmarks/mps_backend.py bench-counted  # the counted ops against their twins
 
-``sweep`` runs ``binaryK_quantize``, ``superfp_quantize`` and
-``fixedpoint_quantize`` on an MPS tensor and on a CPU one over every binary32
-word, for each format in BINARYK, SUPERFP and FIXEDPOINT and each rounding mode
+``sweep`` runs ``binaryK_quantize``, ``superfp_quantize``,
+``fixedpoint_quantize`` and the OCP quantizer (through ``Quant``) on an MPS
+tensor and on a CPU one over every binary32 word, for each format in BINARYK,
+SUPERFP, FIXEDPOINT and OCP and each rounding mode
 (SR from the same seed on both), and counts the
 words that differ, the 2^24 subnormal inputs separately. Every count must be
 zero: the casts round on the word, and bit_helper.h spells the few operations
@@ -103,13 +104,26 @@ import struct
 import sys
 import time
 import warnings
+from collections.abc import Callable
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
 import torch
 
-from mptorch import MXFP8_E4M3, NVFP4, AccumulateAlgorithm, BinaryK, FixedPoint, ScaleRounding
+from mptorch import (
+    MXFP8_E4M3,
+    NVFP4,
+    OCP_E2M1,
+    OCP_E2M3,
+    OCP_E3M2,
+    OFP8_E4M3,
+    OFP8_E5M2,
+    AccumulateAlgorithm,
+    BinaryK,
+    FixedPoint,
+    ScaleRounding,
+)
 from mptorch.number import (
     Domain,
     FormatRangeWarning,
@@ -120,6 +134,7 @@ from mptorch.number import (
 )
 from mptorch.quant import (
     FusedMac,
+    Quant,
     SplitMac,
     binaryK_quantize,
     binaryK_quantize_,
@@ -200,9 +215,22 @@ FIXEDPOINT = [
 ]
 
 
+# OCP's presets, and E4M3 and E5M2 under their other saturation modes: the
+# binaryK casts on OCP's value sets, with the input's sign kept on every result.
+OCP = [
+    OFP8_E4M3,
+    dataclasses.replace(OFP8_E4M3, saturation=SaturationMode.SAT_NONE),
+    OFP8_E5M2,
+    dataclasses.replace(OFP8_E5M2, saturation=SaturationMode.SAT_FINITE),
+    OCP_E2M3,
+    OCP_E3M2,
+    OCP_E2M1,
+]
+
+
 def quantizers():
     """(label, fn) for every format and rounding mode the sweep covers."""
-    out = []
+    out: list[tuple[str, Callable[[torch.Tensor], torch.Tensor]]] = []
     for K, P, sat, subn, signed, *rest in BINARYK:
         sign = "" if signed else " unsigned"
         domain = rest[0] if rest else None
@@ -233,6 +261,13 @@ def quantizers():
             )
             label = f"fixedpoint wl={wl} fl={fl}{kind} {rm.name}"
             out.append((label, lambda x, wl=wl, fl=fl, kw=kw: fixedpoint_quantize(x, wl, fl, **kw)))
+    for fmt in OCP:
+        for rm in RoundMode:
+            label = (
+                f"ocp E{fmt.exp_bits}M{fmt.man_bits} reserved={fmt.reserved_codes} "
+                f"{fmt.saturation.name} {rm.name}"
+            )
+            out.append((label, Quant(fmt, rm, prng_bits=10)))
     return out
 
 

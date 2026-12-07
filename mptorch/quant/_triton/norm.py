@@ -529,6 +529,13 @@ def _seq_accum8(
 
 
 @triton.jit
+def _max_or_nan(a, b):
+    """The larger of ``a`` and ``b``, or NaN when either is NaN: ``torch.amax``'s
+    rule, which ``tl.max`` (NaN-ignoring) does not follow."""
+    return tl.maximum(a, b, propagate_nan=tl.PropagateNan.ALL)
+
+
+@triton.jit
 def _compute_inv_std(
     v,
     FISR_STEPS: tl.constexpr,
@@ -1184,7 +1191,7 @@ def _norm_fwd_parallel_kernel(
         inv = apply_rne_slot(inv, RS0, RS1, RS2, RS3, RS4, RS5, RS6, RSF0, RSF1, RSF2, RSF3, RSF4)
     else:
         a = tl.where(mask, tl.abs(centred), 0.0)
-        d = tl.max(a, axis=0)
+        d = tl.reduce(a, 0, _max_or_nan)
         inv = tl.div_rn(1.0, rn_add_f32(d, eps))
         inv = apply_rne_slot(inv, RS0, RS1, RS2, RS3, RS4, RS5, RS6, RSF0, RSF1, RSF2, RSF3, RSF4)
 
@@ -1498,7 +1505,7 @@ def _norm_fwd_seq_kernel(
                 )
         else:
             val = tl.where(mask, tl.abs(centred), 0.0)
-            stat = tl.maximum(stat, tl.max(val, axis=1))
+            stat = _max_or_nan(stat, tl.reduce(val, 1, _max_or_nan))
 
     if DEV_MODE == 0:
         var = tl.div_rn(stat, n_f32)

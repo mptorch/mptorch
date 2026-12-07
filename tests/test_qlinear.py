@@ -23,7 +23,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from mptorch.number import BinaryK, RoundMode
+from mptorch.number import BinaryK, RoundMode, SuperFP
 from mptorch.quant import (
     FusedMac,
     GemmFormats,
@@ -33,7 +33,9 @@ from mptorch.quant import (
     Quant,
     SplitMac,
     binaryK_gemm_formats,
+    binaryK_gemm_formats_fma,
     binaryK_quantize,
+    superfp_gemm_formats,
 )
 from tests.markers import available_devices
 
@@ -363,6 +365,49 @@ def test_linear_runs_one_mac_per_pass(device):
     assert torch.equal(got[0], want[0])
     for name in want[1]:
         assert torch.equal(got[1][name], want[1][name]), name
+
+
+@pytest.mark.parametrize("device", available_devices)
+@pytest.mark.parametrize(
+    "factory,mac",
+    [
+        pytest.param(
+            lambda: binaryK_gemm_formats(mul_K=8, mul_P=4, acc_K=16, acc_P=11),
+            SplitMac(BinaryK(8, 4), BinaryK(16, 11)),
+            id="binaryK",
+        ),
+        pytest.param(
+            lambda: binaryK_gemm_formats_fma(fma_K=12, fma_P=7),
+            FusedMac(BinaryK(12, 7)),
+            id="binaryK_fma",
+        ),
+        pytest.param(
+            lambda: superfp_gemm_formats(
+                3, 4, 1, 7, acc_man_bits=7, acc_exp_bits=5, acc_normal_binades=8, acc_bias=15
+            ),
+            SplitMac(SuperFP(3, 4, 1, 7), SuperFP(7, 5, 8, 15)),
+            id="superfp",
+        ),
+    ],
+)
+def test_a_single_mac_factory_runs_its_mac_in_every_pass(device, factory, mac):
+    """A flat factory given one mac runs it in the forward and in both
+    gradient passes, as the three-pass spelling does."""
+
+    def make(formats):
+        torch.manual_seed(0)
+        return QLinear(16, 8, formats=formats).to(device)
+
+    x = torch.randn(2, 5, 16, device=device)
+    got = _pass_step(make(factory()), x)
+    want = _pass_step(make(GemmFormats(fwd_mac=mac, igrad_mac=mac, wgrad_mac=mac).affine()), x)
+    assert torch.equal(got[0], want[0])
+    for name in want[1]:
+        assert torch.equal(got[1][name], want[1][name]), name
+    # the gradient passes do round: PyTorch's arithmetic there gives other words
+    plain = _pass_step(make(GemmFormats(fwd_mac=mac).affine()), x)
+    assert not torch.equal(got[1]["input0"], plain[1]["input0"])
+    assert not torch.equal(got[1]["weight"], plain[1]["weight"])
 
 
 @pytest.mark.parametrize("device", available_devices)

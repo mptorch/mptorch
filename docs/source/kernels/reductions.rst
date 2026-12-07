@@ -85,7 +85,11 @@ dispatch automatically to single-kernel Triton implementations supporting
 inline deterministic quantizer slots and exact-order sequential register
 accumulation for ``FusedMac`` / ``SplitMac`` reductions (matching ``qsum`` bit
 for bit), alongside fast parallel ``tl.sum`` when no accumulation MAC is
-configured.
+configured. The forward gives the words of the separate passes on the same
+device; with no accumulation MAC, its sums are ``tl.sum``'s where theirs are
+``torch.sum``'s, neither in a set order. The closed-form backward recomputes
+the unrounded mean, variance and softmax in its own order, so its words can
+differ from the separate passes' in the last place.
 
 Softmax
 -------

@@ -20,7 +20,7 @@ from torch.library import triton_op, wrap_triton
 from mptorch.number import Domain, OCPFloat, RoundMode, SaturationMode
 from mptorch.quant.ops._params import mxfp8_format_is_e5m2 as mxfp8_format_is_e5m2
 
-from . import triton_available
+from . import require_fp8_tensor_core as require_fp8_tensor_core
 
 # FP8 operand format codes for _fp8_tc_gemm_kernel
 FP8_E4M3_SAT = 0
@@ -32,24 +32,6 @@ _TL_FP8_E4M3_SAT = tl.constexpr(FP8_E4M3_SAT)
 _TL_FP8_E5M2_SAT = tl.constexpr(FP8_E5M2_SAT)
 _TL_FP8_E5M2_NONSAT = tl.constexpr(FP8_E5M2_NONSAT)
 _TL_FP8_E4M3_NONSAT = tl.constexpr(FP8_E4M3_NONSAT)
-
-
-def require_fp8_tensor_core(device: torch.device) -> None:
-    """Validate that ``device`` supports Triton FP8 Tensor Core GEMMs (``sm_89+``)."""
-    if device.type != "cuda":
-        raise RuntimeError(
-            f"tensor_core=True requires a CUDA device with compute capability >= 8.9, got {device}"
-        )
-    if not triton_available():
-        raise RuntimeError(
-            "tensor_core=True requires Triton to be installed and enabled (MPTORCH_TRITON != 0)"
-        )
-    major, minor = torch.cuda.get_device_capability(device)
-    if (major, minor) < (8, 9):
-        raise RuntimeError(
-            f"tensor_core=True requires CUDA compute capability >= 8.9 (Ada/Hopper/Blackwell), "
-            f"got sm_{major}{minor}"
-        )
 
 
 def _ocp_fp8_code(fmt: Any) -> int | None:
@@ -459,6 +441,10 @@ def triton_fp8_tc_gemm_2d(
         scale_a_mode,
         scale_b_mode,
     ).squeeze(0)
+    # detach(): a view of the op's result, returned from a layer's autograd
+    # Function, would refuse an in-place op after the layer (factories/_hooks.py's
+    # _unviewed says why); nothing else refers to the result.
+    out = out.detach()
     if bias is not None and fuse_bias is None:
         return out + bias
     return out
@@ -495,19 +481,23 @@ def triton_fp8_tc_gemm_nd(
             if (scale_b is not None and scale_b_mode == SCALE_ROW and scale_b.ndim == 1)
             else scale_b
         )
-        return _triton_fp8_tc_gemm_op(
-            a.unsqueeze(0),
-            b.unsqueeze(0),
-            None,
-            trans_a,
-            trans_b,
-            fmt_a,
-            fmt_b,
-            sa,
-            sb,
-            scale_a_mode,
-            scale_b_mode,
-        ).squeeze(0)
+        return (
+            _triton_fp8_tc_gemm_op(
+                a.unsqueeze(0),
+                b.unsqueeze(0),
+                None,
+                trans_a,
+                trans_b,
+                fmt_a,
+                fmt_b,
+                sa,
+                sb,
+                scale_a_mode,
+                scale_b_mode,
+            )
+            .squeeze(0)
+            .detach()
+        )
     batch_shape = torch.broadcast_shapes(a.shape[:-2], b.shape[:-2])
     a_exp = a.expand(*batch_shape, a.shape[-2], a.shape[-1])
     b_exp = b.expand(*batch_shape, b.shape[-2], b.shape[-1])
@@ -537,7 +527,7 @@ def triton_fp8_tc_gemm_nd(
         scale_a_mode,
         scale_b_mode,
     )
-    return out.reshape(*batch_shape, out.shape[1], out.shape[2])
+    return out.reshape(*batch_shape, out.shape[1], out.shape[2]).detach()
 
 
 # ---------------------------------------------------------------------------
@@ -771,4 +761,4 @@ def triton_mxfp8_tc_gemm_packed(
         b_s = b_s.expand(B, b_s.shape[1], b_s.shape[2])
 
     out = _triton_mxfp8_tc_gemm_op(a_d, a_s, b_d, b_s, a_cols, a_is_e5m2, b_is_e5m2)
-    return out.reshape(*lead, out.shape[1], out.shape[2])
+    return out.reshape(*lead, out.shape[1], out.shape[2]).detach()

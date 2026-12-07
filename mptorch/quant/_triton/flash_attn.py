@@ -380,6 +380,13 @@ def _sq_kwargs(prefix: str, sq_ints: list[int], sq_floats: list[float], idx: int
 
 
 @triton.jit
+def _max_or_nan(a, b):
+    """The larger of ``a`` and ``b``, or NaN when either is NaN: ``torch.amax``'s
+    rule, which ``tl.max`` (NaN-ignoring) does not follow."""
+    return tl.maximum(a, b, propagate_nan=tl.PropagateNan.ALL)
+
+
+@triton.jit
 def _compute_tile_scale(amax, TARGET_EFF: tl.constexpr, EPS: tl.constexpr, POW2: tl.constexpr):
     """Exact mirror of ``ScaledQuant._scale`` in FP32 inside SRAM."""
     a_clamped = tl.maximum(amax, EPS)
@@ -416,12 +423,12 @@ def _apply_operand_slot(
     if SQM == _TL_SQ_NONE:
         return apply_rne_slot(x, KIND, SIGNED, I0, I1, I2, I3, I4, F0, F1, F2, F3, F4)
     if SQM == _TL_SQ_TILE:
-        amax = tl.max(tl.abs(x))
+        amax = tl.reduce(tl.reduce(tl.abs(x), 1, _max_or_nan), 0, _max_or_nan)
         s = _compute_tile_scale(amax, SQT, SQE, SQP2)
         q = apply_rne_slot(x * s, KIND, SIGNED, I0, I1, I2, I3, I4, F0, F1, F2, F3, F4)
         return tl.div_rn(q, s)
     # _SQ_ROW along axis 1
-    amax = tl.max(tl.abs(x), axis=1)
+    amax = tl.reduce(tl.abs(x), 1, _max_or_nan)
     s = _compute_tile_scale(amax, SQT, SQE, SQP2)[:, None]
     q = apply_rne_slot(x * s, KIND, SIGNED, I0, I1, I2, I3, I4, F0, F1, F2, F3, F4)
     return tl.div_rn(q, s)
@@ -438,7 +445,7 @@ def _prep_fp8_operand(
 ):
     """Prepare FP8 Tensor Core operand + scalar scale factor (1.0 when unscaled)."""
     if SQM == _TL_SQ_TILE:
-        amax = tl.max(tl.abs(x))
+        amax = tl.reduce(tl.reduce(tl.abs(x), 1, _max_or_nan), 0, _max_or_nan)
         s = _compute_tile_scale(amax, SQT, SQE, SQP2)
         return _cast_to_fp8(x * s, FMT_CODE), s
     return _cast_to_fp8(x, FMT_CODE), 1.0

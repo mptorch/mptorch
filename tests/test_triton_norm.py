@@ -192,3 +192,81 @@ def test_triton_norm_parallel_acc_none_and_compile(device):
     got = compiled(x, w, b)
     want = fn(x, w, b)
     _assert_same_bits(got, want)
+
+
+@pytest.mark.parametrize("device", cuda_devices)
+@pytest.mark.parametrize("norm", [qlayernorm, qrmsnorm], ids=["layernorm", "rmsnorm"])
+@pytest.mark.parametrize("deviation", ["std", "l1", "linf"])
+@pytest.mark.parametrize("cols", [300, 5000], ids=["one_block", "chunked"])
+def test_triton_norm_rows_with_nan_and_infinities(device, norm, deviation, cols, monkeypatch):
+    """A row holding a NaN, +inf or -inf gives the Python path's words on the
+    same device (whose ``torch.rsqrt`` the carrier inverse is): a reduction
+    over a NaN is NaN (``torch.amax``'s rule, which ``tl.max``, NaN-ignoring,
+    does not follow), on both the one-block and chunked kernels."""
+    from torch.profiler import ProfilerActivity, profile
+
+    torch.manual_seed(cols)
+    x = torch.randn(5, cols)
+    x[1, 7] = float("nan")
+    x[2, 3] = float("inf")
+    x[3, 5] = float("-inf")
+    f = NormFormats(deviation=deviation, acc=FusedMac(BinaryK(16, 11)), div=Quant(BinaryK(12, 7)))
+    monkeypatch.setenv("MPTORCH_TRITON", "0")
+    want = norm(x.to(device), (cols,), formats=f)
+    monkeypatch.setenv("MPTORCH_TRITON", "1")
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        got = norm(x.to(device), (cols,), formats=f)
+        torch.cuda.synchronize()
+    names = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
+    if names:
+        assert any("_norm_fwd" in n for n in names), sorted(set(names))
+    _assert_same_bits(got, want)
+
+
+@pytest.mark.parametrize("device", cuda_devices)
+@pytest.mark.parametrize("cols", [300, 5000], ids=["one_block", "chunked"])
+def test_triton_softmax_and_groupnorm_with_nan_and_infinities(device, cols, monkeypatch):
+    """``qsoftmax`` and ``qgroupnorm`` match the Python path's words on rows/groups
+    containing NaN, +inf, or -inf, on both one-block and chunked kernels."""
+    from torch.profiler import ProfilerActivity, profile
+
+    torch.manual_seed(cols + 1)
+    x = torch.randn(5, cols)
+    x[1, 7] = float("nan")
+    x[2, 3] = float("inf")
+    x[3, 5] = float("-inf")
+    x[4, 2] = float("nan")
+    x[4, 9] = float("inf")
+    sf = SoftmaxFormats(
+        acc=FusedMac(BinaryK(16, 11)),
+        sub=Quant(BinaryK(12, 7)),
+        exp=Quant(BinaryK(12, 7)),
+        div=Quant(BinaryK(12, 7)),
+    )
+    monkeypatch.setenv("MPTORCH_TRITON", "0")
+    want_sm = qsoftmax(x.to(device), -1, sf)
+    monkeypatch.setenv("MPTORCH_TRITON", "1")
+    with profile(activities=[ProfilerActivity.CUDA]) as prof_sm:
+        got_sm = qsoftmax(x.to(device), -1, sf)
+        torch.cuda.synchronize()
+    names_sm = [e.name for e in prof_sm.events() if e.device_type.name == "CUDA"]
+    if names_sm:
+        assert any("_softmax_fwd" in n for n in names_sm), sorted(set(names_sm))
+    _assert_same_bits(got_sm, want_sm)
+
+    # GroupNorm: 4 groups of (2 channels * cols//2 spatial) elements
+    xg = torch.randn(2, 8, cols // 2)
+    xg[0, 0, 7] = float("nan")
+    xg[0, 2, 3] = float("inf")
+    xg[1, 4, 5] = float("-inf")
+    nf = NormFormats(deviation="linf", acc=FusedMac(BinaryK(16, 11)), div=Quant(BinaryK(12, 7)))
+    monkeypatch.setenv("MPTORCH_TRITON", "0")
+    want_gn = qgroupnorm(xg.to(device), 4, formats=nf)
+    monkeypatch.setenv("MPTORCH_TRITON", "1")
+    with profile(activities=[ProfilerActivity.CUDA]) as prof_gn:
+        got_gn = qgroupnorm(xg.to(device), 4, formats=nf)
+        torch.cuda.synchronize()
+    names_gn = [e.name for e in prof_gn.events() if e.device_type.name == "CUDA"]
+    if names_gn:
+        assert any("_norm_fwd" in n for n in names_gn), sorted(set(names_gn))
+    _assert_same_bits(got_gn, want_gn)

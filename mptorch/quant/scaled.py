@@ -306,12 +306,16 @@ class ScaledQuant:
         return x.dim() > 0 and self.axis % x.dim() == x.dim() - 1
 
     def _fused_call(self, x: torch.Tensor, wide: bool, widen: bool) -> torch.Tensor:
-        """The call through the fused op, two passes over the tensor: one
-        for the largest magnitudes, and one that multiplies, rounds, divides
-        and stores (``csrc/common/scaled_quant_host.h``). It gives the
-        unfused call's bits: the same carrier operations in the same order,
-        the same scales, and under stochastic rounding the same random word
-        for each element."""
+        """The call through the fused ops. On CUDA a row (up to 65,536
+        elements, 16,384 in binary64) or a block (up to 256) runs one pass
+        that finds its largest magnitude, computes its scale and multiplies,
+        rounds, divides and stores (``*_quant_scaled_1pass``); otherwise two
+        passes, one for the largest magnitudes and the scales and one that
+        multiplies, rounds, divides and stores
+        (``csrc/common/scaled_quant_host.h``). Either gives the unfused
+        call's bits: the same carrier operations in the same order, the same
+        scales, and under stochastic rounding the same random word for each
+        element."""
         op, spec = self._fused
         found = spec.findings[wide]
         if found is not None:

@@ -353,3 +353,81 @@ def test_triton_autotune_configs_well_formed():
         for cfg in cfgs:
             assert isinstance(cfg, triton.Config)
             assert cfg.num_warps >= 4 and cfg.num_stages >= 2
+
+
+@pytest.mark.parametrize("device", cuda_devices)
+@pytest.mark.parametrize("mac_kind", ["fp8", "mxfp8"])
+@pytest.mark.parametrize("layer_kind", ["linear", "matmul"])
+@pytest.mark.parametrize("batched", [False, True])
+def test_an_in_place_op_after_a_tensor_core_layer(device, mac_kind, layer_kind, batched):
+    """The tensor-core path returns a tensor autograd does not take for a view
+    of a Function's output: an in-place activation after the layer runs, and
+    gives the same words and gradients as the out-of-place one."""
+    _requires_sm89(device)
+    if mac_kind == "fp8":
+        mac = FusedMac(None, tensor_core=True)
+        gf = GemmFormats(
+            fwd_mac=mac,
+            igrad_mac=mac,
+            wgrad_mac=mac,
+            input_quant=Quant(OFP8_E4M3),
+            weight_quant=Quant(OFP8_E4M3),
+            igrad_quant=Quant(OFP8_E5M2),
+            wgrad_quant=Quant(OFP8_E5M2),
+        )
+    else:
+        gf = GemmFormats.uniform(BlockMac(MXFP8_E4M3, tensor_core=True))
+    lead = (3,) if batched else ()
+    torch.manual_seed(41)
+    if layer_kind == "linear":
+        layer = QLinear(128, 64, device=device, formats=gf)
+        args = [torch.randn(*lead, 16, 128, device=device) * 0.5]
+    else:
+        layer = QMatmul(formats=gf).to(device)
+        args = [
+            torch.randn(*lead, 16, 128, device=device) * 0.5,
+            torch.randn(*lead, 128, 64, device=device) * 0.5,
+        ]
+    results = []
+    for act in (torch.relu_, torch.relu):
+        leaves = [t.detach().clone().requires_grad_() for t in args]
+        layer.zero_grad(set_to_none=True)
+        y = act(layer(*leaves))
+        y.sum().backward()
+        grads = [t.grad for t in leaves]
+        if isinstance(layer, QLinear):
+            grads.append(layer.weight.grad)
+        results.append((y.detach(), grads))
+    (y_in, g_in), (y_out, g_out) = results
+    assert torch.equal(y_in.view(torch.int32), y_out.view(torch.int32))
+    for a, b in zip(g_in, g_out, strict=True):
+        assert a is not None and b is not None
+        assert torch.equal(a.view(torch.int32), b.view(torch.int32))
+
+
+@pytest.mark.parametrize("device", cuda_devices)
+def test_tensor_core_without_triton_names_the_requirement(device, monkeypatch):
+    """Without Triton, every tensor-core path raises the requirement's message
+    before importing the tensor-core module, which does not import then."""
+    import sys
+
+    import mptorch.quant._triton as tr
+
+    monkeypatch.setattr(tr, "_HAS_TRITON", False)
+    monkeypatch.setitem(sys.modules, "mptorch.quant._triton.tensorcore_gemm", None)
+    gf = GemmFormats(
+        fwd_mac=FusedMac(None, tensor_core=True),
+        input_quant=Quant(OFP8_E4M3),
+        weight_quant=Quant(OFP8_E4M3),
+    )
+    a = torch.randn(32, 64, device=device)
+    b = torch.randn(64, 32, device=device)
+    calls = {
+        "QLinear": lambda: QLinear(64, 32, device=device, formats=gf)(a),
+        "QMatmul": lambda: QMatmul(gf)(a, b),
+        "BlockMac": lambda: qmm(a, b, BlockMac(MXFP8_E4M3, tensor_core=True)),
+    }
+    for name, call in calls.items():
+        with pytest.raises(RuntimeError, match="requires Triton to be installed"):
+            call()
+            pytest.fail(name)

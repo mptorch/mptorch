@@ -159,10 +159,12 @@ select = [
 [tool.ty.environment]
 python-version = "3.14"
 
-[tool.ty.src]
 # Triton's @triton.jit / tl.constexpr DSL uses non-PEP-484 annotations that
-# static Python type checkers cannot model directly.
-exclude = [
+# static Python type checkers cannot model: a constexpr parameter's argument,
+# default, operator or assignment is reported as a type error. Those four rules
+# are off in the files that hold kernels; every other rule checks them.
+[[tool.ty.overrides]]
+include = [
     "mptorch/quant/_triton/casts.py",
     "mptorch/quant/_triton/flash_attn.py",
     "mptorch/quant/_triton/fused_gemm.py",
@@ -172,3 +174,9 @@ exclude = [
     "dev/benchmarks/sweeps/ocp_cast_sweep.py",
     "dev/benchmarks/sweeps/triton_cast_sweep.py",
 ]
+
+[tool.ty.overrides.rules]
+invalid-argument-type = "ignore"
+invalid-parameter-default = "ignore"
+invalid-assignment = "ignore"
+unsupported-operator = "ignore"

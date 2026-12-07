@@ -78,7 +78,18 @@ from mptorch.quant import (
 RNE, SR = RoundMode.RNE, RoundMode.SR
 MODES = list(RoundMode)
 SATS = [SaturationMode.SAT_NONE, SaturationMode.SAT_FINITE]
-SHAPES = [(64, 64, 64), (70, 33, 51), (1, 128, 96), (96, 5, 1), (33, 33, 33)]
+# The last two clear the launch gates of CUDA's register-blocked kernels
+# (cuda/gemm_backend.h), which the others leave to the 16x16 kernel: partial
+# tiles with K % 4 != 0, and float4 loads.
+SHAPES = [
+    (64, 64, 64),
+    (70, 33, 51),
+    (1, 128, 96),
+    (96, 5, 1),
+    (33, 33, 33),
+    (131, 67, 129),
+    (192, 96, 160),
+]
 MIB = 1024 * 1024
 
 # The two formats this script uses throughout: an e5m2-shaped binaryK and an
@@ -546,6 +557,31 @@ def block_outputs(dev):
                 pa, pb, acc=acc, accumulate_algorithm=AccumulateAlgorithm.TREE, block_size=16
             )
         )
+    # past the launch gates of CUDA's register-blocked block kernels: sums in
+    # the carrier, sums rounded to acc, and BLOCK sums of 32 rounded to acc
+    a = torch.randn(131, 192, device=dev)
+    b = torch.randn(192, 129, device=dev)
+    pa, pb = block_pack(a, MXFP8_E4M3), block_pack(b, MXFP8_E4M3, 0)
+    for fused in (False, True):
+        kind = "fused" if fused else "split"
+        out[f"gemm large carrier {kind}"] = raw(block_matmul(pa, pb, fused=fused))
+        for mode in MODES:
+            torch.manual_seed(1234)
+            out[f"gemm large {kind} {mode.name}"] = raw(
+                block_matmul(pa, pb, acc=acc, fused=fused, rounding=mode)
+            )
+        for mode in (RoundMode.RNE, RoundMode.RD, RoundMode.RO):
+            out[f"gemm large {kind} BLOCK outer {mode.name}"] = raw(
+                block_matmul(
+                    pa,
+                    pb,
+                    fused=fused,
+                    rounding=mode,
+                    accumulate_algorithm=AccumulateAlgorithm.BLOCK,
+                    block_size=32,
+                    outer=acc,
+                )
+            )
     return out
 
 

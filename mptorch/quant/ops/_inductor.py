@@ -31,12 +31,17 @@ _HOOK_INSTALLED = False
 
 
 def _decode_sat_code(sat_code: int) -> tuple[SaturationMode, Domain]:
+    """The pair the kernels decode from a saturation code (``common/modes.h``'s
+    ``saturation_of`` and ``domain_of``): SatPropagate in the finite domain is
+    SatFinite, as P3109 makes them one."""
     sat_mode = SaturationMode(sat_code & 3)
     default_dom = Domain.FINITE if sat_mode is SaturationMode.SAT_FINITE else Domain.EXTENDED
     if sat_code & 4:
         domain = Domain.EXTENDED if default_dom is Domain.FINITE else Domain.FINITE
     else:
         domain = default_dom
+    if sat_mode is SaturationMode.SAT_PROPAGATE and domain is Domain.FINITE:
+        sat_mode = SaturationMode.SAT_FINITE
     return sat_mode, domain
 
 

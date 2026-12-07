@@ -254,7 +254,7 @@ def test_binaryK_stochastic(device, K, dtype, signedness):
     mean_val = q_sr_large.mean().item()
 
     # Loose against the standard error (the grid step is at most 2**-4 here
-    # and the sample a million draws, so the error is below 1e-4): only a
+    # and the sample 200,000 draws, so the error is below 1e-4): only a
     # systematic bias fails it.
     tolerance = 0.05
 

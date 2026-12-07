@@ -1092,6 +1092,9 @@ def _run_block_gemm(spec: _BlockGemmSpec, a: BlockPacked, b: BlockPacked) -> tor
             f"operand has none, got {oa.lead} and {ob.lead}"
         )
     if spec.tensor_core:
+        from .._triton import require_fp8_tensor_core
+
+        require_fp8_tensor_core(oa.data.device)
         from .._triton.tensorcore_gemm import mxfp8_format_is_e5m2, triton_mxfp8_tc_gemm_packed
 
         if wide:
