@@ -78,12 +78,14 @@ Slot = Callable[[torch.Tensor], torch.Tensor] | Number | None
 # A bare ``Number`` passed to a pointwise, PWL or reduction function resolves
 # to ``Quant(fmt)`` once, so repeated calls cost what a pre-built ``Quant``
 # costs. The ``Quant`` is kept on the format object (``Number.__getstate__``
-# leaves it out of pickles and copies), and that is all a compiled call reads:
-# a read of the module dict makes Dynamo guard on its size, so every format
-# resolved anywhere recompiled every compiled function that had resolved one.
-# The dict, keyed by equality, serves formats built afresh at each eager call.
-# Not ``lru_cache``: Dynamo traces through it, and a ``Quant`` cannot be built
-# in a trace.
+# leaves it out of pickles and copies) and, keyed by equality, in the module
+# dict, which serves formats built afresh at each call. A compiled call on a
+# format object an eager call resolved reads only the object's copy. A format
+# object built inside the compiled code has none, so the call reads the dict,
+# and Dynamo guards on the dict's size: that function compiles to one graph
+# but recompiles whenever another format is resolved. A format no eager call
+# resolved raises, since a ``Quant`` cannot be built in a trace. Not
+# ``lru_cache``: Dynamo traces through it.
 _QUANT_CACHE: dict[Number, Quant] = {}
 
 

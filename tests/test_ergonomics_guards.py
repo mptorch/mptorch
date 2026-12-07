@@ -308,6 +308,30 @@ def test_bare_formats_compile_once():
     assert torch.equal(qmul(qadd(x, y, back), y, back), want)
 
 
+# Building the format in the trace runs its constructor's checks, which are
+# memoized with lru_cache; Dynamo traces through the cache and says so.
+@pytest.mark.filterwarnings("ignore:Dynamo detected a call to a .functools.lru_cache.:UserWarning")
+def test_a_bare_format_built_in_compiled_code_compiles():
+    """A format built inside the compiled code is a new object each call, with
+    no ``Quant`` kept on it: the call finds an equal format an eager call
+    resolved in the module cache, under ``fullgraph``, with the eager words."""
+    from torch._dynamo.testing import CompileCounterWithBackend
+
+    x = torch.rand(64) + 0.5
+    y = torch.rand(64) + 0.5
+
+    def f(a, b):
+        return qadd(a, b, BinaryK(8, 4))
+
+    want = f(x, y)
+    torch._dynamo.reset()
+    counter = CompileCounterWithBackend("aot_eager")
+    compiled = torch.compile(f, backend=counter, fullgraph=True)
+    for _ in range(3):
+        assert torch.equal(compiled(x, y), want)
+    assert counter.frame_count == 1
+
+
 # --- ScaledQuant SAT_NONE peak-overflow warning ---------------------------------------------
 
 
