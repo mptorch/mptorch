@@ -9,6 +9,7 @@ strictly **opt-in** via ``FusedMac(None, tensor_core=True)`` or
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import torch
@@ -173,8 +174,15 @@ _FP8_TC_CONFIGS = [
 ]
 
 
+_FP8_TC_ACTIVE_CONFIGS = (
+    _FP8_TC_CONFIGS[-1:]
+    if os.environ.get("MPTORCH_TRITON_FAST_AUTOTUNE") == "1"
+    else _FP8_TC_CONFIGS
+)
+
+
 @triton.autotune(
-    configs=_FP8_TC_CONFIGS, key=["M", "N", "K", "FMT_A", "FMT_B", "SCALE_A", "SCALE_B"]
+    configs=_FP8_TC_ACTIVE_CONFIGS, key=["M", "N", "K", "FMT_A", "FMT_B", "SCALE_A", "SCALE_B"]
 )
 @triton.jit
 def _fp8_tc_gemm_kernel(
@@ -554,7 +562,14 @@ _MXFP8_TC_CONFIGS = [
 ]
 
 
-@triton.autotune(configs=_MXFP8_TC_CONFIGS, key=["M", "N", "K", "A_IS_E5M2", "B_IS_E5M2"])
+_MXFP8_TC_ACTIVE_CONFIGS = (
+    _MXFP8_TC_CONFIGS[-1:]
+    if os.environ.get("MPTORCH_TRITON_FAST_AUTOTUNE") == "1"
+    else _MXFP8_TC_CONFIGS
+)
+
+
+@triton.autotune(configs=_MXFP8_TC_ACTIVE_CONFIGS, key=["M", "N", "K", "A_IS_E5M2", "B_IS_E5M2"])
 @triton.jit
 def _mxfp8_tc_gemm_kernel(
     a_data_ptr,

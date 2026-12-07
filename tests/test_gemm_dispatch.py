@@ -148,9 +148,16 @@ def _gemm_calls(a, b, prec_idx, rounding_mode=RoundMode.RNE, prng_bits=0, carrie
 OP_NAMES = list(_gemm_calls(torch.empty(0), torch.empty(0), torch.empty(0)).keys())
 
 
+_EXACT_F64_GRID = list(
+    dict.fromkeys(
+        [(op, RoundMode.RNE) for op in OP_NAMES]
+        + [(op, rm) for op in ("binaryK", "superfp_fma_mixed") for rm in DETERMINISTIC]
+    )
+)
+
+
 @pytest.mark.parametrize("device", float64_devices)
-@pytest.mark.parametrize("op", OP_NAMES)
-@pytest.mark.parametrize("rounding_mode", DETERMINISTIC)
+@pytest.mark.parametrize("op,rounding_mode", _EXACT_F64_GRID, ids=str)
 def test_float64_of_exact_arithmetic_is_the_float32_image(device, op, rounding_mode):
     """
     Where both carriers compute every product and sum exactly, a float64 GEMM
@@ -233,10 +240,26 @@ def test_float64_operand_pair_must_agree(device):
         binaryK_matmul(b.mT, a.mT, trans_a=True, mul_K=8, mul_P=4, carrier=torch.float64)
 
 
+_WIDENED_GRID = list(
+    dict.fromkeys(
+        [(op, torch.float32, rm) for op in OP_NAMES for rm in (RoundMode.RNE, RoundMode.SR)]
+        + [
+            (op, dt, rm)
+            for op in ("binaryK", "superfp_fma_mixed")
+            for dt in (torch.float16, torch.bfloat16)
+            for rm in (RoundMode.RNE, RoundMode.SR)
+        ]
+        + [
+            (op, dt, rm)
+            for op, dt in (("binaryK", torch.float32), ("superfp_fma", torch.bfloat16))
+            for rm in RoundMode
+        ]
+    )
+)
+
+
 @pytest.mark.parametrize("device", float64_devices)
-@pytest.mark.parametrize("op", OP_NAMES)
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("rounding_mode", list(RoundMode))
+@pytest.mark.parametrize("op,dtype,rounding_mode", _WIDENED_GRID, ids=str)
 def test_binary64_carrier_is_the_widened_float64_gemm(device, op, dtype, rounding_mode):
     """
     ``carrier=torch.float64`` on narrower operands is the float64 GEMM of
@@ -427,12 +450,27 @@ def _operands(M, K, N, device, width, seed=11):
     return a.to(device), b.to(device)
 
 
+_F64_REF_GRID = list(
+    dict.fromkeys(
+        [
+            (fam, fused, mixed, width, rm)
+            for fam in ("binaryK", "superfp")
+            for fused in (False, True)
+            for mixed in (False, True)
+            for width in ("narrow", "wide")
+            for rm in (RoundMode.RNE, RoundMode.RZ)
+        ]
+        + [
+            (fam, fused, mixed, "wide", rm)
+            for fam, fused, mixed in (("binaryK", False, False), ("superfp", True, True))
+            for rm in DETERMINISTIC
+        ]
+    )
+)
+
+
 @pytest.mark.parametrize("device", float64_devices)
-@pytest.mark.parametrize("fam", ["binaryK", "superfp"])
-@pytest.mark.parametrize("fused", [False, True], ids=["split", "fused"])
-@pytest.mark.parametrize("mixed", [False, True], ids=["single", "mixed"])
-@pytest.mark.parametrize("width", ["narrow", "wide"])
-@pytest.mark.parametrize("rounding_mode", DETERMINISTIC)
+@pytest.mark.parametrize("fam,fused,mixed,width,rounding_mode", _F64_REF_GRID, ids=str)
 def test_float64_gemm_matches_its_reference(device, fam, fused, mixed, width, rounding_mode):
     """
     Tier 3: every op, both families, formats binary32 can carry and formats

@@ -112,39 +112,50 @@ def test_tier1_exact_formats_match_matmul(device, direction):
 # --- tier 3: every deterministic mode against the references -------------------
 
 
+_DIR_MODE_GRID = [
+    *[("binaryK_superfp", m) for m in DETERMINISTIC],
+    *[("superfp_binaryK", m) for m in (RoundMode.RNE, RoundMode.RD, RoundMode.RO)],
+]
+_DIR_OUTER_GRID = list(
+    dict.fromkeys(
+        [(d, RoundMode.RNE, wo) for d in DIRECTIONS for wo in (False, True)]
+        + [("binaryK_superfp", m, True) for m in DETERMINISTIC]
+        + [("superfp_binaryK", m, False) for m in (RoundMode.RNE, RoundMode.RD, RoundMode.RO)]
+    )
+)
+
+
 @pytest.mark.parametrize("device", kernel_devices)
-@pytest.mark.parametrize("direction", list(DIRECTIONS))
-@pytest.mark.parametrize("mode", DETERMINISTIC, ids=lambda m: m.name)
+@pytest.mark.parametrize("direction,mode", _DIR_MODE_GRID, ids=str)
 def test_tier3_naive(device, direction, mode):
-    for K in KS:
+    for K in KS if mode is RoundMode.RNE else (17, 40):
         _check(device, direction, NAIVE, mode, None, False, K)
 
 
 @pytest.mark.parametrize("device", kernel_devices)
-@pytest.mark.parametrize("direction", list(DIRECTIONS))
-@pytest.mark.parametrize("mode", DETERMINISTIC, ids=lambda m: m.name)
+@pytest.mark.parametrize("direction,mode", _DIR_MODE_GRID, ids=str)
 def test_tier3_kahan(device, direction, mode):
-    for K in KS:
+    for K in KS if mode is RoundMode.RNE else (17, 40):
         _check(device, direction, KAHAN, mode, None, False, K)
 
 
 @pytest.mark.parametrize("device", kernel_devices)
-@pytest.mark.parametrize("direction", list(DIRECTIONS))
-@pytest.mark.parametrize("mode", DETERMINISTIC, ids=lambda m: m.name)
-@pytest.mark.parametrize("with_outer", [False, True], ids=["carrier_total", "outer"])
+@pytest.mark.parametrize("direction,mode,with_outer", _DIR_OUTER_GRID, ids=str)
 def test_tier3_block(device, direction, mode, with_outer):
-    for block_size in BLOCK_SIZES:
-        for K in KS:
+    bsizes = BLOCK_SIZES if mode is RoundMode.RNE else (4, 32)
+    ks = KS if mode is RoundMode.RNE else (17, 40)
+    for block_size in bsizes:
+        for K in ks:
             _check(device, direction, BLOCK, mode, block_size, with_outer, K)
 
 
 @pytest.mark.parametrize("device", kernel_devices)
-@pytest.mark.parametrize("direction", list(DIRECTIONS))
-@pytest.mark.parametrize("mode", DETERMINISTIC, ids=lambda m: m.name)
-@pytest.mark.parametrize("with_outer", [False, True], ids=["carrier_total", "outer"])
+@pytest.mark.parametrize("direction,mode,with_outer", _DIR_OUTER_GRID, ids=str)
 def test_tier3_tree(device, direction, mode, with_outer):
-    for block_size in TREE_SIZES:
-        for K in KS:
+    tsizes = TREE_SIZES if mode is RoundMode.RNE else (4, 32)
+    ks = KS if mode is RoundMode.RNE else (17, 40)
+    for block_size in tsizes:
+        for K in ks:
             _check(device, direction, TREE, mode, block_size, with_outer, K)
 
 
@@ -169,8 +180,7 @@ def test_tier3_narrow_storage(device, direction, dtype, algorithm):
 
 
 @pytest.mark.parametrize("device", float64_devices)
-@pytest.mark.parametrize("direction", list(DIRECTIONS))
-@pytest.mark.parametrize("mode", DETERMINISTIC, ids=lambda m: m.name)
+@pytest.mark.parametrize("direction,mode", _DIR_MODE_GRID, ids=str)
 def test_tier3_binary64(device, direction, mode):
     """float64 operands run the binary64 kernels, every algorithm."""
     f64 = torch.float64

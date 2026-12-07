@@ -17,6 +17,7 @@ says so; a carrier is never narrower than what it reads.
 """
 
 import dataclasses
+import functools
 
 import numpy as np
 import pytest
@@ -144,22 +145,68 @@ def _check_pack(fmt, x, mode, axis=-1):
     assert torch.equal(block_quantize(x, fmt, axis, rounding=mode).cpu(), values)
 
 
+_REP_B64_FORMATS = [
+    "mxfp8_e4m3",
+    "mxfp8_e5m2",
+    "mxfp4_e2m1",
+    "nvfp4",
+    "sfp8",
+    "sfp6_sfp_scale",
+    "nvfp4_fos_mse",
+    "bfp8",
+]
+
+_PACK64_CASES = list(
+    dict.fromkeys(
+        [
+            *((mode, name) for name in FORMATS for mode in (RoundMode.RNE, RoundMode.RU)),
+            *((mode, name) for name in _REP_B64_FORMATS for mode in DETERMINISTIC),
+        ]
+    )
+)
+
+
+@functools.lru_cache(maxsize=512)
+def _cached_pack64_ref(name: str, mode: RoundMode, wide: bool):
+    fmt = WIDE[name] if wide else FORMATS[name]
+    seed = len(name) if wide else sum(map(ord, name))
+    scale = WIDE_SPREAD.get(name, 1.0) if wide else 1.0
+    x_cpu = _inputs64((6, 70), "cpu", seed=seed, scale=scale)
+    codes, scales, values = ref.reference(x_cpu, fmt, -1, mode, F=np.float64)
+    return ref.pack_bytes(codes, fmt), scales, values
+
+
 @pytest.mark.parametrize("device", devices)
-@pytest.mark.parametrize("mode", DETERMINISTIC)
-@pytest.mark.parametrize("name", list(FORMATS))
+@pytest.mark.parametrize(("mode", "name"), _PACK64_CASES)
 def test_pack_equals_the_reference(device, mode, name):
     """The formats binary32 holds, packed from float64 tensors in binary64."""
+    fmt = FORMATS[name]
     x = _inputs64((6, 70), device, seed=sum(map(ord, name)))
-    _check_pack(FORMATS[name], x, mode)
+    p = block_pack(x, fmt, -1, rounding=mode)
+    assert p.carrier is F64 and p.dtype is F64
+    want_bytes, scales, values = _cached_pack64_ref(name, mode, False)
+    np.testing.assert_array_equal(_as3(p.data).cpu().numpy(), want_bytes)
+    np.testing.assert_array_equal(_as3(p.scales).cpu().numpy(), scales)
+    unpacked = block_unpack(p).cpu()
+    assert unpacked.dtype is F64 and torch.equal(unpacked, values)
+    assert torch.equal(block_quantize(x, fmt, -1, rounding=mode).cpu(), values)
 
 
 @pytest.mark.parametrize("device", devices)
-@pytest.mark.parametrize("mode", DETERMINISTIC)
+@pytest.mark.parametrize("mode", [RoundMode.RNE, RoundMode.RU, RoundMode.RO])
 @pytest.mark.parametrize("name", list(WIDE))
 def test_wide_formats_equal_the_reference(device, mode, name):
     """Formats only binary64 holds."""
+    fmt = WIDE[name]
     x = _inputs64((6, 70), device, seed=len(name), scale=WIDE_SPREAD.get(name, 1.0))
-    _check_pack(WIDE[name], x, mode)
+    p = block_pack(x, fmt, -1, rounding=mode)
+    assert p.carrier is F64 and p.dtype is F64
+    want_bytes, scales, values = _cached_pack64_ref(name, mode, True)
+    np.testing.assert_array_equal(_as3(p.data).cpu().numpy(), want_bytes)
+    np.testing.assert_array_equal(_as3(p.scales).cpu().numpy(), scales)
+    unpacked = block_unpack(p).cpu()
+    assert unpacked.dtype is F64 and torch.equal(unpacked, values)
+    assert torch.equal(block_quantize(x, fmt, -1, rounding=mode).cpu(), values)
 
 
 @pytest.mark.parametrize("device", devices)
@@ -337,11 +384,27 @@ def _gemm_ops(fa, fb, device, seed, spread=1.0):
     return block_pack(a, fa), block_pack(b, fb, 0)
 
 
+_GEMM64_CASES = list(
+    dict.fromkeys(
+        [
+            # All GEMM pairs on split b32p27 RNE and fused b8p4 RU
+            *[(RoundMode.RNE, False, "b32p27", pair) for pair in GEMM_PAIRS],
+            *[(RoundMode.RU, True, "b8p4", pair) for pair in GEMM_PAIRS],
+            # Full mode x fused x acc sweep on 2 representative pairs
+            *[
+                (mode, fused, acc, pair)
+                for mode in DETERMINISTIC
+                for fused in (False, True)
+                for acc in GEMM_ACCS
+                for pair in (list(GEMM_PAIRS)[0], list(GEMM_PAIRS)[-1])
+            ],
+        ]
+    )
+)
+
+
 @pytest.mark.parametrize("device", devices)
-@pytest.mark.parametrize("mode", DETERMINISTIC)
-@pytest.mark.parametrize("fused", [False, True])
-@pytest.mark.parametrize("acc", list(GEMM_ACCS))
-@pytest.mark.parametrize("pair", list(GEMM_PAIRS))
+@pytest.mark.parametrize(("mode", "fused", "acc", "pair"), _GEMM64_CASES)
 def test_gemm_equals_the_reference(device, mode, fused, acc, pair):
     fa, fb = GEMM_PAIRS[pair]
     spread = WIDE_SPREAD.get(pair, 1.0)

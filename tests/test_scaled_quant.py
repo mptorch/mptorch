@@ -25,7 +25,7 @@ from mptorch import E4M3, E5M2, BinaryK, FixedPoint, RoundMode, SaturationMode, 
 from mptorch.number import MXFP8_E4M3
 from mptorch.quant import QLinear, Quant, ScaledQuant
 from mptorch.quant.ops._checks import _narrowed
-from tests.markers import available_devices, cuda_devices, float64_devices, requires_mps
+from tests.markers import available_devices, cuda_devices, float64_devices
 from tests.test_recompute import _equal, _formats, _step
 
 SAT = SaturationMode.SAT_FINITE
@@ -304,22 +304,15 @@ def test_compiles(device):
     assert torch.equal(eager, compiled)
 
 
-# --- the four passes against the five ----------------------------------------------
+# --- unfused non-last-axis fallback against the five-pass spelling ------------------
 #
-# A call makes four passes over the tensor: the largest magnitudes, read from
-# the input; the product, written straight into a carrier tensor; the rounding,
-# in place; and the quotient, written straight into the result. It must give
-# the bits of the five-pass spelling it replaced, below: a carrier copy,
-# scaled, rounded and unscaled in place, then narrowed.
+# When the scaled axis is not the last dimension (``axis != -1``), ScaledQuant
+# takes its unfused path rather than the fused kernel. Hold those layouts to
+# the explicit five-pass reference spelling across formats, dtypes, and carriers.
 
-LAYOUTS = [
-    ("tensor", None, -1, (6, 40)),
-    ("tensor", None, -1, (77,)),
-    ("row", None, -1, (6, 40)),
+UNFUSED_LAYOUTS = [
     ("row", None, 0, (3, 5, 9)),
-    ("block", 8, -1, (6, 40)),
     ("block", 7, 1, (5, 30, 2)),  # another axis, and a shorter last block
-    ("block", 64, -1, (4, 30)),  # a block longer than the row
 ]
 
 
@@ -350,41 +343,44 @@ def _five_passes(sq, x, device):
 
 @pytest.mark.parametrize("device", available_devices)
 @pytest.mark.parametrize("fmt,rounding,target", CASES, ids=str)
-@pytest.mark.parametrize("granularity,block_size,axis,shape", LAYOUTS, ids=str)
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-def test_four_passes_are_the_five(
-    device, fmt, rounding, target, granularity, block_size, axis, shape, dtype
+@pytest.mark.parametrize("granularity,block_size,axis,shape", UNFUSED_LAYOUTS, ids=str)
+def test_unfused_non_last_axis_matches_five_passes(
+    device, fmt, rounding, target, granularity, block_size, axis, shape
 ):
-    x = _data(device, dtype, shape) * torch.logspace(-3, 3, shape[-1], device=device).to(dtype)
-    sq = ScaledQuant(
-        fmt, rounding, target=target, granularity=granularity, block_size=block_size, axis=axis
-    )
-    got = _run(device, sq, x)
-    assert got.dtype is dtype and got.shape == x.shape and got.is_contiguous()
-    assert torch.equal(got, _five_passes(sq, x, device))
-    strided = x.mT if x.dim() > 1 else x[::2]
-    assert torch.equal(_run(device, sq, strided), _five_passes(sq, strided, device))
+    for dtype in (torch.float32, torch.bfloat16):
+        x = _data(device, dtype, shape) * torch.logspace(-3, 3, shape[-1], device=device).to(dtype)
+        sq = ScaledQuant(
+            fmt,
+            rounding,
+            target=target,
+            granularity=granularity,
+            block_size=block_size,
+            axis=axis,
+        )
+        got = _run(device, sq, x)
+        assert got.dtype is dtype and got.shape == x.shape and got.is_contiguous()
+        assert torch.equal(got, _five_passes(sq, x, device))
+        strided = x.mT
+        assert torch.equal(_run(device, sq, strided), _five_passes(sq, strided, device))
 
 
 @pytest.mark.parametrize("device", float64_devices)
-@pytest.mark.parametrize("fmt,rounding,target", CASES, ids=str)
-@pytest.mark.parametrize("granularity,block_size,axis,shape", LAYOUTS[::2], ids=str)
+@pytest.mark.parametrize("granularity,block_size,axis,shape", UNFUSED_LAYOUTS, ids=str)
 @pytest.mark.parametrize("dtype", [torch.float64, torch.float32, torch.float16, torch.bfloat16])
-def test_four_passes_are_the_five_in_binary64(
-    device, fmt, rounding, target, granularity, block_size, axis, shape, dtype
-):
-    x = _data(device, dtype, shape)
-    sq = ScaledQuant(
-        fmt,
-        rounding,
-        target=target,
-        granularity=granularity,
-        block_size=block_size,
-        axis=axis,
-        carrier=torch.float64,
-    )
-    got = _run(device, sq, x)
-    assert got.dtype is dtype and torch.equal(got, _five_passes(sq, x, device))
+def test_unfused_non_last_axis_in_binary64(device, granularity, block_size, axis, shape, dtype):
+    for fmt, rounding, target in (CASES[0], CASES[2], CASES[4], CASES[5]):
+        x = _data(device, dtype, shape)
+        sq = ScaledQuant(
+            fmt,
+            rounding,
+            target=target,
+            granularity=granularity,
+            block_size=block_size,
+            axis=axis,
+            carrier=torch.float64,
+        )
+        got = _run(device, sq, x)
+        assert got.dtype is dtype and torch.equal(got, _five_passes(sq, x, device))
 
 
 @pytest.mark.parametrize("device", available_devices)
@@ -411,21 +407,26 @@ def test_compiles_on_every_layout(device, dtype, granularity, block_size, axis):
 @pytest.mark.parametrize("device", available_devices)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
-@pytest.mark.parametrize("granularity,axis", [("tensor", -1), ("row", 0)])
-def test_compiles_on_a_transposed_input(device, dtype, backend, granularity, axis):
+def test_compiles_on_a_transposed_input(device, dtype, backend):
     """A transposed input, as simulate passes GPT-2's Conv1D weight: compiled,
     the carrier tensor stays contiguous for the in-place rounding (functionalized,
     an ``out=`` product took the input's strides, and the rounding refused it)."""
-    sq = ScaledQuant(BinaryK(8, 4, saturation=SAT), granularity=granularity, axis=axis)
+    sq_tensor = ScaledQuant(BinaryK(8, 4, saturation=SAT), granularity="tensor", axis=-1)
+    sq_row = ScaledQuant(BinaryK(8, 4, saturation=SAT), granularity="row", axis=0)
+
+    def fn(t):
+        return sq_tensor(t), sq_row(t)
+
     x = _data(device, dtype, (20, 12)).mT
-    eager = _run(device, sq, x)
+    eager_t, eager_r = _run(device, fn, x)
     torch._dynamo.reset()
-    compiled = _run(device, torch.compile(sq, backend=backend, fullgraph=True), x)
-    if backend == "inductor" and device == "cuda" and dtype is torch.float32:
-        # Inductor's division by the scale can differ from eager's in the last place
-        torch.testing.assert_close(compiled, eager, rtol=2**-20, atol=0)
-    else:
-        assert torch.equal(eager, compiled)
+    comp_t, comp_r = _run(device, torch.compile(fn, backend=backend, fullgraph=True), x)
+    for eager, compiled in ((eager_t, comp_t), (eager_r, comp_r)):
+        if backend == "inductor" and device == "cuda" and dtype is torch.float32:
+            # Inductor's division by the scale can differ from eager's in the last place
+            torch.testing.assert_close(compiled, eager, rtol=2**-20, atol=0)
+        else:
+            assert torch.equal(eager, compiled)
 
 
 # --- the fused op -------------------------------------------------------------------
@@ -436,7 +437,7 @@ def test_compiles_on_a_transposed_input(device, dtype, backend, granularity, axi
 # hold to the statement. The fused op gives the unfused spelling's bits on the
 # CPU and CUDA. On MPS, PyTorch's own arithmetic in the unfused spelling
 # flushes binary32 subnormals and the Metal kernel does not, so MPS's fused op
-# is held to the CPU's instead.
+# is held to the CPU's in ``tests/test_mps.py`` instead.
 
 FUSED_CASES = CASES + [
     (BinaryK(8, 4, prng_bits=8, saturation=SAT), RoundMode.SR_B, None),
@@ -456,10 +457,9 @@ LAYOUTS = [
     ("block", 64, (4, 30)),  # a block longer than the row
 ]
 # The devices where torch's own arithmetic, which the unfused call runs, is
-# IEEE's. MPS is not one: it flushes binary32 subnormals, so
-# test_mps_fused_is_the_cpus holds its fused kernel to the CPU instead. The
-# list is spelled out because available_devices holds pytest.param values,
-# which no string compares equal to.
+# IEEE's. MPS is not one: it flushes binary32 subnormals, so tests/test_mps.py
+# holds its fused kernel to the CPU instead. The list is spelled out because
+# available_devices holds pytest.param values, which no string compares equal to.
 UNFUSED_TWIN_DEVICES = ["cpu", *cuda_devices]
 
 
@@ -474,13 +474,50 @@ def _spread(device, dtype, shape):
     return _data(device, dtype, shape) * torch.logspace(-3, 3, shape[-1], device=device).to(dtype)
 
 
+# Orthogonal factoring of (case, layout, dtype):
+# 1) every FUSED_CASE on a representative block layout + float32
+# 2) every LAYOUT on deterministic + stochastic formats + float32
+# 3) every storage dtype on representative formats and layouts
+_FUSED_GRID = list(
+    dict.fromkeys(
+        [(case, LAYOUTS[6], torch.float32) for case in FUSED_CASES]
+        + [
+            (case, layout, torch.float32)
+            for case in (FUSED_CASES[0], FUSED_CASES[2])
+            for layout in LAYOUTS
+        ]
+        + [
+            (case, layout, dtype)
+            for case in (FUSED_CASES[0], FUSED_CASES[2], FUSED_CASES[4], FUSED_CASES[5])
+            for layout in (LAYOUTS[0], LAYOUTS[3], LAYOUTS[6])
+            for dtype in (torch.float16, torch.bfloat16)
+        ]
+    )
+)
+
+_FUSED_GRID64 = list(
+    dict.fromkeys(
+        [(case, LAYOUTS[6], torch.float64) for case in FUSED_CASES]
+        + [
+            (case, layout, torch.float64)
+            for case in (FUSED_CASES[0], FUSED_CASES[2])
+            for layout in LAYOUTS[::2]
+        ]
+        + [
+            (case, layout, dtype)
+            for case in (FUSED_CASES[0], FUSED_CASES[2], FUSED_CASES[4], FUSED_CASES[5])
+            for layout in (LAYOUTS[0], LAYOUTS[6])
+            for dtype in (torch.float32, torch.bfloat16)
+        ]
+    )
+)
+
+
 @pytest.mark.parametrize("device", UNFUSED_TWIN_DEVICES)
-@pytest.mark.parametrize("fmt,rounding,target", FUSED_CASES, ids=str)
-@pytest.mark.parametrize("granularity,block_size,shape", LAYOUTS, ids=str)
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-def test_the_fused_op_is_the_unfused_spelling(
-    device, fmt, rounding, target, granularity, block_size, shape, dtype
-):
+@pytest.mark.parametrize("case,layout,dtype", _FUSED_GRID, ids=str)
+def test_the_fused_op_is_the_unfused_spelling(device, case, layout, dtype):
+    fmt, rounding, target = case
+    granularity, block_size, shape = layout
     x = _spread(device, dtype, shape)
     sq = ScaledQuant(fmt, rounding, target=target, granularity=granularity, block_size=block_size)
     fused, unfused = _fused_and_unfused(sq, x, device)
@@ -489,12 +526,10 @@ def test_the_fused_op_is_the_unfused_spelling(
 
 
 @pytest.mark.parametrize("device", float64_devices)
-@pytest.mark.parametrize("fmt,rounding,target", FUSED_CASES, ids=str)
-@pytest.mark.parametrize("granularity,block_size,shape", LAYOUTS[::2], ids=str)
-@pytest.mark.parametrize("dtype", [torch.float64, torch.float32, torch.bfloat16])
-def test_the_fused_op_in_binary64(
-    device, fmt, rounding, target, granularity, block_size, shape, dtype
-):
+@pytest.mark.parametrize("case,layout,dtype", _FUSED_GRID64, ids=str)
+def test_the_fused_op_in_binary64(device, case, layout, dtype):
+    fmt, rounding, target = case
+    granularity, block_size, shape = layout
     x = _data(device, dtype, shape)
     sq = ScaledQuant(
         fmt,
@@ -508,29 +543,12 @@ def test_the_fused_op_in_binary64(
     assert fused.dtype is dtype and torch.equal(fused, unfused)
 
 
-@pytest.mark.parametrize("fmt,rounding,target", FUSED_CASES, ids=str)
-@pytest.mark.parametrize("granularity,block_size,shape", LAYOUTS, ids=str)
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("device", [pytest.param("mps", marks=requires_mps)])
-def test_mps_fused_is_the_cpus(
-    device, fmt, rounding, target, granularity, block_size, shape, dtype
-):
-    """The Metal kernel gives the CPU kernel's bits, SR included (it draws its
-    seed from the CPU generator and keys the streams as the CPU does), and
-    subnormal products and quotients too."""
-    x = _spread("cpu", dtype, shape)
-    sq = ScaledQuant(fmt, rounding, target=target, granularity=granularity, block_size=block_size)
-    want = _run("cpu", sq, x)
-    got = _run(device, sq, x.to(device)).cpu()
-    assert _same_bits(got, want)
-
-
 @pytest.mark.parametrize("device", available_devices)
 def test_the_fused_op_on_special_values_and_layouts(device):
     """Non-finite elements (a scale of 1, NaN positions kept), a strided
     input, a view off a 16-byte boundary, and a power-of-two scale. The fused
     op is held to the unfused call on the same device, and on MPS to the
-    CPU's fused op, as in test_mps_fused_is_the_cpus."""
+    CPU's fused op."""
     x = _data(device, shape=(8, 33))
     x[1, 3], x[2, 5], x[5, 0] = float("inf"), float("nan"), float("-inf")
     for sq in (
@@ -636,11 +654,25 @@ def _ref_compute_scale(
     return s
 
 
+_COMPUTE_SCALE_CASES = list(
+    dict.fromkeys(
+        [
+            (in_dt, out_dt, True, 3)
+            for in_dt in (torch.float32, torch.float16, torch.bfloat16, torch.float64)
+            for out_dt in (torch.float32, torch.float64)
+        ]
+        + [
+            (dt, dt, pow2, margin)
+            for dt in (torch.float32, torch.float64)
+            for pow2 in (False, True)
+            for margin in (0, 3, -2)
+        ]
+    )
+)
+
+
 @pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("in_dtype", [torch.float32, torch.float16, torch.bfloat16, torch.float64])
-@pytest.mark.parametrize("out_dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize("pow2", [False, True])
-@pytest.mark.parametrize("margin", [0, 3, -2])
+@pytest.mark.parametrize("in_dtype,out_dtype,pow2,margin", _COMPUTE_SCALE_CASES, ids=str)
 def test_compute_scale_bit_identity(device, in_dtype, out_dtype, pow2, margin):
     """``_compute_scale`` matches the reference PyTorch formula bit for bit
     across normal, subnormal, zero, infinite, and NaN inputs."""

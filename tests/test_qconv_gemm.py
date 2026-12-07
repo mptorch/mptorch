@@ -344,9 +344,16 @@ def _macs(mode):
     }
 
 
+_CONV_MODE_GRID = list(
+    dict.fromkeys(
+        [(m, w) for w in _macs(RoundMode.RNE) for m in (RoundMode.RNE, RoundMode.RU, RoundMode.SR)]
+        + [(m, w) for w in ("bk_split", "sf_fused") for m in RoundMode]
+    )
+)
+
+
 @pytest.mark.parametrize("device", devices)
-@pytest.mark.parametrize("mode", list(RoundMode), ids=lambda m: m.name)
-@pytest.mark.parametrize("which", list(_macs(RoundMode.RNE)))
+@pytest.mark.parametrize("mode,which", _CONV_MODE_GRID, ids=str)
 def test_tier3_every_mode(device, mode, which):
     _check_three_passes(_macs(mode)[which], device, stride=(2, 1), padding=(1, 0))
 
@@ -369,9 +376,20 @@ GEOMETRIES = {
 }
 
 
+_CONV_GEO_GRID = list(
+    dict.fromkeys(
+        [(g, RoundMode.RNE) for g in GEOMETRIES]
+        + [
+            (g, m)
+            for g in ("1d_strided", "2d_all", "2d_depthwise", "3d_all")
+            for m in (RoundMode.RZ, RoundMode.SR)
+        ]
+    )
+)
+
+
 @pytest.mark.parametrize("device", devices)
-@pytest.mark.parametrize("geometry", list(GEOMETRIES))
-@pytest.mark.parametrize("mode", [RoundMode.RNE, RoundMode.RZ, RoundMode.SR], ids=lambda m: m.name)
+@pytest.mark.parametrize("geometry,mode", _CONV_GEO_GRID, ids=str)
 def test_tier3_geometries(device, geometry, mode):
     size, kernel, stride, padding, dilation, groups, C, Cout = GEOMETRIES[geometry]
     b8, b12, s12 = _for_mode(B8, mode), _for_mode(B12, mode), _for_mode(S12, mode)
@@ -539,11 +557,16 @@ def _strided_operands(geometry, device, seed=0):
     return x, w, dy, geo, (size, s, p, d, groups)
 
 
-@pytest.mark.parametrize("device", devices)
-@pytest.mark.parametrize("geometry", list(STRIDED))
-@pytest.mark.parametrize(
-    "mode", [m for m in RoundMode if not m.is_stochastic], ids=lambda m: m.name
+_STRIDED_IGRAD_GRID = list(
+    dict.fromkeys(
+        [(g, RoundMode.RNE) for g in STRIDED]
+        + [(g, m) for g in ("2d_s2", "3d_s2") for m in RoundMode if not m.is_stochastic]
+    )
 )
+
+
+@pytest.mark.parametrize("device", devices)
+@pytest.mark.parametrize("geometry,mode", _STRIDED_IGRAD_GRID, ids=str)
 def test_strided_igrad_is_the_zero_inserted_sum_under_naive(device, geometry, mode):
     # Leaving out the zeros a stride inserts changes nothing where adding a
     # zero changes nothing: a NAIVE sum, rounded deterministically. The

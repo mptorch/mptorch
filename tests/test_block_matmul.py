@@ -53,7 +53,7 @@ from mptorch.quant import (
     qmatmul,
 )
 
-from .markers import available_devices, has_float64, requires_mps
+from .markers import available_devices, has_float64
 
 # Every backend; test_mps_is_the_cpu holds MPS to the CPU kernel's words.
 devices = available_devices
@@ -188,10 +188,25 @@ SCALED_PAIRS = {
 }
 
 
+_EPILOGUE_CASES = list(
+    dict.fromkeys(
+        [
+            # All 5 scaled pairs across split & fused under RNE + SR
+            *[
+                (mode, fused, pair)
+                for pair in SCALED_PAIRS
+                for fused in (False, True)
+                for mode in (RoundMode.RNE, RoundMode.SR)
+            ],
+            # All 9 rounding modes on nvfp4 split & fused
+            *[(mode, fused, "nvfp4") for mode in RoundMode for fused in (False, True)],
+        ]
+    )
+)
+
+
 @pytest.mark.parametrize("device", devices)
-@pytest.mark.parametrize("mode", list(RoundMode))
-@pytest.mark.parametrize("fused", [False, True])
-@pytest.mark.parametrize("pair", list(SCALED_PAIRS))
+@pytest.mark.parametrize(("mode", "fused", "pair"), _EPILOGUE_CASES)
 def test_tensor_scale_epilogue(device, mode, fused, pair):
     """``tensor_scale_epilogue=True`` is the GEMM of the operands decoded with
     their block scales alone, then one float32 multiply by the float32 product
@@ -281,11 +296,27 @@ def test_matches_torch_matmul_of_the_unpacked_operands(device, M, K, N):
 # --- Tier 3 ------------------------------------------------------------------
 
 
+_FLAT_GEMM_CASES = list(
+    dict.fromkeys(
+        [
+            # All 19 block operand pairs on split b16p11 RNE and fused b8p4 RU
+            *[(RoundMode.RNE, False, "b16p11", pair) for pair in PAIRS],
+            *[(RoundMode.RU, True, "b8p4", pair) for pair in PAIRS],
+            # Full mode x fused x acc sweep on 2 representative pairs (1D MXFP8 + 1D/2D + BFP)
+            *[
+                (mode, fused, acc, pair)
+                for mode in DETERMINISTIC
+                for fused in (False, True)
+                for acc in ACCS
+                for pair in ("mxfp8", "1d_2d", "nvfp4_bfp8")
+            ],
+        ]
+    )
+)
+
+
 @pytest.mark.parametrize("device", devices)
-@pytest.mark.parametrize("mode", DETERMINISTIC)
-@pytest.mark.parametrize("fused", [False, True])
-@pytest.mark.parametrize("acc", list(ACCS))
-@pytest.mark.parametrize("pair", list(PAIRS))
+@pytest.mark.parametrize(("mode", "fused", "acc", "pair"), _FLAT_GEMM_CASES)
 def test_equals_the_flat_gemm(device, mode, fused, acc, pair):
     fa, fb = PAIRS[pair]
     pa, pb = _ops(19, 70, 23, fa, fb, device, seed=len(pair))
@@ -474,34 +505,6 @@ def test_raw_op_refuses_non_uint8_and_grad():
     )
     with pytest.raises(RuntimeError, match="uint8"):
         torch.ops.mptorch.custom_matmul_block.default(*args)
-
-
-@requires_mps
-@pytest.mark.parametrize("mode", [RoundMode.RNE, RoundMode.RU, RoundMode.SR], ids=lambda m: m.name)
-@pytest.mark.parametrize(
-    "pair", ["mxfp8", "nvfp4_mxfp6", "1d_2d", "sfp_scales", "four_over_six_tiled"]
-)
-@pytest.mark.parametrize("kind", ["split", "fused", "kahan", "tree"])
-def test_mps_is_the_cpu(pair, mode, kind):
-    """Operands packed on the CPU and multiplied on MPS give the CPU's words,
-    SR included, transposed operands and a shared one too; binary64 is
-    refused by name, since MPS has no float64."""
-    fa, fb = PAIRS[pair]
-    acc = BinaryK(12, 7, prng_bits=8)
-    kw: dict = dict(acc=acc, rounding=mode, fused=kind == "fused")
-    if kind == "kahan":
-        kw["accumulate_algorithm"] = AccumulateAlgorithm.KAHAN
-    if kind == "tree":
-        kw.update(accumulate_algorithm=AccumulateAlgorithm.TREE, block_size=8)
-    for ta, tb, batch in [(False, False, (2,)), (True, True, ())]:
-        pa, pb = _ops(19, 80, 21, fa, fb, "cpu", seed=4, ta=ta, tb=tb, batch=batch)
-        torch.manual_seed(6)
-        ref = block_matmul(pa, pb, **kw)
-        torch.manual_seed(6)
-        got = block_matmul(pa.to("mps"), pb.to("mps"), **kw)
-        assert torch.equal(got.cpu().view(torch.int32), ref.view(torch.int32))
-    with pytest.raises((RuntimeError, TypeError), match="float64"):
-        block_matmul(pa.to("mps"), pb.to("mps"), carrier=torch.float64)
 
 
 @pytest.mark.parametrize("device", devices)

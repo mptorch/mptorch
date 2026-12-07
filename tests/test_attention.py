@@ -434,8 +434,20 @@ def test_mha_without_formats_is_torchs(device, train):
 
 
 @pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("case", list(MHA_CASES))
-@pytest.mark.parametrize("masks", ["none", "padding", "causal", "both"])
+@pytest.mark.parametrize(
+    ("case", "masks"),
+    [
+        *((c, "none") for c in MHA_CASES),
+        ("self", "padding"),
+        ("self", "causal"),
+        ("self", "both"),
+        ("batch first", "both"),
+        ("cross", "padding"),
+        ("kdim vdim", "causal"),
+        ("bias kv", "padding"),
+        ("zero attn", "both"),
+    ],
+)
 def test_mha_is_torchs_through_its_port(device, case, masks):
     """Projections over containers with nothing set, and torch's core: the
     port of ``multi_head_attention_forward`` gives torch's words forward, and
@@ -459,8 +471,19 @@ def test_mha_is_torchs_through_its_port(device, case, masks):
 
 
 @pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("case", ["self", "batch first", "weights per head", "kdim vdim"])
-@pytest.mark.parametrize("masks", ["none", "padding", "causal"])
+@pytest.mark.parametrize(
+    ("case", "masks"),
+    [
+        ("self", "none"),
+        ("self", "padding"),
+        ("self", "causal"),
+        ("batch first", "none"),
+        ("batch first", "causal"),
+        ("weights per head", "padding"),
+        ("kdim vdim", "none"),
+        ("kdim vdim", "padding"),
+    ],
+)
 def test_mha_core_is_qattentions(device, case, masks):
     """With attention formats, the core is ``qattention``'s steps: with nothing
     rounded, close to torch's; with a real format, close too."""

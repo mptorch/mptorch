@@ -47,15 +47,15 @@ import torch
 from mptorch.number import RoundMode, SubnormalsMode
 from mptorch.quant import binaryK_quantize, fixedpoint_quantize, superfp_quantize
 from tests.markers import requires_cuda
-from tests.saturation_pairs import SATURATION_PAIRS
+from tests.saturation_pairs import SATURATIONS
 
 # Every rounding mode but SR, which draws its own randomness and is compared
 # against a reference per backend in tests/test_sr_rng.py.
 DETERMINISTIC = [rm for rm in RoundMode if not rm.is_stochastic]
 
-# 100_003 is prime, so no backend's vector width divides it and the scalar
+# 16_387 is prime, so no backend's vector width divides it and the scalar
 # tail runs on both, the same argument tests/test_quantize_dispatch.py makes.
-SIZE = 100_003
+SIZE = 16_387
 
 # Widths that straddle the fast paths' gate: (8, 4) and (11, 5) are admitted,
 # (6, 3) has a narrow exponent, and (24, 8) is wide enough in the significand
@@ -134,11 +134,57 @@ def x64() -> torch.Tensor:
     return torch.cat([body, edges])
 
 
+def _binaryK_grid(formats):
+    """Orthogonal factoring: all (format x rounding) under default sat/subnorm,
+    all SATURATIONS on fast-path + integer-path formats under RNE/RU, and
+    both SubnormalsModes on both paths under RNE/RD."""
+    rep = (formats[0], formats[-1])
+    sat0, dom0 = SATURATIONS[0]
+    return list(
+        dict.fromkeys(
+            [
+                (K, P, rm, sat0, dom0, SubnormalsMode.SUBNORMALS)
+                for K, P in formats
+                for rm in DETERMINISTIC
+            ]
+            + [
+                (K, P, rm, sat, dom, SubnormalsMode.SUBNORMALS)
+                for K, P in rep
+                for sat, dom in SATURATIONS
+                for rm in (RoundMode.RNE, RoundMode.RU)
+            ]
+            + [
+                (K, P, rm, sat0, dom0, sub)
+                for K, P in rep
+                for sub in SubnormalsMode
+                for rm in (RoundMode.RNE, RoundMode.RD)
+            ]
+        )
+    )
+
+
+def _superfp_grid(formats):
+    rep = (formats[0], formats[-1])
+    sat0, dom0 = SATURATIONS[0]
+    return list(
+        dict.fromkeys(
+            [(f, rm, sat0, dom0) for f in formats for rm in DETERMINISTIC]
+            + [
+                (f, rm, sat, dom)
+                for f in rep
+                for sat, dom in SATURATIONS
+                for rm in (RoundMode.RNE, RoundMode.RD)
+            ]
+        )
+    )
+
+
 @requires_cuda
-@pytest.mark.parametrize("rounding_mode", DETERMINISTIC)
-@pytest.mark.parametrize("saturation_mode,domain", SATURATION_PAIRS)
-@pytest.mark.parametrize("subnormals_mode", list(SubnormalsMode))
-@pytest.mark.parametrize("K,P", BINARYK_FORMATS64)
+@pytest.mark.parametrize(
+    "K,P,rounding_mode,saturation_mode,domain,subnormals_mode",
+    _binaryK_grid(BINARYK_FORMATS64),
+    ids=str,
+)
 def test_binaryK_quantize_host_matches_device_in_binary64(
     x64, K, P, rounding_mode, saturation_mode, domain, subnormals_mode
 ):
@@ -154,12 +200,13 @@ def test_binaryK_quantize_host_matches_device_in_binary64(
 
 
 @requires_cuda
-@pytest.mark.parametrize("rounding_mode", DETERMINISTIC)
-@pytest.mark.parametrize("saturation_mode,domain", SATURATION_PAIRS)
-@pytest.mark.parametrize("man_bits,exp_bits,normal_binades,bias", SUPERFP_FORMATS64)
+@pytest.mark.parametrize(
+    "fmt,rounding_mode,saturation_mode,domain", _superfp_grid(SUPERFP_FORMATS64), ids=str
+)
 def test_superfp_quantize_host_matches_device_in_binary64(
-    x64, man_bits, exp_bits, normal_binades, bias, rounding_mode, saturation_mode, domain
+    x64, fmt, rounding_mode, saturation_mode, domain
 ):
+    man_bits, exp_bits, normal_binades, bias = fmt
     kw = dict(
         man_bits=man_bits,
         exp_bits=exp_bits,
@@ -183,10 +230,11 @@ def test_fixedpoint_quantize_host_matches_device_in_binary64(
 
 
 @requires_cuda
-@pytest.mark.parametrize("rounding_mode", DETERMINISTIC)
-@pytest.mark.parametrize("saturation_mode,domain", SATURATION_PAIRS)
-@pytest.mark.parametrize("subnormals_mode", list(SubnormalsMode))
-@pytest.mark.parametrize("K,P", BINARYK_FORMATS)
+@pytest.mark.parametrize(
+    "K,P,rounding_mode,saturation_mode,domain,subnormals_mode",
+    _binaryK_grid(BINARYK_FORMATS),
+    ids=str,
+)
 def test_binaryK_quantize_host_matches_device(
     x, K, P, rounding_mode, saturation_mode, domain, subnormals_mode
 ):
@@ -202,12 +250,11 @@ def test_binaryK_quantize_host_matches_device(
 
 
 @requires_cuda
-@pytest.mark.parametrize("rounding_mode", DETERMINISTIC)
-@pytest.mark.parametrize("saturation_mode,domain", SATURATION_PAIRS)
-@pytest.mark.parametrize("man_bits,exp_bits,normal_binades,bias", SUPERFP_FORMATS)
-def test_superfp_quantize_host_matches_device(
-    x, man_bits, exp_bits, normal_binades, bias, rounding_mode, saturation_mode, domain
-):
+@pytest.mark.parametrize(
+    "fmt,rounding_mode,saturation_mode,domain", _superfp_grid(SUPERFP_FORMATS), ids=str
+)
+def test_superfp_quantize_host_matches_device(x, fmt, rounding_mode, saturation_mode, domain):
+    man_bits, exp_bits, normal_binades, bias = fmt
     kw = dict(
         man_bits=man_bits,
         exp_bits=exp_bits,

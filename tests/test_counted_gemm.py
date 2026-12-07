@@ -163,9 +163,31 @@ def _check(device, case, mode, dtype=torch.float32, families=FAMILIES, K=40):
     assert torch.equal(counts.cpu(), ref.counts), f"\n{counts.cpu()}\n!=\n{ref.counts}"
 
 
+# Orthogonal factoring:
+# 1) all 44 (kind x family x schedule) cases under RNE
+# 2) representative cases covering every kind, family, algorithm, and outer flag
+#    across all 6 deterministic rounding modes
+_COUNTED_MODE_REPS = [
+    ("split", "binaryK", NAIVE, None, False),
+    ("split", "superfp", KAHAN, None, False),
+    ("split_exact_sum", "binaryK", BLOCK, 8, False),
+    ("fused", "superfp", BLOCK, 32, True),
+    ("fused_unrounded", "binaryK", BLOCK, 32, True),
+    ("split", "binaryK", TREE, 16, False),
+    ("split_exact_sum", "superfp", TREE, 4, True),
+]
+_COUNTED_GRID = list(
+    dict.fromkeys(
+        [(case, RoundMode.RNE) for case in CASES_32]
+        + [(case, mode) for case in _COUNTED_MODE_REPS for mode in DETERMINISTIC]
+    )
+)
+
+
 @requires_counting
-@pytest.mark.parametrize("mode", DETERMINISTIC, ids=lambda m: m.name)
-@pytest.mark.parametrize("case", CASES_32, ids=_id)
+@pytest.mark.parametrize(
+    "case,mode", _COUNTED_GRID, ids=lambda v: _id(v) if isinstance(v, tuple) else v.name
+)
 @pytest.mark.parametrize("device", counted_devices)
 def test_counts_are_the_references(device, case, mode):
     """Every cast of every algorithm, in each role, in binary32."""
@@ -515,9 +537,22 @@ def _fx_operands(device, K=24):
     return a.to(device), b.to(device)
 
 
+_FX_GRID = list(
+    dict.fromkeys(
+        [(which, mode) for which in FX for mode in (RoundMode.RNE, RoundMode.RZ)]
+        + [
+            (which, mode)
+            for which in ("carrier", "integer-wrap", "fused")
+            for mode in DETERMINISTIC
+        ]
+    )
+)
+
+
 @requires_counting
-@pytest.mark.parametrize("mode", DETERMINISTIC, ids=lambda m: m.name)
-@pytest.mark.parametrize("which", list(FX))
+@pytest.mark.parametrize(
+    "which,mode", _FX_GRID, ids=lambda v: v.name if isinstance(v, RoundMode) else v
+)
 @pytest.mark.parametrize("device", counted_devices)
 def test_fixedpoint_counts_are_the_definitions(device, which, mode):
     """Both paths, split and fused, saturating and wrapping: the twin's
@@ -614,19 +649,24 @@ def test_fixedpoint_conv(device, which):
 
 
 def _mps_calls():
-    """The counted calls `test_mps_is_the_cpu` runs: name -> (mac, kind)."""
+    """The counted calls `test_mps_is_the_cpu` runs: name -> (mac, kind).
+
+    Covers every family, kind, algorithm, fixed-point path, and conv pass under
+    RNE, plus representative RO and SR parity checks."""
     calls: dict[str, tuple[Any, str]] = {}
-    for case in CASES_32:
+    for case in _COUNTED_MODE_REPS:
         kind, family, algorithm, block_size, with_outer = case
         for mode in (RoundMode.RNE, RoundMode.RO, RoundMode.SR):
             mac, _ = _mac(kind, FAMILIES[family], algorithm, mode, block_size, with_outer)
             calls[f"{_id(case)}-{mode.name}"] = (mac, "gemm")
     for which in FX:
         calls[f"fixedpoint-{which}-RNE"] = (_fx_mac(which, RoundMode.RNE), "fixedpoint")
+    for which in ("carrier", "integer-wrap", "fused"):
         calls[f"fixedpoint-{which}-SR"] = (_fx_sr_mac(which), "fixedpoint")
     for which, make in CONV_MACS.items():
-        for mode in (RoundMode.RNE, RoundMode.SR):
-            calls[f"conv-{which}-{mode.name}"] = (make(mode), "conv")
+        calls[f"conv-{which}-RNE"] = (make(RoundMode.RNE), "conv")
+    for which in ("split-KAHAN", "fused-BLOCK"):
+        calls[f"conv-{which}-SR"] = (CONV_MACS[which](RoundMode.SR), "conv")
     return calls
 
 

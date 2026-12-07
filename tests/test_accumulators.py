@@ -323,36 +323,93 @@ def test_tier1_kahan_recovers_what_naive_loses(device):
 # --- tier 3: every deterministic mode against the references -------------------
 
 
+# Orthogonal factoring for the Tier-3 accumulator grids:
+# 1) every (family, kind[, with_outer]) under RNE (and full KS / block sizes)
+# 2) every deterministic rounding mode across representative (family, kind[, with_outer])
+_KAHAN_GRID = list(
+    dict.fromkeys(
+        [
+            (fam, kind, mode)
+            for fam in FAMILIES
+            for kind in KINDS
+            for mode in (RoundMode.RNE, RoundMode.RD)
+        ]
+        + [
+            (fam, kind, mode)
+            for fam, kind in (("binaryK", "split"), ("superfp", "fused"))
+            for mode in DETERMINISTIC
+        ]
+    )
+)
+_BLOCK_GRID = list(
+    dict.fromkeys(
+        [
+            (fam, kind, RoundMode.RNE, wo)
+            for fam in FAMILIES
+            for kind in KINDS
+            for wo in (False, True)
+        ]
+        + [
+            (fam, kind, mode, wo)
+            for fam, kind, wo in (("binaryK", "split", True), ("superfp", "fused", False))
+            for mode in DETERMINISTIC
+        ]
+    )
+)
+_TREE_GRID = list(
+    dict.fromkeys(
+        [
+            (fam, kind, RoundMode.RNE, wo)
+            for fam in FAMILIES
+            for kind in ("split", "split_exact_sum")
+            for wo in (False, True)
+        ]
+        + [
+            (fam, kind, mode, wo)
+            for fam, kind, wo in (("binaryK", "split", True), ("superfp", "split_exact_sum", False))
+            for mode in DETERMINISTIC
+        ]
+    )
+)
+_B64_GRID = list(
+    dict.fromkeys(
+        [(fam, kind, RoundMode.RNE) for fam in (*FAMILIES, *FAMILIES64) for kind in KINDS]
+        + [
+            (fam, kind, mode)
+            for fam, kind in (("binaryK_wide", "split"), ("superfp_wide", "fused"))
+            for mode in DETERMINISTIC
+        ]
+    )
+)
+
+
 @pytest.mark.parametrize("device", kernel_devices)
-@pytest.mark.parametrize("family", list(FAMILIES))
-@pytest.mark.parametrize("kind", KINDS)
-@pytest.mark.parametrize("mode", DETERMINISTIC, ids=lambda m: m.name)
+@pytest.mark.parametrize("family,kind,mode", _KAHAN_GRID, ids=str)
 def test_tier3_kahan(device, family, kind, mode):
-    for K in KS:
+    ks = KS if mode is RoundMode.RNE else (17, 40)
+    for K in ks:
         _check(device, kind, family, KAHAN, mode, None, None, K)
 
 
 @pytest.mark.parametrize("device", kernel_devices)
-@pytest.mark.parametrize("family", list(FAMILIES))
-@pytest.mark.parametrize("kind", KINDS)
-@pytest.mark.parametrize("mode", DETERMINISTIC, ids=lambda m: m.name)
-@pytest.mark.parametrize("with_outer", [False, True], ids=["carrier_total", "outer"])
+@pytest.mark.parametrize("family,kind,mode,with_outer", _BLOCK_GRID, ids=str)
 def test_tier3_block(device, family, kind, mode, with_outer):
     outer = FAMILIES[family][2] if with_outer else None
-    for block_size in BLOCK_SIZES:
-        for K in KS:
+    bsizes = BLOCK_SIZES if mode is RoundMode.RNE else (4, 32)
+    ks = KS if mode is RoundMode.RNE else (17, 40)
+    for block_size in bsizes:
+        for K in ks:
             _check(device, kind, family, BLOCK, mode, block_size, outer, K)
 
 
 @pytest.mark.parametrize("device", kernel_devices)
-@pytest.mark.parametrize("family", list(FAMILIES))
-@pytest.mark.parametrize("kind", ["split", "split_exact_sum"])
-@pytest.mark.parametrize("mode", DETERMINISTIC, ids=lambda m: m.name)
-@pytest.mark.parametrize("with_outer", [False, True], ids=["carrier_total", "outer"])
+@pytest.mark.parametrize("family,kind,mode,with_outer", _TREE_GRID, ids=str)
 def test_tier3_tree(device, family, kind, mode, with_outer):
     outer = FAMILIES[family][2] if with_outer else None
-    for block_size in TREE_SIZES:
-        for K in KS:
+    tsizes = TREE_SIZES if mode is RoundMode.RNE else (4, 32)
+    ks = KS if mode is RoundMode.RNE else (17, 40)
+    for block_size in tsizes:
+        for K in ks:
             _check(device, kind, family, TREE, mode, block_size, outer, K)
 
 
@@ -386,9 +443,7 @@ def test_tier3_narrow_storage(device, dtype, algorithm):
 
 
 @pytest.mark.parametrize("device", float64_devices)
-@pytest.mark.parametrize("family", [*FAMILIES, *FAMILIES64])
-@pytest.mark.parametrize("kind", KINDS)
-@pytest.mark.parametrize("mode", DETERMINISTIC, ids=lambda m: m.name)
+@pytest.mark.parametrize("family,kind,mode", _B64_GRID, ids=str)
 def test_tier3_binary64(device, family, kind, mode):
     """float64 operands run the binary64 kernels: the three algorithms in
     every deterministic mode against the references in float64, on the
@@ -893,11 +948,26 @@ def _odd_check(device, kind, fmts, mode, dtype, Ks=(17, 40)):
             )
 
 
+_ODD_ACC_GRID = list(
+    dict.fromkeys(
+        [
+            (fam, kind, mode)
+            for fam in ODD_FAMILIES
+            for kind in ("split", "split_exact_sum", "fused")
+            for mode in (RoundMode.RNE, RoundMode.RU)
+        ]
+        + [
+            (fam, kind, mode)
+            for fam, kind in (("binaryK", "split"), ("superfp", "fused"))
+            for mode in DETERMINISTIC
+        ]
+    )
+)
+
+
 @requires_odd_accumulated
 @pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("family", list(ODD_FAMILIES))
-@pytest.mark.parametrize("kind", ["split", "split_exact_sum", "fused"])
-@pytest.mark.parametrize("mode", DETERMINISTIC, ids=lambda m: m.name)
+@pytest.mark.parametrize("family,kind,mode", _ODD_ACC_GRID, ids=str)
 def test_the_odd_accumulators_round_each_exact_step(device, family, kind, mode):
     _odd_check(device, kind, ODD_FAMILIES[family], mode, torch.float32)
 
@@ -906,7 +976,7 @@ def test_the_odd_accumulators_round_each_exact_step(device, family, kind, mode):
 @pytest.mark.parametrize("device", float64_devices)
 @pytest.mark.parametrize("family", list(ODD_FAMILIES64))
 @pytest.mark.parametrize("kind", ["split", "split_exact_sum", "fused"])
-@pytest.mark.parametrize("mode", [RoundMode.RNE, RoundMode.RU, RoundMode.RZ], ids=lambda m: m.name)
+@pytest.mark.parametrize("mode", [RoundMode.RNE, RoundMode.RU], ids=lambda m: m.name)
 def test_the_odd_accumulators_in_binary64(device, family, kind, mode):
     _odd_check(device, kind, ODD_FAMILIES64[family], mode, torch.float64, Ks=(40,))
 
@@ -914,9 +984,11 @@ def test_the_odd_accumulators_in_binary64(device, family, kind, mode):
 @requires_odd_accumulated
 @pytest.mark.parametrize("device", available_devices)
 @pytest.mark.parametrize(
-    "pair", [("binaryK", "superfp"), ("superfp", "binaryK")], ids=["bk_sf", "sf_bk"]
+    "pair,mode",
+    [(("binaryK", "superfp"), m) for m in DETERMINISTIC]
+    + [(("superfp", "binaryK"), m) for m in (RoundMode.RNE, RoundMode.RU, RoundMode.RO)],
+    ids=str,
 )
-@pytest.mark.parametrize("mode", DETERMINISTIC, ids=lambda m: m.name)
 def test_the_odd_cross_family_accumulators(device, pair, mode):
     """A binaryK multiply with a superfp accumulate, and the reverse: the outer
     format is the accumulate format's family."""

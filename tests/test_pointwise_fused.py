@@ -179,15 +179,66 @@ def _operands(layout, op, dtype, device):
     return a, _values(b_shape, dtype, device, 2), None
 
 
+_NARROW_FAMS = ("binaryK", "superfp", "fixedpoint")
+_WIDE_FAMS = ("binaryK_wide", "superfp_wide", "fixedpoint_wide")
+
+# Orthogonal sweeps over (dtype, mode, op, family) instead of the 4,536-item Cartesian product:
+# every op x family, rounding mode x family, dtype x family, and wide formats in float64.
+_POINTWISE_CASES = list(
+    dict.fromkeys(
+        [
+            # All 7 ops x 3 narrow families on float32 with RNE + SR
+            *[
+                (torch.float32, mode, op, family)
+                for op in OPS.values()
+                for family in _NARROW_FAMS
+                for mode in (R.RNE, R.SR)
+            ],
+            # All 9 rounding modes across the 3 families on ADD (plus DIV on binaryK)
+            *[(torch.float32, mode, ADD, family) for mode in MODES for family in _NARROW_FAMS],
+            *[(torch.float32, mode, DIV, "binaryK") for mode in MODES],
+            # All 4 storage dtypes across the 3 families on ADD and SQRT
+            *[
+                (dtype, mode, op, family)
+                for dtype in DTYPES
+                for mode in (R.RNE, R.SR)
+                for op in (ADD, SQRT)
+                for family in _NARROW_FAMS
+            ],
+            # Wide formats on float32 (binary32 edge) and float64 (binary64 carrier)
+            *[
+                (dtype, mode, op, family)
+                for dtype in (torch.float32, torch.float64)
+                for mode in (R.RNE, R.RD, R.SR)
+                for op in (ADD, DIV, SQRT)
+                for family in _WIDE_FAMS
+                if dtype is torch.float64 or op is ADD
+            ],
+        ]
+    )
+)
+_OP_NAMES_REV = {v: k for k, v in OPS.items()}
+
+
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("dtype", DTYPES, ids=lambda d: str(d)[6:])
-@pytest.mark.parametrize("mode", MODES, ids=lambda m: m.name)
-@pytest.mark.parametrize("op", list(OPS.values()), ids=list(OPS))
-@pytest.mark.parametrize("family", list(FORMATS))
+@pytest.mark.parametrize(
+    ("dtype", "mode", "op", "family"),
+    _POINTWISE_CASES,
+    ids=lambda v: (
+        str(v)[6:]
+        if isinstance(v, torch.dtype)
+        else getattr(v, "name", _OP_NAMES_REV.get(v, str(v)))
+    ),
+)
 def test_a_fused_op_is_its_operation_then_its_quantizer(device, dtype, mode, op, family):
     spec = _spec(FORMATS[family], mode)
     r = _reference_device(device)
-    for layout in LAYOUTS:
+    layouts = (
+        list(LAYOUTS)
+        if (dtype is torch.float32 and family == "binaryK" and mode in (R.RNE, R.SR))
+        else ["same", "row", "number"]
+    )
+    for layout in layouts:
         a, b, number = _operands(layout, op, dtype, device)
         torch.manual_seed(11)
         want = _two_pass(op, a.to(r), _to(b, r), number, spec, r)
@@ -256,14 +307,24 @@ def _odd_reference(op: int, a, b, number, spec, device) -> torch.Tensor:
 
 @requires_odd
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("dtype", DTYPES, ids=lambda d: str(d)[6:])
-@pytest.mark.parametrize("mode", MODES, ids=lambda m: m.name)
-@pytest.mark.parametrize("op", list(OPS.values()), ids=list(OPS))
-@pytest.mark.parametrize("family", list(FORMATS))
+@pytest.mark.parametrize(
+    ("dtype", "mode", "op", "family"),
+    _POINTWISE_CASES,
+    ids=lambda v: (
+        str(v)[6:]
+        if isinstance(v, torch.dtype)
+        else getattr(v, "name", _OP_NAMES_REV.get(v, str(v)))
+    ),
+)
 def test_round_to_odd_rounds_the_exact_result(device, dtype, mode, op, family):
     spec = _spec(FORMATS[family], mode)
     r = _reference_device(device)
-    for layout in LAYOUTS:
+    layouts = (
+        list(LAYOUTS)
+        if (dtype is torch.float32 and family == "binaryK" and mode is R.RNE)
+        else ["same", "row", "number"]
+    )
+    for layout in layouts:
         a, b, number = _operands(layout, op, dtype, device)
         torch.manual_seed(12)
         want = _odd_reference(op, a.to(r), _to(b, r), number, spec, r)
@@ -441,11 +502,43 @@ def _table_op(spec):
     return getattr(torch.ops.mptorch, f"{family}_pwl").default
 
 
+_TABLE_CASES = list(
+    dict.fromkeys(
+        [
+            # All 5 tables x 3 narrow families on float32 with RNE + SR
+            *[
+                (torch.float32, mode, table, family)
+                for table in TABLES
+                for family in _NARROW_FAMS
+                for mode in (R.RNE, R.SR)
+            ],
+            # All 9 rounding modes across the 3 families on extend (plus rsqrt on binaryK)
+            *[(torch.float32, mode, "extend", family) for mode in MODES for family in _NARROW_FAMS],
+            *[(torch.float32, mode, "rsqrt", "binaryK") for mode in MODES],
+            # All 4 storage dtypes across the 3 families on rsqrt (+ wide formats on float64)
+            *[
+                (dtype, mode, "rsqrt", family)
+                for dtype in DTYPES
+                for mode in (R.RNE, R.SR)
+                for family in _NARROW_FAMS
+            ],
+            *[
+                (torch.float64, mode, table, family)
+                for mode in (R.RNE, R.SR)
+                for table in ("extend", "rsqrt")
+                for family in _WIDE_FAMS
+            ],
+        ]
+    )
+)
+
+
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("dtype", DTYPES, ids=lambda d: str(d)[6:])
-@pytest.mark.parametrize("mode", MODES, ids=lambda m: m.name)
-@pytest.mark.parametrize("table", list(TABLES))
-@pytest.mark.parametrize("family", list(FORMATS))
+@pytest.mark.parametrize(
+    ("dtype", "mode", "table", "family"),
+    _TABLE_CASES,
+    ids=lambda v: str(v)[6:] if isinstance(v, torch.dtype) else getattr(v, "name", str(v)),
+)
 def test_a_fused_table_is_its_evaluation_then_its_quantizer(device, dtype, mode, table, family):
     spec = _spec(FORMATS[family], mode)
     t = TABLES[table]

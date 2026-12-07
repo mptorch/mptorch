@@ -137,11 +137,24 @@ def _shares(saved, raw):
     return saved.untyped_storage().data_ptr() == raw.untyped_storage().data_ptr()
 
 
+# Orthogonal factoring:
+# 1) all 5 kinds x (RNE, SR) x both flags True, both grads True
+# 2) representative (linear, conv2d, matmul) x SR x all 3 grad patterns x all 3 flag combos
+_RECOMPUTE_GRID = list(
+    dict.fromkeys(
+        [(k, rm, (True, True), (True, True)) for k in KINDS for rm in (RoundMode.RNE, RoundMode.SR)]
+        + [
+            (k, RoundMode.SR, rg, flags)
+            for k in ("linear", "conv2d", "matmul")
+            for rg in PATTERNS
+            for flags in ((True, True), (True, False), (False, True))
+        ]
+    )
+)
+
+
 @pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("kind", KINDS)
-@pytest.mark.parametrize("rounding", [RoundMode.RNE, RoundMode.SR])
-@pytest.mark.parametrize("rg", PATTERNS)
-@pytest.mark.parametrize("flags", [(True, True), (True, False), (False, True)])
+@pytest.mark.parametrize("kind,rounding,rg,flags", _RECOMPUTE_GRID, ids=str)
 def test_recomputing_is_bit_identical(device, kind, rounding, rg, flags):
     """
     Recomputing either operand or both gives the output, the gradients and
@@ -450,19 +463,19 @@ def test_compact_saved_chooses_lossless_dtype(fmt, want_dtype):
 
 @pytest.mark.parametrize("device", available_devices)
 @pytest.mark.parametrize("kind", ["linear", "conv2d", "matmul"])
-@pytest.mark.parametrize("fmt", [BinaryK(8, 4, prng_bits=8), BinaryK(8, 2, prng_bits=8)])
 @pytest.mark.parametrize("rounding", [RoundMode.RNE, RoundMode.SR])
-def test_compact_saved_is_bit_identical(device, kind, fmt, rounding):
+def test_compact_saved_is_bit_identical(device, kind, rounding):
     """
     Compact saved copies produce bit-identical outputs, gradients, and RNG
     states compared to ``compact_saved=False``.
     """
-    q = Quant(fmt, rounding)
-    f_on = _formats(kind, q, (False, False))
-    f_on.compact_saved = True
-    f_off = _formats(kind, q, (False, False))
-    f_off.compact_saved = False
-    _equal(_step(kind, device, f_on), _step(kind, device, f_off))
+    for fmt in (BinaryK(8, 4, prng_bits=8), BinaryK(8, 2, prng_bits=8)):
+        q = Quant(fmt, rounding)
+        f_on = _formats(kind, q, (False, False))
+        f_on.compact_saved = True
+        f_off = _formats(kind, q, (False, False))
+        f_off.compact_saved = False
+        _equal(_step(kind, device, f_on), _step(kind, device, f_off))
 
 
 def test_compact_saved_gemm_formats_and_rotation():

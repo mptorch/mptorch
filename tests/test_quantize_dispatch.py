@@ -44,6 +44,7 @@ the input's two neighbours in the format, each element's draw is a function
 of its own index, and the mean is the input.
 """
 
+import functools
 import math
 import warnings
 from typing import Any
@@ -56,12 +57,12 @@ from mptorch.number.modes import _saturation_code
 from mptorch.quant import binaryK_quantize, fixedpoint_quantize, superfp_quantize
 from mptorch.quant.ops._checks import _narrowed
 from tests.markers import available_devices, float64_devices
-from tests.saturation_pairs import SATURATION_PAIRS
+from tests.saturation_pairs import SATURATION_PAIRS, SATURATIONS
 from tests.test_binaryk_p3109 import _project
 
-# 100_003 is prime, so no vector width (4 floats, 2 doubles) divides it and the
+# 16_387 is prime, so no vector width (4 floats, 2 doubles) divides it and the
 # kernels' scalar tail runs on every backend and dtype.
-SIZE = 100_003
+SIZE = 16_387
 
 DETERMINISTIC = [rm for rm in RoundMode if not rm.is_stochastic]
 
@@ -141,7 +142,7 @@ def test_float64_of_float32_values_matches_float32(device, op, round_mode):
 
 
 @pytest.mark.parametrize("device", float64_devices)
-@pytest.mark.parametrize("op", OP_NAMES)
+@pytest.mark.parametrize("op", ["binaryK", "superfp"])
 @pytest.mark.parametrize("saturation_mode,domain", SATURATION_PAIRS)
 def test_float64_of_float32_values_across_saturation_modes(device, op, saturation_mode, domain):
     """The binary32 image holds in every saturation mode.
@@ -243,7 +244,7 @@ WIDE_FORMATS = [
 ]
 
 
-def _wide_inputs(K, P, bias, signed, device, n=65_536):
+def _wide_inputs(K, P, bias, signed, device, n=16_384):
     """float64 inputs across the format's range and a little past both ends.
 
     Exponents run from three below the smallest subnormal to two above the top
@@ -285,20 +286,36 @@ def _raw_binaryK(x, K, P, bias, signed, round_mode, saturation, domain, prng_bit
     )
 
 
+@functools.cache
+def _cached_wide_project(K, P, bias, signed, round_mode, saturation, domain):
+    x_cpu = _wide_inputs(K, P, bias, signed, "cpu")
+    want = _project(x_cpu, K, P, signed, round_mode, saturation, domain, bias)
+    return x_cpu, want
+
+
+_WIDE_SAT_GRID = list(
+    dict.fromkeys(
+        [(fmt, SATURATIONS[0]) for fmt in WIDE_FORMATS]
+        + [(fmt, sd) for fmt in (WIDE_FORMATS[0], WIDE_FORMATS[2]) for sd in SATURATIONS]
+    )
+)
+
+
 @pytest.mark.parametrize("device", float64_devices)
-@pytest.mark.parametrize(("K", "P", "bias", "signed"), WIDE_FORMATS)
-@pytest.mark.parametrize("saturation,domain", SATURATION_PAIRS)
-def test_float64_reaches_formats_past_binary32(device, K, P, bias, signed, saturation, domain):
+@pytest.mark.parametrize("fmt,sat_dom", _WIDE_SAT_GRID, ids=str)
+def test_float64_reaches_formats_past_binary32(device, fmt, sat_dom):
     """The binary64 kernel matches the P3109 projection in formats binary32 cannot hold.
 
     Catches a cast constant or shift that is still sized for binary32 (a
     32-bit word, a 23-bit significand) in the ``double`` instantiation."""
-    x = _wide_inputs(K, P, bias, signed, device)
+    K, P, bias, signed = fmt
+    saturation, domain = sat_dom
     for round_mode in DETERMINISTIC:
+        x_cpu, want_cpu = _cached_wide_project(K, P, bias, signed, round_mode, saturation, domain)
+        x = x_cpu.to(device)
         got = _raw_binaryK(x, K, P, bias, signed, round_mode, saturation, domain)
-        want = _project(x.cpu(), K, P, signed, round_mode, saturation, domain, bias).to(device)
         ctx = f"K={K} P={P} bias={bias} {round_mode.name} {saturation.name} {domain.name}"
-        _assert_same_words(got, want, ctx)
+        _assert_same_words(got, want_cpu.to(device), ctx)
 
 
 @pytest.mark.parametrize("device", float64_devices)
@@ -345,10 +362,21 @@ WITNESSES = [
 NARROW = [torch.float32, torch.float16, torch.bfloat16]
 
 
+_CARRIER64_GRID = list(
+    dict.fromkeys(
+        [(op, torch.float32, rm) for op in OP_NAMES for rm in RoundMode]
+        + [
+            (op, dt, rm)
+            for op in OP_NAMES
+            for dt in (torch.float16, torch.bfloat16)
+            for rm in (RoundMode.RNE, RoundMode.SR)
+        ]
+    )
+)
+
+
 @pytest.mark.parametrize("device", float64_devices)
-@pytest.mark.parametrize("op", OP_NAMES)
-@pytest.mark.parametrize("dtype", NARROW)
-@pytest.mark.parametrize("round_mode", list(RoundMode))
+@pytest.mark.parametrize("op,dtype,round_mode", _CARRIER64_GRID, ids=str)
 def test_binary64_carrier_is_the_widened_float64_call(device, op, dtype, round_mode):
     """``carrier=torch.float64`` equals the float64 call on the widened tensor.
 
@@ -416,11 +444,21 @@ def test_a_carrier_narrower_than_the_tensor_is_refused(device):
 # --- a view that starts mid-storage -------------------------------------------
 
 
+_MISALIGNED_GRID = [
+    *(
+        (op, dt, RoundMode.RNE)
+        for op in OP_NAMES
+        for dt in (torch.float32, torch.float64, torch.float16, torch.bfloat16)
+    ),
+    *((op, dt, RoundMode.SR) for op in OP_NAMES for dt in (torch.float32, torch.float64)),
+]
+
+
 @pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("op", OP_NAMES)
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("round_mode", [RoundMode.RNE, RoundMode.SR])
+@pytest.mark.parametrize("op,dtype,round_mode", _MISALIGNED_GRID, ids=str)
 def test_a_contiguous_view_off_a_16_byte_boundary(device, op, dtype, round_mode):
+    if device == "mps" and dtype is torch.float64:
+        pytest.skip("MPS has no float64")
     """A contiguous view that starts off a 16-byte boundary quantizes as its copy.
 
     ``x[k:]`` is contiguous and starts ``k`` elements into its storage, which

@@ -9,6 +9,7 @@ recomputed operands).
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from typing import Any
 
@@ -60,7 +61,14 @@ _FUSED_GEMM_CONFIGS = [
 ]
 
 
-@triton.autotune(configs=_FUSED_GEMM_CONFIGS, key=["M", "N", "K", "A_KIND", "B_KIND"])
+_FUSED_GEMM_ACTIVE_CONFIGS = (
+    _FUSED_GEMM_CONFIGS[-1:]
+    if os.environ.get("MPTORCH_TRITON_FAST_AUTOTUNE") == "1"
+    else _FUSED_GEMM_CONFIGS
+)
+
+
+@triton.autotune(configs=_FUSED_GEMM_ACTIVE_CONFIGS, key=["M", "N", "K", "A_KIND", "B_KIND"])
 @triton.jit
 def _fused_quant_gemm_kernel(
     a_ptr,

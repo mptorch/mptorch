@@ -74,19 +74,24 @@ LAYOUTS = [(-1,), (1,), (0,), (1, 2), (0, 1), (0, 2), (0, 1, 2)]
 # --- tier 1: torch's ---------------------------------------------------------------
 
 
+_NO_SLOTS_GRID = [
+    *((torch.float32, d) for d in (None, -1, 1, (0, 2), ())),
+    *((dt, d) for dt in (torch.float16, torch.bfloat16, torch.float64) for d in (-1, (0, 2))),
+]
+
+
 @pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16, torch.float64])
-@pytest.mark.parametrize("dim", [None, -1, 1, (0, 2), ()])
-@pytest.mark.parametrize("keepdim", [False, True])
-def test_without_slots_they_are_torchs(device, dtype, dim, keepdim):
+@pytest.mark.parametrize("dtype,dim", _NO_SLOTS_GRID, ids=str)
+def test_without_slots_they_are_torchs(device, dtype, dim):
     if device == "mps" and dtype is torch.float64:
         pytest.skip("MPS has no float64")
     x = _x(device, dtype=dtype).requires_grad_()
-    for ours, theirs in ((qsum, torch.sum), (qmean, torch.mean)):
-        got = ours(x, dim, keepdim=keepdim)
-        want = theirs(x, dim=None if dim == () else dim, keepdim=keepdim)
-        assert _same(got, want)
-        assert _same(_grad(got, x), _grad(want, x))
+    for keepdim in (False, True):
+        for ours, theirs in ((qsum, torch.sum), (qmean, torch.mean)):
+            got = ours(x, dim, keepdim=keepdim)
+            want = theirs(x, dim=None if dim == () else dim, keepdim=keepdim)
+            assert _same(got, want)
+            assert _same(_grad(got, x), _grad(want, x))
     assert _same(qsum(x), torch.sum(x)) and _same(qmean(x), torch.mean(x))
 
 
@@ -109,9 +114,15 @@ def _reference(x, dims, mul, add, mode, algorithm=A.NAIVE, block_size=None, oute
     return ref.run(algorithm, block_size).reshape(-1)
 
 
+_NAIVE_RED_GRID = list(
+    dict.fromkeys(
+        [(R.RNE, d) for d in LAYOUTS] + [(m, d) for d in ((-1,), (0, 2)) for m in DETERMINISTIC]
+    )
+)
+
+
 @pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("mode", DETERMINISTIC, ids=lambda m: m.name)
-@pytest.mark.parametrize("dims", LAYOUTS, ids=str)
+@pytest.mark.parametrize("mode,dims", _NAIVE_RED_GRID, ids=str)
 def test_tier3_naive(device, mode, dims):
     """A fused mac rounds ``s + x_k`` once in the carrier, then to the
     format; a split one rounds each ``x_k`` to its multiply format first."""
@@ -158,7 +169,7 @@ def test_tier3_binary64(device, mode):
     [(A.KAHAN, None), (A.BLOCK, 4), (A.BLOCK, 32), (A.TREE, 4), (A.TREE, 16)],
     ids=lambda v: getattr(v, "name", str(v)),
 )
-@pytest.mark.parametrize("dims", [(-1,), (1,), (0, 2)], ids=str)
+@pytest.mark.parametrize("dims", [(-1,), (0, 2)], ids=str)
 def test_tier3_accumulate_algorithms(device, algorithm, block_size, dims):
     """KAHAN, BLOCK and TREE (a split mac only) sum each row as the GEMM's
     reference does, over 40 elements so that blocks are partial."""

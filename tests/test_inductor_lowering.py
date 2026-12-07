@@ -124,27 +124,34 @@ def _assert_same_bits(got: torch.Tensor, want: torch.Tensor) -> None:
 
 
 @pytest.mark.parametrize("device", cuda_devices)
-@pytest.mark.parametrize("fmt", FORMATS)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("inplace", [False, True])
-def test_inductor_lowering_bit_identity(device, fmt, dtype, inplace):
+def test_inductor_lowering_bit_identity(device, dtype, inplace):
+    """Every lowered RNE format matches eager bit-for-bit across dtypes and in-place,
+    bundled into one compiled graph per (dtype, inplace) to avoid 96 cold compiles."""
     torch._dynamo.reset()
     x = _special_and_random(device, dtype)
-    q = Quant(fmt, inplace=inplace)
+    quants = [Quant(p.values[0], inplace=inplace) for p in FORMATS]  # ty: ignore[invalid-argument-type]
     if inplace:
 
         def fn(t):
-            y = t.clone()
-            q(y)
-            return y
+            outs = []
+            for q in quants:
+                y = t.clone()
+                q(y)
+                outs.append(y)
+            return tuple(outs)
 
     else:
-        fn = q
+
+        def fn(t):
+            return tuple(q(t) for q in quants)
 
     compiled = torch.compile(fn, fullgraph=True)
-    got = compiled(x)
-    want = fn(x)
-    _assert_same_bits(got, want)
+    gots = compiled(x)
+    wants = fn(x)
+    for got, want in zip(gots, wants, strict=True):
+        _assert_same_bits(got, want)
 
 
 @pytest.mark.parametrize("device", cuda_devices)
@@ -173,21 +180,19 @@ def test_inductor_fuses_pointwise_and_quant(device):
 
 
 @pytest.mark.parametrize("device", cuda_devices)
-@pytest.mark.parametrize(
-    "fmt,rm",
-    [
-        pytest.param(OFP8_E4M3, RoundMode.RNA, id="ocp_e4m3_rna"),
-        pytest.param(OFP8_E4M3, RoundMode.RU, id="ocp_e4m3_ru"),
-        pytest.param(OFP8_E4M3, RoundMode.RD, id="ocp_e4m3_rd"),
-        pytest.param(OFP8_E4M3, RoundMode.RZ, id="ocp_e4m3_rz"),
-        pytest.param(OFP8_E4M3, RoundMode.RO, id="ocp_e4m3_ro"),
-        pytest.param(OFP8_E5M2, RoundMode.RU, id="ocp_e5m2_ru"),
-        pytest.param(
-            BinaryK(8, 4, is_signed=False, saturation=SaturationMode.SAT_FINITE),
-            RoundMode.RD,
-            id="binaryK_unsigned_rd",
-        ),
-        pytest.param(
+def test_inductor_directed_and_superfp_bit_identity(device):
+    """All lowered directed BinaryK/OCPFloat/FixedPoint modes match eager bit-for-bit."""
+    torch._dynamo.reset()
+    x = _special_and_random(device, torch.float32)
+    quants = [
+        Quant(OFP8_E4M3, RoundMode.RNA),
+        Quant(OFP8_E4M3, RoundMode.RU),
+        Quant(OFP8_E4M3, RoundMode.RD),
+        Quant(OFP8_E4M3, RoundMode.RZ),
+        Quant(OFP8_E4M3, RoundMode.RO),
+        Quant(OFP8_E5M2, RoundMode.RU),
+        Quant(BinaryK(8, 4, is_signed=False, saturation=SaturationMode.SAT_FINITE), RoundMode.RD),
+        Quant(
             BinaryK(
                 8,
                 4,
@@ -196,20 +201,19 @@ def test_inductor_fuses_pointwise_and_quant(device):
                 subnormals=SubnormalsMode.NORMALS,
             ),
             RoundMode.RU,
-            id="binaryK_normals_ru",
         ),
-        pytest.param(FixedPoint(8, 5), RoundMode.RU, id="fixedpoint_ru"),
-        pytest.param(FixedPoint(8, 5), RoundMode.RD, id="fixedpoint_rd"),
-        pytest.param(FixedPoint(8, 5), RoundMode.RZ, id="fixedpoint_rz"),
-        pytest.param(FixedPoint(8, 5, is_signed=False), RoundMode.RZ, id="fixedpoint_unsigned_rz"),
-    ],
-)
-def test_inductor_directed_and_superfp_bit_identity(device, fmt, rm):
-    torch._dynamo.reset()
-    x = _special_and_random(device, torch.float32)
-    q = Quant(fmt, rm)
-    compiled = torch.compile(q, fullgraph=True)
-    _assert_same_bits(compiled(x), q(x))
+        Quant(FixedPoint(8, 5), RoundMode.RU),
+        Quant(FixedPoint(8, 5), RoundMode.RD),
+        Quant(FixedPoint(8, 5), RoundMode.RZ),
+        Quant(FixedPoint(8, 5, is_signed=False), RoundMode.RZ),
+    ]
+
+    def fn(t):
+        return tuple(q(t) for q in quants)
+
+    compiled = torch.compile(fn, fullgraph=True)
+    for got, want in zip(compiled(x), fn(x), strict=True):
+        _assert_same_bits(got, want)
 
 
 @pytest.mark.parametrize("device", cuda_devices)

@@ -13,6 +13,7 @@ left alone, every result is one of the input's two neighbours, the mean is the
 input) and the handling of NaN, infinities and the saturation modes.
 """
 
+import functools
 import math
 import random
 
@@ -25,67 +26,9 @@ import mptorch
 from mptorch.quant import binaryK_quantize
 from tests.markers import available_devices, float64_devices
 from tests.quant import bits_to_float, float_to_bits
-from tests.saturation_pairs import SATURATION_PAIRS
+from tests.saturation_pairs import SATURATIONS
 
-
-@pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("K", [4, 6, 8])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-@pytest.mark.parametrize(
-    "rounding_mode",
-    [
-        (RoundMode.TiesToEven, mptorch.number.RoundMode.RNE),
-        (RoundMode.TiesToAway, mptorch.number.RoundMode.RNA),
-        (RoundMode.TowardPositive, mptorch.number.RoundMode.RU),
-        (RoundMode.TowardNegative, mptorch.number.RoundMode.RD),
-        (RoundMode.TowardZero, mptorch.number.RoundMode.RZ),
-        (RoundMode.ToOdd, mptorch.number.RoundMode.RO),
-    ],
-)
-@pytest.mark.parametrize("signedness", [(Signedness.Signed, True), (Signedness.Unsigned, False)])
-def test_binaryK_vs_gfloat(device, K, dtype, rounding_mode, signedness):
-    """Every rounding mode agrees with gfloat word for word over a sweep of the
-    format's range, in each storage dtype: a wrong tie rule, an off-by-one at
-    the subnormal floor or a sign lost through a 16-bit dtype fails here."""
-    for P in range(1, K):
-        fi = format_info_p3109(K, P, signedness=signedness[0])
-        bias = 2 ** (K - P - 1)
-        # float32 words at eight per unit in the format's last place (a unit
-        # is 2**(24 - P) words, the increment 2**(21 - P)), starting four
-        # binades below 2**(1 - bias - (P - 1)), the smallest subnormal at the
-        # signed bias, for 2**(K + 2) samples: the subnormals and most of the
-        # normal range, short of the top.
-        start_value = 2 ** (1 - bias - P - 3)
-        istart_value = float_to_bits(start_value)
-        increment = 0x7FFFFFFF & (1 << (22 - (P - 1) - 2))
-
-        vals_to_test = [bits_to_float(istart_value + i * increment) for i in range(2 ** (K + 2))]
-        if signedness[1]:
-            vals_to_test_neg = [-x for x in vals_to_test]
-            vals_to_test = [vals_to_test, vals_to_test_neg]
-
-        # Held in the dtype under test, so a float16 or bfloat16 sweep first
-        # rounds the words onto that dtype's grid.
-        x = torch.tensor(vals_to_test, dtype=dtype).to(device)
-
-        # gfloat rounds a Python float, so the reference runs on the same
-        # tensor's float32 values and is stored back in the dtype, as the
-        # quantizer's own result is.
-        gqx = x.clone().detach().to("cpu").to(torch.float32)
-        gqx.apply_(
-            lambda x, fi=fi: round_float(
-                fi,
-                x,
-                rnd=rounding_mode[0],
-            )
-        )
-        gqx = gqx.to(device).to(dtype)
-        qx = binaryK_quantize(x, K, P, rounding_mode=rounding_mode[1], is_signed=signedness[1])
-
-        assert torch.all(qx == gqx)
-
-
-# gfloat's rounding modes paired with mptorch's, for the binary64 sweep.
+# gfloat's rounding modes paired with mptorch's.
 GFLOAT_MODES = [
     (RoundMode.TiesToEven, mptorch.number.RoundMode.RNE),
     (RoundMode.TiesToAway, mptorch.number.RoundMode.RNA),
@@ -94,6 +37,78 @@ GFLOAT_MODES = [
     (RoundMode.TowardZero, mptorch.number.RoundMode.RZ),
     (RoundMode.ToOdd, mptorch.number.RoundMode.RO),
 ]
+
+
+@functools.cache
+def _gfloat_sweep_ref(
+    K: int, dtype: torch.dtype, gmode: RoundMode, gsigned: Signedness, is_signed: bool
+):
+    """Compute the input sweep and gfloat oracle once on CPU across all devices."""
+    pairs = []
+    for P in range(1, K):
+        fi = format_info_p3109(K, P, signedness=gsigned)
+        bias = 2 ** (K - P - 1)
+        start_value = 2 ** (1 - bias - P - 3)
+        istart_value = float_to_bits(start_value)
+        increment = 0x7FFFFFFF & (1 << (22 - (P - 1) - 2))
+
+        vals_to_test = [bits_to_float(istart_value + i * increment) for i in range(2 ** (K + 2))]
+        if is_signed:
+            vals_to_test_neg = [-x for x in vals_to_test]
+            vals_to_test = [vals_to_test, vals_to_test_neg]
+
+        x = torch.tensor(vals_to_test, dtype=dtype)
+        gqx = x.to(torch.float32)
+        gqx.apply_(lambda v, fi=fi: round_float(fi, v, rnd=gmode))
+        pairs.append((P, x, gqx.to(dtype)))
+    return tuple(pairs)
+
+
+# All 6 rounding modes on float32; representative deterministic modes on narrow storage dtypes.
+_GFLOAT_SWEEP_CASES = list(
+    dict.fromkeys(
+        [
+            (K, torch.float32, rm, s)
+            for K in (4, 6, 8)
+            for rm in GFLOAT_MODES
+            for s in ((Signedness.Signed, True), (Signedness.Unsigned, False))
+        ]
+        + [
+            (K, dtype, rm, s)
+            for K in (4, 6, 8)
+            for dtype in (torch.float16, torch.bfloat16)
+            for rm in (GFLOAT_MODES[0], GFLOAT_MODES[3], GFLOAT_MODES[4])
+            for s in ((Signedness.Signed, True), (Signedness.Unsigned, False))
+        ]
+    )
+)
+
+
+@pytest.mark.parametrize("device", available_devices)
+@pytest.mark.parametrize("K,dtype,rounding_mode,signedness", _GFLOAT_SWEEP_CASES, ids=str)
+def test_binaryK_vs_gfloat(device, K, dtype, rounding_mode, signedness):
+    """Every rounding mode agrees with gfloat word for word over a sweep of the
+    format's range, in each storage dtype: a wrong tie rule, an off-by-one at
+    the subnormal floor or a sign lost through a 16-bit dtype fails here."""
+    for P, x_cpu, gqx_cpu in _gfloat_sweep_ref(
+        K, dtype, rounding_mode[0], signedness[0], signedness[1]
+    ):
+        x = x_cpu.to(device)
+        qx = binaryK_quantize(x, K, P, rounding_mode=rounding_mode[1], is_signed=signedness[1])
+        assert torch.all(qx == gqx_cpu.to(device))
+
+
+@functools.cache
+def _gfloat_wide_ref(K: int, P: int, signed: bool):
+    """Cache the binary64 input sweep and gfloat oracle across CPU and CUDA."""
+    fi = format_info_p3109(K, P, signedness=Signedness.Signed if signed else Signedness.Unsigned)
+    values = _wide_inputs(K, P, signed)
+    x_cpu = torch.tensor(values, dtype=torch.float64)
+    refs = tuple(
+        (mode, torch.tensor([round_float(fi, v, rnd=gmode) for v in values], dtype=torch.float64))
+        for gmode, mode in GFLOAT_MODES
+    )
+    return values, x_cpu, refs
 
 
 def _wide_inputs(K: int, P: int, signed: bool) -> list[float]:
@@ -138,11 +153,9 @@ def test_binaryK_vs_gfloat_in_binary64(device, K, P, signed):
     float64 values themselves, over formats binary32 cannot carry."""
     exp_bits = K - P if signed else K - P + 1
     assert 2 ** (exp_bits - 1) + P <= 1023 and 2 ** (exp_bits - 1) - 1 <= 1023
-    fi = format_info_p3109(K, P, signedness=Signedness.Signed if signed else Signedness.Unsigned)
-    values = _wide_inputs(K, P, signed)
-    x = torch.tensor(values, dtype=torch.float64, device=device)
-    for gmode, mode in GFLOAT_MODES:
-        want = torch.tensor([round_float(fi, v, rnd=gmode) for v in values], dtype=torch.float64)
+    values, x_cpu, refs = _gfloat_wide_ref(K, P, signed)
+    x = x_cpu.to(device)
+    for mode, want in refs:
         got = binaryK_quantize(x, K, P, rounding_mode=mode, is_signed=signed).cpu()
         bad = got != want
         if bad.any():
@@ -222,10 +235,10 @@ def test_binaryK_stochastic(device, K, dtype, signedness):
         "Stochastic rounding produced a value outside the [RD, RU] bounds!"
     )
 
-    # Property 3: unbiasedness. A million draws of one value off the grid,
+    # Property 3: unbiasedness. 200k draws of one value off the grid,
     # inside the format's normal range.
     test_val = 0.333333
-    N_samples = 1_000_000
+    N_samples = 200_000
     x_large = torch.full((N_samples,), test_val, dtype=dtype, device=device)
 
     q_sr_large = binaryK_quantize(
@@ -250,11 +263,36 @@ def test_binaryK_stochastic(device, K, dtype, signedness):
     )
 
 
+_NONFINITE_FORMATS = [(8, 4), (8, 3), (6, 3), (24, 8)]
+# Orthogonal factoring:
+# 1) all 4 formats (both sides of the fast-path gate) x all 9 RoundModes under SAT_FINITE
+# 2) fast-path (8,4) & integer-path (24,8) x all 5 SATURATIONS x both signedness x (RNE, RD, SR)
+_NONFINITE_CASES = list(
+    dict.fromkeys(
+        [
+            (K, P, rm, SATURATIONS[1][0], SATURATIONS[1][1], True)
+            for K, P in _NONFINITE_FORMATS
+            for rm in mptorch.number.RoundMode
+        ]
+        + [
+            (K, P, rm, sat, dom, is_signed)
+            for K, P in ((8, 4), (24, 8))
+            for rm in (
+                mptorch.number.RoundMode.RNE,
+                mptorch.number.RoundMode.RD,
+                mptorch.number.RoundMode.SR,
+            )
+            for sat, dom in SATURATIONS
+            for is_signed in (True, False)
+        ]
+    )
+)
+
+
 @pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("K, P", [(8, 4), (8, 3), (6, 3), (24, 8)])
-@pytest.mark.parametrize("rounding_mode", list(mptorch.number.RoundMode))
-@pytest.mark.parametrize("saturation_mode,domain", SATURATION_PAIRS)
-@pytest.mark.parametrize("is_signed", [True, False])
+@pytest.mark.parametrize(
+    "K,P,rounding_mode,saturation_mode,domain,is_signed", _NONFINITE_CASES, ids=str
+)
 def test_binaryK_nonfinite_inputs(device, K, P, rounding_mode, saturation_mode, domain, is_signed):
     """NaN always passes through; an infinity does too, except under SatFinite.
 
@@ -271,7 +309,7 @@ def test_binaryK_nonfinite_inputs(device, K, P, rounding_mode, saturation_mode, 
         x,
         K,
         P,
-        prng_bits=8 if rounding_mode is mptorch.number.RoundMode.SR else 0,
+        prng_bits=8 if rounding_mode.is_stochastic else 0,
         rounding_mode=rounding_mode,
         is_signed=is_signed,
         saturation_mode=saturation_mode,

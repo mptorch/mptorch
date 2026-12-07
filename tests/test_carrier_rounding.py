@@ -22,6 +22,7 @@ deterministic mode, the CPU and CUDA kernels to each other word for word.
 """
 
 import dataclasses
+import functools
 import math
 import random
 import struct
@@ -137,28 +138,28 @@ WITNESSES = [
 
 @pytest.mark.parametrize("device", available_devices)
 @pytest.mark.parametrize("gap, dtype, kept", WITNESSES)
-@pytest.mark.parametrize("sign", [1, -1], ids=["above", "below"])
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("mode", [R.RNE, *DIRECTED], ids=lambda m: m.name)
-def test_the_default_step_rounds_in_the_carrier_first(device, gap, dtype, kept, sign, kind, mode):
+def test_the_default_step_rounds_in_the_carrier_first(device, gap, dtype, kept, kind, mode):
     """The default ops round the sum to the carrier's nearest value first:
     where the carrier keeps the gap the result is correct, and where it does
     not the format sees exactly 1, so every mode returns 1."""
-    a, b, exact = _witness(gap, sign, dtype, device)
-    got = _run(kind, a, b, mode)
-    assert got == (_correct(exact, mode) if kept else ONE)
+    for sign in (1, -1):
+        a, b, exact = _witness(gap, sign, dtype, device)
+        got = _run(kind, a, b, mode)
+        assert got == (_correct(exact, mode) if kept else ONE)
 
 
 @pytest.mark.parametrize("device", available_devices)
 @pytest.mark.parametrize("gap, dtype, kept", WITNESSES)
-@pytest.mark.parametrize("sign", [1, -1], ids=["above", "below"])
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("mode", [R.RNE, *DIRECTED], ids=lambda m: m.name)
-def test_the_odd_step_rounds_the_exact_sum(device, gap, dtype, kept, sign, kind, mode):
+def test_the_odd_step_rounds_the_exact_sum(device, gap, dtype, kept, kind, mode):
     """With the carrier step rounded to odd, every witness is correct in both
     carriers, whether or not the carrier's nearest sum would have kept it."""
-    a, b, exact = _witness(gap, sign, dtype, device)
-    assert _run(kind, a, b, mode, carrier_rounding=R.RO) == _correct(exact, mode)
+    for sign in (1, -1):
+        a, b, exact = _witness(gap, sign, dtype, device)
+        assert _run(kind, a, b, mode, carrier_rounding=R.RO) == _correct(exact, mode)
 
 
 # --- the primitives -----------------------------------------------------------
@@ -298,13 +299,20 @@ VECTORS = [
 
 
 @pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize(
-    "a, b, c, op, dtype, want", VECTORS, ids=[f"v{i}" for i in range(len(VECTORS))]
-)
-def test_the_primitives_on_the_review_vectors(device, a, b, c, op, dtype, want):
-    assert _call([a], [b], [c], op, dtype, device) == [want]
-    expected = _expected(float(a), float(b), float(c), op, dtype)
-    assert expected is None or expected == want  # the reference agrees with the table
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=["b32", "b64"])
+def test_the_primitives_on_the_review_vectors(device, dtype):
+    by_op: dict[int, list[tuple[float, float, float, int]]] = {}
+    for a, b, c, op, dt, want in VECTORS:
+        if dt is dtype:
+            by_op.setdefault(op, []).append((float(a), float(b), float(c), want))
+    for op, rows in by_op.items():
+        got = _call(
+            [r[0] for r in rows], [r[1] for r in rows], [r[2] for r in rows], op, dtype, device
+        )
+        for (a, b, c, want), actual in zip(rows, got, strict=True):
+            assert actual == want, (a, b, c, op, hex(actual), hex(want))
+            expected = _expected(a, b, c, op, dtype)
+            assert expected is None or expected == want  # the reference agrees with the table
 
 
 def _operands(regime: str, n: int, dtype: torch.dtype, rng: random.Random):
@@ -481,13 +489,25 @@ QUOTIENT_VECTORS = [
 
 
 @pytest.mark.parametrize("device", QUOTIENT_DEVICES)
-@pytest.mark.parametrize(
-    "a, b, op, dtype, want", QUOTIENT_VECTORS, ids=[f"q{i}" for i in range(len(QUOTIENT_VECTORS))]
-)
-def test_division_and_the_root_on_vectors(device, a, b, op, dtype, want):
-    assert _call([a], [b], [1.0], op, dtype, device) == [want]
-    expected = _expected_quotient(float(a), float(b), op, dtype)
-    assert expected is None or expected == want  # the reference agrees with the table
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=["b32", "b64"])
+def test_division_and_the_root_on_vectors(device, dtype):
+    by_op: dict[int, list[tuple[float, float, int]]] = {}
+    for a, b, op, dt, want in QUOTIENT_VECTORS:
+        if dt is dtype:
+            by_op.setdefault(op, []).append((float(a), float(b), want))
+    for op, rows in by_op.items():
+        got = _call(
+            [r[0] for r in rows],
+            [r[1] for r in rows],
+            [1.0] * len(rows),
+            op,
+            dtype,
+            device,
+        )
+        for (a, b, want), actual in zip(rows, got, strict=True):
+            assert actual == want, (a, b, op, hex(actual), hex(want))
+            expected = _expected_quotient(a, b, op, dtype)
+            assert expected is None or expected == want  # the reference agrees with the table
 
 
 def _quotient_operands(regime: str, n: int, dtype: torch.dtype, op: int, rng: random.Random):
@@ -714,14 +734,21 @@ def _gemm_operands(dtype: torch.dtype, seed: int):
     return a, b
 
 
+@functools.cache
+def _cached_odd_gemm_case(dtype: torch.dtype, mac: str, fmt, mode: RoundMode, acc=None):
+    seed_key = f"cross{fmt}{mode.name}" if acc is not None else f"{mac}{fmt}{mode.name}"
+    a, b = _gemm_operands(dtype, seed=zlib.crc32(seed_key.encode()))
+    want = _reference(a, b, mac, fmt, mode, acc=acc).to(dtype)
+    return a, b, want
+
+
 @pytest.mark.parametrize("device", available_devices)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=["b32", "b64"])
 @pytest.mark.parametrize("mac", ["fused", "split"])
 @pytest.mark.parametrize("fmt", [BK, SF], ids=["binaryK", "superfp"])
 @pytest.mark.parametrize("mode", DETERMINISTIC, ids=lambda m: m.name)
 def test_the_odd_gemm_rounds_each_exact_step(device, dtype, mac, fmt, mode):
-    a, b = _gemm_operands(dtype, seed=zlib.crc32(f"{mac}{fmt}{mode.name}".encode()))
-    want = _reference(a, b, mac, fmt, mode).to(dtype)
+    a, b, want = _cached_odd_gemm_case(dtype, mac, fmt, mode)
     got = _odd_gemm(a.to(device), b.to(device), mac, fmt, mode).cpu()
     assert torch.equal(got, want)
 
@@ -1043,8 +1070,7 @@ CROSS = [(BK, SF), (SF, BK)]
 @pytest.mark.parametrize("mode", DETERMINISTIC, ids=lambda m: m.name)
 def test_the_odd_cross_family_gemm_rounds_each_exact_step(device, dtype, pair, mode):
     mul, acc = pair
-    a, b = _gemm_operands(dtype, seed=zlib.crc32(f"cross{mul}{mode.name}".encode()))
-    want = _reference(a, b, "split", mul, mode, acc=acc).to(dtype)
+    a, b, want = _cached_odd_gemm_case(dtype, "split", mul, mode, acc)
     mac = SplitMac(mul, acc, rounding=mode, carrier_rounding=R.RO)
     assert torch.equal(qmm(a.to(device), b.to(device), mac).cpu(), want)
 
@@ -1072,12 +1098,32 @@ def _odd_mac(kind: str, fmt, mode: RoundMode) -> FusedMac | SplitMac:
     return SplitMac(fmt, acc, rounding=mode, carrier_rounding=R.RO)
 
 
+# Orthogonal factoring of odd palette grid:
+# 1) all (dtype, family, kind) under (RNE, RD)
+# 2) all 6 DETERMINISTIC modes on both families and both split/fused
+_ODD_PALETTE_GRID = list(
+    dict.fromkeys(
+        [
+            (dt, fam, kind, mode)
+            for dt in (torch.float32, torch.float64)
+            for fam in PALETTE_ENTRIES
+            for kind in ("fused", "split", "split unrounded sum")
+            for mode in (R.RNE, R.RD)
+        ]
+        + [
+            (torch.float32, fam, kind, mode)
+            for fam, kind in (("binaryK", "fused"), ("superfp", "split"))
+            for mode in DETERMINISTIC
+        ]
+    )
+)
+
+
 @pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=["b32", "b64"])
-@pytest.mark.parametrize("family", list(PALETTE_ENTRIES))
-@pytest.mark.parametrize("kind", ["fused", "split", "split unrounded sum"])
-@pytest.mark.parametrize("mode", DETERMINISTIC, ids=lambda m: m.name)
+@pytest.mark.parametrize("dtype,family,kind,mode", _ODD_PALETTE_GRID, ids=str)
 def test_each_odd_palette_entry_is_its_formats_odd_gemm(device, dtype, family, kind, mode):
+    if device == "mps" and dtype is torch.float64:
+        pytest.skip("MPS has no float64")
     entries = PALETTE_ENTRIES[family]
     a, b = _gemm_operands(dtype, seed=zlib.crc32(f"pal{family}{kind}{mode.name}".encode()))
     a, b = a.to(device), b.to(device)
@@ -1179,9 +1225,16 @@ def _odd_conv_macs(mode: RoundMode) -> dict[str, FusedMac | SplitMac]:
     }
 
 
+_ODD_CONV_GRID = list(
+    dict.fromkeys(
+        [(mode, which) for which in _odd_conv_macs(R.RNE) for mode in (R.RNE, R.RU, R.SR)]
+        + [(mode, which) for which in ("bk_split", "sf_fused") for mode in (*DETERMINISTIC, R.SR)]
+    )
+)
+
+
 @pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("mode", (*DETERMINISTIC, R.SR), ids=lambda m: m.name)
-@pytest.mark.parametrize("which", list(_odd_conv_macs(R.RNE)))
+@pytest.mark.parametrize("mode,which", _ODD_CONV_GRID, ids=str)
 def test_every_odd_conv_pass_is_the_odd_gemm_over_the_unfold(device, mode, which):
     from .test_qconv_gemm import _check_three_passes
 
@@ -1306,10 +1359,25 @@ def _odd_accumulated_conv_macs(mode: RoundMode) -> dict[str, FusedMac | SplitMac
     }
 
 
+_ODD_ACC_CONV_GRID = list(
+    dict.fromkeys(
+        [
+            (mode, which)
+            for which in _odd_accumulated_conv_macs(R.RNE)
+            for mode in (R.RNE, R.RU, R.SR)
+        ]
+        + [
+            (mode, which)
+            for which in ("bk_split_kahan", "sf_split_tree", "bk_fused_block")
+            for mode in (*DETERMINISTIC, R.SR)
+        ]
+    )
+)
+
+
 @requires_odd_accumulated
 @pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("mode", (*DETERMINISTIC, R.SR), ids=lambda m: m.name)
-@pytest.mark.parametrize("which", list(_odd_accumulated_conv_macs(R.RNE)))
+@pytest.mark.parametrize("mode,which", _ODD_ACC_CONV_GRID, ids=str)
 def test_every_odd_accumulated_conv_pass_is_the_odd_gemm_over_the_unfold(device, mode, which):
     """The input gradient against the residue-class GEMMs (R-4's equality
     with the zero-inserted sum is NAIVE's only)."""

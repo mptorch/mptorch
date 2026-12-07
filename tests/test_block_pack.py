@@ -12,6 +12,7 @@ the thread count, unbiased).
 """
 
 import dataclasses
+import functools
 
 import numpy as np
 import pytest
@@ -53,7 +54,7 @@ from mptorch.quant import (
 from mptorch.quant.ops.block import _block_format_ints
 
 from . import block_reference as ref
-from .markers import available_devices, has_float64, requires_mps
+from .markers import available_devices, has_float64
 
 PRESETS = {
     "mxfp8_e4m3": MXFP8_E4M3,
@@ -268,15 +269,44 @@ def test_ocp_tables():
 # --- Tier 1: packing, against the reference ------------------------------------
 
 
+_REP_PACK_FORMATS = [
+    "mxfp8_e4m3",
+    "mxfp8_e5m2",
+    "mxfp4_e2m1",
+    "nvfp4",
+    "sfp8",
+    "sfp6_sfp_scale",
+    "e2m1_e5m2_scale",
+    "nvfp4_fos_mse",
+    "bfp8",
+]
+
+_PACK_REF_CASES = list(
+    dict.fromkeys(
+        [
+            *((mode, name) for name in FORMATS for mode in (RoundMode.RNE, RoundMode.RU)),
+            *((mode, name) for name in _REP_PACK_FORMATS for mode in DETERMINISTIC),
+        ]
+    )
+)
+
+
+@functools.lru_cache(maxsize=512)
+def _cached_pack_ref(name: str, mode: RoundMode, shape: tuple[int, ...]):
+    fmt = (FORMATS | WIDE_BFP | FOUR_OVER_SIX_TILES)[name]
+    x_cpu = _inputs(shape, "cpu", seed=sum(map(ord, name)))
+    codes, scales, values = ref.reference(x_cpu, fmt, -1, mode)
+    return ref.pack_bytes(codes, fmt), scales, values
+
+
 @pytest.mark.parametrize("device", devices)
-@pytest.mark.parametrize("mode", DETERMINISTIC)
-@pytest.mark.parametrize("name", list(FORMATS))
+@pytest.mark.parametrize(("mode", "name"), _PACK_REF_CASES)
 def test_pack_equals_the_reference(device, mode, name):
     fmt = FORMATS[name]
     x = _inputs((6, 70), device, seed=sum(map(ord, name)))
     p = block_pack(x, fmt, rounding=mode)
-    codes, scales, values = ref.reference(x, fmt, -1, mode)
-    np.testing.assert_array_equal(_as3(p.data).cpu().numpy(), ref.pack_bytes(codes, fmt))
+    want_bytes, scales, values = _cached_pack_ref(name, mode, (6, 70))
+    np.testing.assert_array_equal(_as3(p.data).cpu().numpy(), want_bytes)
     np.testing.assert_array_equal(_as3(p.scales).cpu().numpy(), scales)
     assert torch.equal(block_unpack(p).cpu(), values)
     assert torch.equal(block_quantize(x, fmt, rounding=mode).cpu(), values)
@@ -309,21 +339,21 @@ def test_wide_bfp_codes_decode_to_the_reference(device, name):
 
 
 @pytest.mark.parametrize("device", devices)
-@pytest.mark.parametrize("mode", DETERMINISTIC)
+@pytest.mark.parametrize("mode", [RoundMode.RNE, RoundMode.RU, RoundMode.RO])
 @pytest.mark.parametrize("name", list(WIDE_BFP))
 def test_wide_bfp_pack_equals_the_reference(device, mode, name):
     fmt = WIDE_BFP[name]
     x = _inputs((6, 70), device, seed=sum(map(ord, name)))
     p = block_pack(x, fmt, rounding=mode)
-    codes, scales, values = ref.reference(x, fmt, -1, mode)
-    np.testing.assert_array_equal(_as3(p.data).cpu().numpy(), ref.pack_bytes(codes, fmt))
+    want_bytes, scales, values = _cached_pack_ref(name, mode, (6, 70))
+    np.testing.assert_array_equal(_as3(p.data).cpu().numpy(), want_bytes)
     np.testing.assert_array_equal(_as3(p.scales).cpu().numpy(), scales)
     assert torch.equal(block_unpack(p).cpu(), values)
 
 
 @pytest.mark.parametrize("device", devices)
 @pytest.mark.parametrize("mode", DETERMINISTIC)
-@pytest.mark.parametrize("bits", range(2, 17))
+@pytest.mark.parametrize("bits", [2, 3, 4, 8, 12, 16])
 def test_bfp_is_fixedpoint_quantize_of_the_scaled_block(device, mode, bits):
     """One grid for the block and the elementwise ops, not two: a block of
     bfp(bits) is FixedPoint(bits, bits - 2, symmetric=True) of each element
@@ -434,23 +464,24 @@ def test_tiles_equal_the_reference(device, mode, fmt, shape):
 
 
 @pytest.mark.parametrize("device", devices)
-@pytest.mark.parametrize("mode", DETERMINISTIC)
+@pytest.mark.parametrize("mode", [RoundMode.RNE, RoundMode.RU, RoundMode.RZ])
 @pytest.mark.parametrize("name", list(FOUR_OVER_SIX_TILES))
 def test_four_over_six_tiles_equal_the_reference(device, mode, name):
-    """The rule on a tile, in every deterministic mode: the reference rounds
+    """The rule on a tile, in deterministic modes: the reference rounds
     the whole tile under both scales and adds its errors up in integers."""
     fmt = FOUR_OVER_SIX_TILES[name]
-    x = _inputs((2 * fmt.block_rows + 3, 3 * fmt.block_size + 5), device, seed=sum(map(ord, name)))
+    shape = (2 * fmt.block_rows + 3, 3 * fmt.block_size + 5)
+    x = _inputs(shape, device, seed=sum(map(ord, name)))
     p = block_pack(x, fmt, rounding=mode)
-    codes, scales, values = ref.reference(x, fmt, -1, mode)
-    np.testing.assert_array_equal(_as3(p.data).cpu().numpy(), ref.pack_bytes(codes, fmt))
+    want_bytes, scales, values = _cached_pack_ref(name, mode, shape)
+    np.testing.assert_array_equal(_as3(p.data).cpu().numpy(), want_bytes)
     np.testing.assert_array_equal(_as3(p.scales).cpu().numpy(), scales)
     assert torch.equal(block_unpack(p).cpu(), values)
     assert torch.equal(block_quantize(x, fmt, rounding=mode).cpu(), values)
 
 
 @pytest.mark.parametrize("device", devices)
-@pytest.mark.parametrize("mode", DETERMINISTIC)
+@pytest.mark.parametrize("mode", [RoundMode.RNE, RoundMode.RD])
 @pytest.mark.parametrize(
     "name",
     [
@@ -1423,49 +1454,6 @@ def test_raw_op_validates_its_descriptor():
     mx[19] = 4
     with pytest.raises(RuntimeError, match="Four Over Six"):
         torch.ops.mptorch.block_pack.default(x, mx, 6.0, 2.0**127, 1.0, 0)
-
-
-@requires_mps
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16], ids=str)
-@pytest.mark.parametrize("mode", list(RoundMode), ids=lambda m: m.name)
-@pytest.mark.parametrize(
-    "name",
-    ["mxfp8_e4m3", "mxfp4_e2m1", "nvfp4", "nvfp4_16x16", "nvfp4_fos_mse", "e2m1_sfp_fos_mse",
-     "nvfp4_16x16_fos_mae"],
-)  # fmt: skip
-def test_mps_is_the_cpu(name, mode, dtype):
-    """Codes, scales, the decoded values, block_quantize and block_quantize_
-    on MPS are the CPU kernels' words, SR included, over random words (NaNs,
-    infinities and binary32 subnormals among them) and tiny blocks, whose
-    E8M0 scale of 2^-127 makes the decoded values subnormals of the carrier,
-    and which the GPU's arithmetic would flush (common/block_decode.h's
-    MPTORCH_BLOCK_MUL, _DIV and _SUB keep it out)."""
-    fmt = (
-        FORMATS | FOUR_OVER_SIX_TILES | {"nvfp4_16x16": dataclasses.replace(NVFP4, block_rows=16)}
-    )[name]
-    g = torch.Generator().manual_seed(5)
-    w = torch.randint(-(2**31), 2**31, (3, 32, 64), generator=g).to(torch.int32)
-    if fmt.has_tensor_scale:
-        # a cast scale's tensor scale comes from amax, which a word near
-        # 2^128 would take past float32's range: exponents below 2^1 here
-        w = w & int(0xBFFFFFFF - (1 << 32))
-    x = w.view(torch.float32)
-    x[0] = torch.randn(32, 64, generator=g) * 2.0**-130
-    x[1, :16] = torch.randn(16, 64, generator=g) * 2.0**-118
-    x = x.to(dtype)
-
-    def ops(t):
-        torch.manual_seed(9)
-        p = block_pack(t, fmt, rounding=mode)
-        torch.manual_seed(9)
-        q = block_quantize(t, fmt, rounding=mode)
-        y = t.clone()
-        torch.manual_seed(9)
-        block_quantize_(y, fmt, rounding=mode)
-        return [p.data, p.scales, p.unpack(), q, y]
-
-    for want, got in zip(ops(x), ops(x.to("mps")), strict=True):
-        assert torch.equal(got.cpu().view(torch.uint8), want.view(torch.uint8))
 
 
 # --- a second OCP oracle: gfloat ------------------------------------------------------

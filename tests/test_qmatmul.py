@@ -236,88 +236,16 @@ def test_binaryK_matmul_accumulate_quant_false_uses_full_precision_sum(device, d
 # than merely close.
 
 
-@pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("dtype", MATMUL_DTYPES)
-def test_binaryK_matmul_tier3_manual_baseline(device, dtype):
-    M, K, N = 3, 5, 4
-    K_fmt, P_fmt = 8, 4
-    a = torch.randn(M, K, device=device, dtype=dtype)
-    b = torch.randn(N, K, device=device, dtype=dtype)
-
-    def q(x: torch.Tensor) -> torch.Tensor:
-        return binaryK_quantize(x, K=K_fmt, P=P_fmt)
-
-    # The kernel converts each operand to binary32 on load and narrows the
-    # running sum to the storage dtype once, on the write, so the reference
-    # must widen a[i, k] and b[j, k] to float32 before the multiply too.
-    # Otherwise a float16 or bfloat16 product would be rounded to the storage
-    # dtype before the quantizer saw it, a second rounding the kernel never
-    # performs.
-    ref = torch.zeros(M, N, device=device)
-    for i in range(M):
-        for j in range(N):
-            acc = torch.zeros((), device=device)
-            for k in range(K):
-                term = q(a[i, k].float() * b[j, k].float())
-                acc = q(acc + term)
-            ref[i, j] = acc
-
-    out = binaryK_matmul(a, b, trans_b=True, mul_K=K_fmt, mul_P=P_fmt, accumulate_quant=True)
-
-    assert _equal_nan_ok(out, ref.to(dtype))
+# Orthogonal (dtype, round_mode) grid for Tier-3 manual baselines:
+# every deterministic RoundMode on float32, plus RNE and RD on float16/bfloat16.
+DTYPE_ROUND_GRID = [
+    *((torch.float32, rm) for rm in DETERMINISTIC_ROUND_MODES),
+    *((dt, rm) for dt in (torch.float16, torch.bfloat16) for rm in (RoundMode.RNE, RoundMode.RD)),
+]
 
 
 @pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("dtype", MATMUL_DTYPES)
-def test_superfp_matmul_tier3_manual_baseline(device, dtype):
-    M, K, N = 3, 5, 4
-    man_bits, exp_bits, normal_binades, bias = 2, 3, 4, 7
-    a = torch.randn(M, K, device=device, dtype=dtype)
-    b = torch.randn(N, K, device=device, dtype=dtype)
-
-    def q(x: torch.Tensor) -> torch.Tensor:
-        return superfp_quantize(
-            x, man_bits=man_bits, exp_bits=exp_bits, normal_binades=normal_binades, bias=bias
-        )
-
-    # See test_binaryK_matmul_tier3_manual_baseline: widen to float32 before
-    # the multiply to match the kernel's own convert-on-load order.
-    ref = torch.zeros(M, N, device=device)
-    for i in range(M):
-        for j in range(N):
-            acc = torch.zeros((), device=device)
-            for k in range(K):
-                term = q(a[i, k].float() * b[j, k].float())
-                acc = q(acc + term)
-            ref[i, j] = acc
-
-    out = superfp_matmul(
-        a,
-        b,
-        trans_b=True,
-        mul_man_bits=man_bits,
-        mul_exp_bits=exp_bits,
-        mul_normal_binades=normal_binades,
-        mul_bias=bias,
-        accumulate_quant=True,
-    )
-
-    assert _equal_nan_ok(out, ref.to(dtype))
-
-
-# ------------------------------------------------------------------------------------
-# Rounding mode selection: every deterministic RoundMode (RNE, RNA, RU, RD,
-# RZ, RO) is a template parameter of the kernel's Multiplier and Adder, each
-# of which builds the format's constants once per launch and rounds with them
-# in the hot loop (the precomputed-parameter fast path, gemm_policy.h). These
-# reuse the tier 3 manual-baseline pattern because bit-exact agreement is the
-# point: a near-identity or statistical tolerance would not catch a mode that
-# is silently ignored, or one the Multiplier and the Adder disagree on.
-
-
-@pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("dtype", MATMUL_DTYPES)
-@pytest.mark.parametrize("round_mode", DETERMINISTIC_ROUND_MODES)
+@pytest.mark.parametrize("dtype,round_mode", DTYPE_ROUND_GRID, ids=str)
 def test_binaryK_matmul_tier3_manual_baseline_round_modes(device, dtype, round_mode):
     M, K, N = 3, 5, 4
     K_fmt, P_fmt = 8, 4
@@ -327,8 +255,9 @@ def test_binaryK_matmul_tier3_manual_baseline_round_modes(device, dtype, round_m
     def q(x: torch.Tensor) -> torch.Tensor:
         return binaryK_quantize(x, K=K_fmt, P=P_fmt, rounding_mode=round_mode)
 
-    # See test_binaryK_matmul_tier3_manual_baseline: widen to float32 before
-    # the multiply to match the kernel's own convert-on-load order.
+    # The kernel converts each operand to binary32 on load and narrows the
+    # running sum to the storage dtype once, on the write, so the reference
+    # must widen a[i, k] and b[j, k] to float32 before the multiply too.
     ref = torch.zeros(M, N, device=device)
     for i in range(M):
         for j in range(N):
@@ -352,8 +281,7 @@ def test_binaryK_matmul_tier3_manual_baseline_round_modes(device, dtype, round_m
 
 
 @pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("dtype", MATMUL_DTYPES)
-@pytest.mark.parametrize("round_mode", DETERMINISTIC_ROUND_MODES)
+@pytest.mark.parametrize("dtype,round_mode", DTYPE_ROUND_GRID, ids=str)
 def test_superfp_matmul_tier3_manual_baseline_round_modes(device, dtype, round_mode):
     M, K, N = 3, 5, 4
     man_bits, exp_bits, normal_binades, bias = 2, 3, 4, 7
@@ -654,77 +582,7 @@ def test_binaryK_matmul_fma_quant_false_matches_plain_matmul(device, dtype):
 
 
 @pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("dtype", MATMUL_DTYPES)
-def test_binaryK_matmul_fma_tier3_manual_baseline(device, dtype):
-    M, K, N = 3, 5, 4
-    K_fmt, P_fmt = 8, 4
-    a = torch.randn(M, K, device=device, dtype=dtype)
-    b = torch.randn(N, K, device=device, dtype=dtype)
-
-    def q(x: float) -> float:
-        return binaryK_quantize(
-            torch.tensor(x, dtype=torch.float32, device=device), K=K_fmt, P=P_fmt
-        ).item()
-
-    # a[i, k].item() and b[j, k].item() read back the exact value whatever
-    # the storage dtype, and _fma32 computes in ``np.longdouble`` before its
-    # single float32 rounding, so this reference already matches the kernel's
-    # convert-on-load order. Only the final narrowing to the storage dtype
-    # has to be spelled out, and the kernel does that once, on the write.
-    ref = torch.zeros(M, N, device=device)
-    for i in range(M):
-        for j in range(N):
-            acc = 0.0
-            for k in range(K):
-                acc = q(_fma32(a[i, k].item(), b[j, k].item(), acc))
-            ref[i, j] = acc
-
-    out = binaryK_matmul_fma(a, b, trans_b=True, fma_K=K_fmt, fma_P=P_fmt)
-
-    assert _equal_nan_ok(out, ref.to(dtype))
-
-
-@pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("dtype", MATMUL_DTYPES)
-def test_superfp_matmul_fma_tier3_manual_baseline(device, dtype):
-    M, K, N = 3, 5, 4
-    man_bits, exp_bits, normal_binades, bias = 2, 3, 4, 7
-    a = torch.randn(M, K, device=device, dtype=dtype)
-    b = torch.randn(N, K, device=device, dtype=dtype)
-
-    def q(x: float) -> float:
-        return superfp_quantize(
-            torch.tensor(x, dtype=torch.float32, device=device),
-            man_bits=man_bits,
-            exp_bits=exp_bits,
-            normal_binades=normal_binades,
-            bias=bias,
-        ).item()
-
-    ref = torch.zeros(M, N, device=device)
-    for i in range(M):
-        for j in range(N):
-            acc = 0.0
-            for k in range(K):
-                acc = q(_fma32(a[i, k].item(), b[j, k].item(), acc))
-            ref[i, j] = acc
-
-    out = superfp_matmul_fma(
-        a,
-        b,
-        trans_b=True,
-        fma_man_bits=man_bits,
-        fma_exp_bits=exp_bits,
-        fma_normal_binades=normal_binades,
-        fma_bias=bias,
-    )
-
-    assert _equal_nan_ok(out, ref.to(dtype))
-
-
-@pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("dtype", MATMUL_DTYPES)
-@pytest.mark.parametrize("round_mode", DETERMINISTIC_ROUND_MODES)
+@pytest.mark.parametrize("dtype,round_mode", DTYPE_ROUND_GRID, ids=str)
 def test_binaryK_matmul_fma_tier3_manual_baseline_round_modes(device, dtype, round_mode):
     M, K, N = 3, 5, 4
     K_fmt, P_fmt = 8, 4
@@ -753,8 +611,7 @@ def test_binaryK_matmul_fma_tier3_manual_baseline_round_modes(device, dtype, rou
 
 
 @pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("dtype", MATMUL_DTYPES)
-@pytest.mark.parametrize("round_mode", DETERMINISTIC_ROUND_MODES)
+@pytest.mark.parametrize("dtype,round_mode", DTYPE_ROUND_GRID, ids=str)
 def test_superfp_matmul_fma_tier3_manual_baseline_round_modes(device, dtype, round_mode):
     M, K, N = 3, 5, 4
     man_bits, exp_bits, normal_binades, bias = 2, 3, 4, 7
@@ -967,8 +824,7 @@ def test_binaryK_matmul_mixed_single_format_matches_nonmixed(device, dtype, accu
 
 
 @pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("dtype", MATMUL_DTYPES)
-@pytest.mark.parametrize("round_mode", DETERMINISTIC_ROUND_MODES)
+@pytest.mark.parametrize("dtype,round_mode", DTYPE_ROUND_GRID, ids=str)
 def test_binaryK_matmul_mixed_tier3_manual_baseline(device, dtype, round_mode):
     """Bit-exact against the per-slot manual baseline, in every deterministic mode."""
     M, K, N = 4, 5, 6
@@ -1181,8 +1037,7 @@ def test_superfp_matmul_mixed_single_format_matches_nonmixed(device, dtype):
 
 
 @pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("dtype", MATMUL_DTYPES)
-@pytest.mark.parametrize("round_mode", DETERMINISTIC_ROUND_MODES)
+@pytest.mark.parametrize("dtype,round_mode", DTYPE_ROUND_GRID, ids=str)
 def test_superfp_matmul_mixed_tier3_manual_baseline(device, dtype, round_mode):
     """Bit-exact against the per-slot manual baseline, in every deterministic mode."""
     M, K, N = 4, 5, 6
@@ -1287,8 +1142,7 @@ def test_binaryK_matmul_fma_mixed_single_format_matches_nonmixed(device, dtype):
 
 
 @pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("dtype", MATMUL_DTYPES)
-@pytest.mark.parametrize("round_mode", DETERMINISTIC_ROUND_MODES)
+@pytest.mark.parametrize("dtype,round_mode", DTYPE_ROUND_GRID, ids=str)
 def test_binaryK_matmul_fma_mixed_tier3_manual_baseline(device, dtype, round_mode):
     """Bit-exact against the per-slot fused manual baseline, in every mode."""
     M, K, N = 4, 5, 6
@@ -1424,8 +1278,7 @@ def test_superfp_matmul_fma_mixed_single_format_matches_nonmixed(device, dtype):
 
 
 @pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("dtype", MATMUL_DTYPES)
-@pytest.mark.parametrize("round_mode", DETERMINISTIC_ROUND_MODES)
+@pytest.mark.parametrize("dtype,round_mode", DTYPE_ROUND_GRID, ids=str)
 def test_superfp_matmul_fma_mixed_tier3_manual_baseline(device, dtype, round_mode):
     """Bit-exact against the per-slot fused manual baseline, in every mode."""
     M, K, N = 4, 5, 6

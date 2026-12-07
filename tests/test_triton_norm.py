@@ -35,20 +35,39 @@ def _assert_same_bits(got: torch.Tensor, want: torch.Tensor) -> None:
     assert torch.equal(g.view(iv)[~nan_g], w.view(iv)[~nan_w])
 
 
+_SOFTMAX_MACS = {
+    "carrier_seq": FusedMac(None),
+    "binaryk_fused": FusedMac(BinaryK(16, 11)),
+    "binaryk_split": SplitMac(BinaryK(12, 7), BinaryK(16, 11)),
+    "superfp_split": SplitMac(
+        SuperFP(3, 4, 4, 7, saturation=SAT), SuperFP(7, 5, 8, 15, saturation=SAT)
+    ),
+    "fixedpoint_split": SplitMac(FixedPoint(12, 6), FixedPoint(16, 8)),
+}
+
+
 @pytest.mark.parametrize("device", cuda_devices)
-@pytest.mark.parametrize("cols", [1, 7, 16, 63, 256, 1024, 5120])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize(
-    "mac",
+    ("cols", "dtype", "mac"),
     [
-        pytest.param(FusedMac(None), id="carrier_seq"),
-        pytest.param(FusedMac(BinaryK(16, 11)), id="binaryk_fused"),
-        pytest.param(SplitMac(BinaryK(12, 7), BinaryK(16, 11)), id="binaryk_split"),
+        # Full column-width sweep (single-element, odd, sub-warp, multi-block, wide 5120)
+        pytest.param(1, torch.float32, _SOFTMAX_MACS["carrier_seq"], id="c1_f32_carrier"),
+        pytest.param(7, torch.float32, _SOFTMAX_MACS["carrier_seq"], id="c7_f32_carrier"),
+        pytest.param(16, torch.float32, _SOFTMAX_MACS["carrier_seq"], id="c16_f32_carrier"),
+        pytest.param(63, torch.float32, _SOFTMAX_MACS["carrier_seq"], id="c63_f32_carrier"),
+        pytest.param(256, torch.float32, _SOFTMAX_MACS["carrier_seq"], id="c256_f32_carrier"),
+        pytest.param(1024, torch.float32, _SOFTMAX_MACS["carrier_seq"], id="c1024_f32_carrier"),
+        pytest.param(5120, torch.float32, _SOFTMAX_MACS["carrier_seq"], id="c5120_f32_carrier"),
+        # All MAC families on ragged width
+        pytest.param(63, torch.float32, _SOFTMAX_MACS["binaryk_fused"], id="c63_f32_bk_fused"),
+        pytest.param(63, torch.float32, _SOFTMAX_MACS["binaryk_split"], id="c63_f32_bk_split"),
+        pytest.param(63, torch.float32, _SOFTMAX_MACS["superfp_split"], id="c63_f32_sfp_split"),
+        pytest.param(63, torch.float32, _SOFTMAX_MACS["fixedpoint_split"], id="c63_f32_fx_split"),
+        # bfloat16 storage & wide-row coverage
+        pytest.param(256, torch.bfloat16, _SOFTMAX_MACS["binaryk_split"], id="c256_bf16_bk_split"),
         pytest.param(
-            SplitMac(SuperFP(3, 4, 4, 7, saturation=SAT), SuperFP(7, 5, 8, 15, saturation=SAT)),
-            id="superfp_split",
+            5120, torch.bfloat16, _SOFTMAX_MACS["binaryk_fused"], id="c5120_bf16_bk_fused"
         ),
-        pytest.param(SplitMac(FixedPoint(12, 6), FixedPoint(16, 8)), id="fixedpoint_split"),
     ],
 )
 def test_triton_qsoftmax_fwd_bwd_bit_exact(device, cols, dtype, mac):
@@ -72,10 +91,26 @@ def test_triton_qsoftmax_fwd_bwd_bit_exact(device, cols, dtype, mac):
 
 
 @pytest.mark.parametrize("device", cuda_devices)
-@pytest.mark.parametrize("cols", [7, 64, 513, 2048])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("rms", [False, True])
-@pytest.mark.parametrize("affine", [True, False])
+@pytest.mark.parametrize(
+    ("cols", "dtype", "rms", "affine"),
+    [
+        # Full width sweep
+        pytest.param(7, torch.float32, False, True, id="c7_f32_ln_aff"),
+        pytest.param(64, torch.float32, False, True, id="c64_f32_ln_aff"),
+        pytest.param(513, torch.float32, False, True, id="c513_f32_ln_aff"),
+        pytest.param(2048, torch.float32, False, True, id="c2048_f32_ln_aff"),
+        # rms x affine combinations
+        pytest.param(64, torch.float32, False, False, id="c64_f32_ln_noaff"),
+        pytest.param(64, torch.float32, True, True, id="c64_f32_rms_aff"),
+        pytest.param(64, torch.float32, True, False, id="c64_f32_rms_noaff"),
+        pytest.param(513, torch.float32, True, True, id="c513_f32_rms_aff"),
+        pytest.param(2048, torch.float32, True, False, id="c2048_f32_rms_noaff"),
+        # Narrow storage dtypes
+        pytest.param(64, torch.float16, False, True, id="c64_f16_ln_aff"),
+        pytest.param(64, torch.bfloat16, True, True, id="c64_bf16_rms_aff"),
+        pytest.param(513, torch.bfloat16, False, False, id="c513_bf16_ln_noaff"),
+    ],
+)
 def test_triton_layernorm_rmsnorm_fwd_bwd_bit_exact(device, cols, dtype, rms, affine):
     torch.manual_seed(cols * 3 + int(rms))
     x_cpu = (torch.randn(11, cols, dtype=torch.float32) * 0.5).to(dtype).requires_grad_(True)

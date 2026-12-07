@@ -341,3 +341,15 @@ def test_scaled_fp8_tensorcore_qlinear_and_qmatmul(device, granularity, pow2, dt
         torch.testing.assert_close(
             QMatmul(mf_tc)(a, b), QMatmul(mf_ref)(a, b), rtol=1e-3, atol=1e-6
         )
+
+
+def test_triton_autotune_configs_well_formed():
+    """Verify full production autotune config lists are non-empty and valid."""
+    from mptorch.quant._triton.fused_gemm import _FUSED_GEMM_CONFIGS
+    from mptorch.quant._triton.tensorcore_gemm import _FP8_TC_CONFIGS, _MXFP8_TC_CONFIGS
+
+    for cfgs in (_FUSED_GEMM_CONFIGS, _FP8_TC_CONFIGS, _MXFP8_TC_CONFIGS):
+        assert len(cfgs) >= 4
+        for cfg in cfgs:
+            assert isinstance(cfg, triton.Config)
+            assert cfg.num_warps >= 4 and cfg.num_stages >= 2

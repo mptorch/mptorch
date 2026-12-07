@@ -16,13 +16,25 @@ custom-arithmetic GEMM hooks that ``binaryK_gemm_formats`` installs,
 including an input with extra leading dimensions.
 """
 
+import copy
+
 import pytest
 import torch
 import torch.nn.functional as F
 from torch import nn
 
-from mptorch.number import RoundMode
-from mptorch.quant import QAffineFormats, QLinear, binaryK_gemm_formats, binaryK_quantize
+from mptorch.number import BinaryK, RoundMode
+from mptorch.quant import (
+    FusedMac,
+    GemmFormats,
+    QAffineFormats,
+    QLinear,
+    QMatmul,
+    Quant,
+    SplitMac,
+    binaryK_gemm_formats,
+    binaryK_quantize,
+)
 from tests.markers import available_devices
 
 
@@ -289,3 +301,137 @@ def test_qlinear_gemm_formats_end_to_end(device, bias, input_shape):
         assert torch.allclose(vanilla.bias.grad, q_layer.bias.grad, atol=1e-4), (
             "Bias grad divergence!"
         )
+
+
+# --- Per-pass MACs and output_quant --------------------------------------------
+
+_FWD_MAC = SplitMac(BinaryK(8, 4), BinaryK(16, 11))
+_IGRAD_MAC = FusedMac(BinaryK(12, 7))
+_WGRAD_MAC = SplitMac(BinaryK(8, 5), BinaryK(10, 5))
+_OUT_QUANT = Quant(BinaryK(8, 3))
+
+
+def _pass_step(layer, *inputs, grad_seed=3):
+    inputs = [x.detach().clone().requires_grad_() for x in inputs]
+    layer.zero_grad(set_to_none=True)
+    out = layer(*inputs)
+    torch.manual_seed(grad_seed)
+    out.backward(torch.randn(out.shape, dtype=out.dtype).to(out.device))
+    grads = {f"input{i}": x.grad for i, x in enumerate(inputs)}
+    grads.update({n.removeprefix("_orig_mod."): p.grad for n, p in layer.named_parameters()})
+    return out.detach(), grads
+
+
+def _held_to_unrounded(rounded, plain, inputs, out_q=_OUT_QUANT):
+    got, got_grads = _pass_step(rounded, *inputs)
+    want, want_grads = _pass_step(plain, *inputs)
+    assert torch.equal(got, out_q(want))
+    assert not torch.equal(got, want)
+    for name, g in want_grads.items():
+        assert torch.equal(got_grads[name], g), name
+
+
+@pytest.mark.parametrize("device", available_devices)
+def test_linear_runs_one_mac_per_pass(device):
+    """A ``QLinear`` with distinct ``fwd_mac``, ``igrad_mac``, and ``wgrad_mac``
+    matches three single-mac layers pass for pass; omitted grad macs fall back
+    to PyTorch while ``GemmFormats.uniform`` applies one mac to all passes."""
+
+    def make(gf: GemmFormats):
+        torch.manual_seed(0)
+        return QLinear(16, 8, formats=gf.affine()).to(device)
+
+    x = torch.randn(2, 5, 16, device=device)
+    out, grads = _pass_step(
+        make(GemmFormats(fwd_mac=_FWD_MAC, igrad_mac=_IGRAD_MAC, wgrad_mac=_WGRAD_MAC)), x
+    )
+    out_f, grads_f = _pass_step(make(GemmFormats.uniform(_FWD_MAC)), x)
+    _, grads_i = _pass_step(make(GemmFormats.uniform(_IGRAD_MAC)), x)
+    _, grads_w = _pass_step(make(GemmFormats.uniform(_WGRAD_MAC)), x)
+    assert torch.equal(out, out_f)
+    assert torch.equal(grads["input0"], grads_i["input0"])
+    assert torch.equal(grads["weight"], grads_w["weight"])
+    assert torch.equal(grads["bias"], grads_f["bias"])
+    assert not torch.equal(grads_f["input0"], grads_i["input0"])
+    assert not torch.equal(grads_f["weight"], grads_w["weight"])
+
+    # GemmFormats.uniform(mac) equals passing the same mac to all three passes.
+    got = _pass_step(make(GemmFormats.uniform(_FWD_MAC)), x)
+    want = _pass_step(
+        make(GemmFormats(fwd_mac=_FWD_MAC, igrad_mac=_FWD_MAC, wgrad_mac=_FWD_MAC)), x
+    )
+    assert torch.equal(got[0], want[0])
+    for name in want[1]:
+        assert torch.equal(got[1][name], want[1][name]), name
+
+
+@pytest.mark.parametrize("device", available_devices)
+@pytest.mark.parametrize("hooks", [False, True], ids=["plain", "mac"])
+def test_linear_and_matmul_output_rounding(device, hooks):
+    """``GemmFormats.output_quant`` rounds the forward result straight-through
+    for both ``QLinear`` and ``QMatmul``, with or without custom MAC hooks."""
+    base_gf = GemmFormats.uniform(_FWD_MAC) if hooks else GemmFormats()
+    rounded_gf = GemmFormats(
+        fwd_mac=_FWD_MAC if hooks else None,
+        igrad_mac=_FWD_MAC if hooks else None,
+        wgrad_mac=_FWD_MAC if hooks else None,
+        output_quant=_OUT_QUANT,
+    )
+    torch.manual_seed(0)
+    plain = QLinear(16, 8, formats=base_gf.affine()).to(device)
+    rounded = copy.deepcopy(plain)
+    rounded.formats = rounded_gf.affine()
+    _held_to_unrounded(rounded, plain, [torch.randn(2, 5, 16, device=device)])
+
+    plain_mm = QMatmul(base_gf.matmul())
+    rounded_mm = QMatmul(rounded_gf.matmul())
+    a, b = torch.randn(3, 4, 16, device=device), torch.randn(16, 5, device=device)
+    _held_to_unrounded(rounded_mm, plain_mm, [a, b])
+
+
+def test_widening_and_compiled_output_rounding():
+    """A widening-carrier ``output_quant`` runs out-of-place, and an in-place
+    ``output_quant`` functionalizes cleanly under ``torch.compile``."""
+    wide_out = Quant(BinaryK(8, 3), carrier=torch.float64)
+    torch.manual_seed(0)
+    plain = QLinear(16, 8, formats=GemmFormats.uniform(_FWD_MAC).affine())
+    rounded = copy.deepcopy(plain)
+    rounded.formats = GemmFormats(
+        fwd_mac=_FWD_MAC, igrad_mac=_FWD_MAC, wgrad_mac=_FWD_MAC, output_quant=wide_out
+    ).affine()
+    _held_to_unrounded(rounded, plain, [torch.randn(4, 16)], out_q=wide_out)
+
+    rounded_in = copy.deepcopy(plain)
+    rounded_in.formats = GemmFormats(
+        fwd_mac=_FWD_MAC, igrad_mac=_FWD_MAC, wgrad_mac=_FWD_MAC, output_quant=_OUT_QUANT
+    ).affine()
+    torch._dynamo.reset()
+    compiled = torch.compile(copy.deepcopy(rounded_in), backend="aot_eager", fullgraph=True)
+    x = torch.randn(4, 16)
+    got, got_grads = _pass_step(compiled, x)
+    want, want_grads = _pass_step(rounded_in, x)
+    assert torch.equal(got, want)
+    for name, g in want_grads.items():
+        assert torch.equal(got_grads[name], g), name
+
+
+@pytest.mark.parametrize("device", available_devices)
+def test_stochastic_output_rounding_draws_once(device):
+    """Under SR, ``output_quant`` draws once from the RNG, matching calling the
+    quantizer on the unrounded layer's output."""
+    out_q = Quant(BinaryK(8, 3, prng_bits=8), RoundMode.SR)
+    torch.manual_seed(0)
+    plain = QLinear(16, 8, formats=GemmFormats.uniform(_FWD_MAC).affine()).to(device)
+    rounded = copy.deepcopy(plain)
+    rounded.formats = GemmFormats(
+        fwd_mac=_FWD_MAC, igrad_mac=_FWD_MAC, wgrad_mac=_FWD_MAC, output_quant=out_q
+    ).affine()
+    x = torch.randn(6, 16, device=device)
+    with torch.no_grad():
+        torch.manual_seed(11)
+        got = rounded(x)
+        after = torch.get_rng_state()
+        torch.manual_seed(11)
+        want = out_q(plain(x))
+    assert torch.equal(got, want)
+    assert torch.equal(after, torch.get_rng_state())

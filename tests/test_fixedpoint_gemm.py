@@ -114,9 +114,20 @@ def _same(a: float, b: float) -> bool:
 # --- the reference's rounding, against the shipped cast --------------------------
 
 
-@pytest.mark.parametrize("carrier", [torch.float32, torch.float64])
-@pytest.mark.parametrize("name", list(FORMATS))
-@pytest.mark.parametrize("mode", DETERMINISTIC)
+_REF_DET_GRID = list(
+    dict.fromkeys(
+        [(c, n, R.RNE) for c in (torch.float32, torch.float64) for n in FORMATS]
+        + [
+            (c, n, m)
+            for c in (torch.float32, torch.float64)
+            for n in ("s8.4", "u8.4")
+            for m in DETERMINISTIC
+        ]
+    )
+)
+
+
+@pytest.mark.parametrize("carrier,name,mode", _REF_DET_GRID, ids=str)
 def test_the_reference_rounds_as_the_cast_does(name, mode, carrier):
     fmt = FORMATS[name]
     xs = _values(fmt)
@@ -129,10 +140,25 @@ def test_the_reference_rounds_as_the_cast_does(name, mode, carrier):
         assert _same(g, want), (xv, g, want)
 
 
-@pytest.mark.parametrize("carrier", [torch.float32, torch.float64])
-@pytest.mark.parametrize("name", ["s8.4", "u8.4", "s8.4 symmetric", "s6.9"])
-@pytest.mark.parametrize("n", [0, 3, 8])
-@pytest.mark.parametrize("mode", STOCHASTIC)
+_REF_SR_GRID = list(
+    dict.fromkeys(
+        [
+            (c, n, 3, R.SR)
+            for c in (torch.float32, torch.float64)
+            for n in ("s8.4", "u8.4", "s8.4 symmetric", "s6.9")
+        ]
+        + [
+            (torch.float32, n, bits, m)
+            for n in ("s8.4", "u8.4")
+            for bits in (0, 3, 8)
+            for m in STOCHASTIC
+        ]
+        + [(torch.float64, "s8.4", bits, m) for bits in (0, 8) for m in STOCHASTIC]
+    )
+)
+
+
+@pytest.mark.parametrize("carrier,name,n,mode", _REF_SR_GRID, ids=str)
 def test_the_reference_rounds_stochastically_as_the_cast_does(name, n, mode, carrier):
     """Each value under many random words, through the test-only op that
     takes them explicitly: the bits the reference reads are the cast's."""
@@ -414,9 +440,20 @@ OP_CASES = {
 }
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize("case", list(OP_CASES))
-@pytest.mark.parametrize("mode", DETERMINISTIC)
+_OP_DEF_GRID = list(
+    dict.fromkeys(
+        [(dt, c, R.RNE) for dt in (torch.float32, torch.float64) for c in OP_CASES]
+        + [
+            (dt, c, m)
+            for dt in (torch.float32, torch.float64)
+            for c in ("carrier path", "wrapping", "fused")
+            for m in DETERMINISTIC
+        ]
+    )
+)
+
+
+@pytest.mark.parametrize("dtype,case,mode", _OP_DEF_GRID, ids=str)
 def test_the_op_computes_the_definition(case, mode, dtype):
     mul, acc, wrap = OP_CASES[case]
     a, b = _operands((5, 37), (37, 6), dtype, seed=len(case))
@@ -660,10 +697,26 @@ def test_the_op_refuses_what_it_cannot_compute(case):
 # --- on CUDA --------------------------------------------------------------------------
 
 
+_CUDA_OP_GRID = list(
+    dict.fromkeys(
+        [(torch.float32, c, R.RNE) for c in OP_CASES]
+        + [
+            (dt, c, m)
+            for dt in (torch.float32, torch.float64, torch.bfloat16)
+            for c in ("carrier path", "integer and wide in binary32", "wrapping", "fused")
+            for m in (R.RNE, R.RZ)
+        ]
+        + [
+            (torch.float32, c, m)
+            for c in ("carrier path", "wrapping", "fused")
+            for m in DETERMINISTIC
+        ]
+    )
+)
+
+
 @pytest.mark.parametrize("device", cuda_devices)
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.bfloat16])
-@pytest.mark.parametrize("case", list(OP_CASES))
-@pytest.mark.parametrize("mode", DETERMINISTIC)
+@pytest.mark.parametrize("dtype,case,mode", _CUDA_OP_GRID, ids=str)
 def test_cuda_gives_the_cpus_words(mode, case, dtype, device):
     """Over several tiles in each direction and a ragged edge."""
     mul, acc, wrap = OP_CASES[case]
@@ -786,16 +839,28 @@ CONV_CASES = [
 ]
 
 
+_FX_CONV_GRID = list(
+    dict.fromkeys(
+        [(c, m) for c in CONV_CASES for m in (R.RNE, R.SR)]
+        + [(c, m) for c in ("carrier path", "fused wrapping") for m in DETERMINISTIC + STOCHASTIC]
+    )
+)
+_FX_CONV_GEO_GRID = list(
+    dict.fromkeys(
+        [(g, R.RNE) for g in GEOMETRIES]
+        + [(g, m) for g in ("1d_strided", "2d_all", "2d_depthwise", "3d_all") for m in (R.RZ, R.SR)]
+    )
+)
+
+
 @pytest.mark.parametrize("device", ["cpu", *cuda_devices])
-@pytest.mark.parametrize("case", CONV_CASES)
-@pytest.mark.parametrize("mode", DETERMINISTIC + STOCHASTIC)
+@pytest.mark.parametrize("case,mode", _FX_CONV_GRID, ids=str)
 def test_each_conv_pass_is_the_gemm_over_the_unfolded_operands(mode, case, device):
     _three_passes("2d_all", device, OP_CASES[case], mode)
 
 
 @pytest.mark.parametrize("device", ["cpu", *cuda_devices])
-@pytest.mark.parametrize("geometry", list(GEOMETRIES))
-@pytest.mark.parametrize("mode", [R.RNE, R.RZ, R.SR])
+@pytest.mark.parametrize("geometry,mode", _FX_CONV_GEO_GRID, ids=str)
 def test_the_conv_geometries(geometry, mode, device):
     for case in ("carrier path", "fused"):
         _three_passes(geometry, device, OP_CASES[case], mode)

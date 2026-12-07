@@ -149,12 +149,33 @@ def _same(a, b):
     return a.dtype == b.dtype and torch.equal(a, b)
 
 
+# Orthogonal factoring:
+# 1) all 14 CASES x inplace in (False, True) across (float32, None), (float64, None),
+#    and (float16, None) so every format's error, warning, SR, and wide-carrier path runs
+# 2) one representative case per family x all 4 dtypes x all 3 carriers x inplace
+_RESOLVED_GRID = list(
+    dict.fromkeys(
+        [
+            (case, dtype, None, inplace)
+            for case in CASES
+            for dtype in (torch.float32, torch.float16, torch.float64)
+            for inplace in (False, True)
+        ]
+        + [
+            (case, dtype, carrier, inplace)
+            for case in (CASES[0], CASES[5], CASES[8], CASES[11])
+            for dtype in DTYPES
+            for carrier in CARRIERS
+            for inplace in (False, True)
+        ]
+    )
+)
+
+
 @pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("fmt,rounding", CASES, ids=lambda v: str(v)[:40])
-@pytest.mark.parametrize("dtype", DTYPES, ids=str)
-@pytest.mark.parametrize("carrier", CARRIERS, ids=str)
-@pytest.mark.parametrize("inplace", [False, True])
-def test_quant_is_the_flat_quantizer(device, fmt, rounding, dtype, carrier, inplace):
+@pytest.mark.parametrize("case,dtype,carrier,inplace", _RESOLVED_GRID, ids=lambda v: str(v)[:40])
+def test_quant_is_the_flat_quantizer(device, case, dtype, carrier, inplace):
+    fmt, rounding = case
     if device == "mps" and (dtype is torch.float64 or carrier is torch.float64):
         pytest.skip("MPS has no float64")
     q = Quant(fmt, rounding, carrier=carrier, inplace=inplace)

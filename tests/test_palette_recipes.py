@@ -44,9 +44,12 @@ from mptorch.quant import (
     qrelu,
     set_palette_maps_,
     simulate,
+    superfp_matmul,
+    superfp_matmul_mixed,
 )
 from mptorch.quant.modules.linear import CustomArithLinear
 from tests.markers import available_devices
+from tests.saturation_pairs import SATURATIONS
 
 SR = RoundMode.SR
 
@@ -482,3 +485,122 @@ def test_profile_splits_a_palette_layer_by_its_map():
     assert _entry_macs(profile(meta_converted, meta_x, run=False)) == split
     with pytest.raises(TypeError, match="no recipe"):
         profile(model, x, palette_maps=maps)
+
+
+# --- SuperFP mixed palette vs single-format GEMM parity ------------------------------------
+
+_SUPERFP_GATE_FORMATS = [
+    (3, 4, 1, 7),  # e4m3-shaped, fast path on
+    (3, 4, 8, 7),  # supernormal region empty
+    (2, 5, 1, 15),  # e5m2-shaped
+    (1, 4, 2, 7),  # man_bits lower edge
+    (23, 8, 1, 127),  # man_bits upper edge
+    (8, 5, 1, 15),  # no-underflow arm
+    (0, 4, 2, 7),  # man_bits == 0: integer path only
+]
+
+
+def _superfp_operands(device, M=24, K=40, N=18, scale=1.0):
+    torch.manual_seed(1234)
+    return torch.randn(M, K, device=device) * scale, torch.randn(K, N, device=device) * scale
+
+
+@pytest.mark.parametrize("device", available_devices)
+def test_superfp_mixed_one_entry_palette_matches_single_format(device):
+    """A one-entry SuperFP palette reproduces ``superfp_matmul`` bit for bit
+    across formats straddling the fast-RNE gate, all saturation/domain pairs,
+    all deterministic rounding modes, range-edge scales, and shared-seed SR."""
+    a, b = _superfp_operands(device)
+    prec_idx = torch.zeros(a.shape[0], b.shape[1], dtype=torch.int32, device=device)
+
+    for man_bits, exp_bits, normal_binades, bias in _SUPERFP_GATE_FORMATS:
+        out_m = superfp_matmul_mixed(
+            a,
+            b,
+            prec_idx,
+            mul_man_bits=[man_bits],
+            mul_exp_bits=[exp_bits],
+            mul_normal_binades=normal_binades,
+            mul_bias=bias,
+        )
+        out_s = superfp_matmul(
+            a,
+            b,
+            mul_man_bits=man_bits,
+            mul_exp_bits=exp_bits,
+            mul_normal_binades=normal_binades,
+            mul_bias=bias,
+        )
+        assert torch.equal(out_m.view(torch.int32), out_s.view(torch.int32))
+
+    for scale in (1.0, 12.0, 1e-17):
+        sa, sb = _superfp_operands(device, scale=scale)
+        for sat, dom in SATURATIONS:
+            out_m = superfp_matmul_mixed(
+                sa,
+                sb,
+                prec_idx,
+                mul_man_bits=[3],
+                mul_exp_bits=[4],
+                mul_normal_binades=1,
+                mul_bias=7,
+                saturation_mode=sat,
+                domain=dom,
+            )
+            out_s = superfp_matmul(
+                sa,
+                sb,
+                mul_man_bits=3,
+                mul_exp_bits=4,
+                mul_normal_binades=1,
+                mul_bias=7,
+                saturation_mode=sat,
+                domain=dom,
+            )
+            assert torch.isfinite(out_s).any()
+            assert torch.equal(out_m.view(torch.int32), out_s.view(torch.int32))
+
+    for rm in (
+        RoundMode.RNE,
+        RoundMode.RNA,
+        RoundMode.RU,
+        RoundMode.RD,
+        RoundMode.RZ,
+        RoundMode.RO,
+    ):
+        kw: dict[str, Any] = dict(mul_normal_binades=1, mul_bias=7, rounding_mode=rm)
+        out_m = superfp_matmul_mixed(a, b, prec_idx, mul_man_bits=[3], mul_exp_bits=[4], **kw)
+        out_s = superfp_matmul(a, b, mul_man_bits=3, mul_exp_bits=4, **kw)
+        assert torch.equal(out_m.view(torch.int32), out_s.view(torch.int32))
+
+    sr_kw: dict[str, Any] = dict(
+        mul_normal_binades=1,
+        mul_bias=7,
+        rounding_mode=RoundMode.SR,
+        mul_prng_bits=12,
+        acc_prng_bits=12,
+    )
+    torch.manual_seed(4321)
+    out_m = superfp_matmul_mixed(a, b, prec_idx, mul_man_bits=[3], mul_exp_bits=[4], **sr_kw)
+    torch.manual_seed(4321)
+    out_s = superfp_matmul(a, b, mul_man_bits=3, mul_exp_bits=4, **sr_kw)
+    assert torch.equal(out_m.view(torch.int32), out_s.view(torch.int32))
+
+    # Multi-slot per-row palette selects each slot's exact single-format output.
+    slots = [(3, 4, 1, 7), (2, 5, 1, 15), (8, 5, 1, 15)]
+    row_idx = torch.arange(a.shape[0], device=device, dtype=torch.int32).remainder(len(slots))
+    out_multi = superfp_matmul_mixed(
+        a,
+        b,
+        row_idx.reshape(-1, 1),
+        mul_man_bits=[f[0] for f in slots],
+        mul_exp_bits=[f[1] for f in slots],
+        mul_normal_binades=[f[2] for f in slots],
+        mul_bias=[f[3] for f in slots],
+    )
+    for slot, (mb, eb, nb, bi) in enumerate(slots):
+        ref_slot = superfp_matmul(
+            a, b, mul_man_bits=mb, mul_exp_bits=eb, mul_normal_binades=nb, mul_bias=bi
+        )
+        rows = row_idx == slot
+        assert torch.equal(out_multi[rows].view(torch.int32), ref_slot[rows].view(torch.int32))

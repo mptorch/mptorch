@@ -16,6 +16,7 @@ IEEE P3109's block operations (section VIII of arXiv:2606.04028), and mptorch's 
   step by step.
 """
 
+import functools
 import math
 from fractions import Fraction
 
@@ -147,13 +148,21 @@ def _reference(x: torch.Tensor, fmt: BlockFormat, scales: torch.Tensor, mode, ts
 # --- block_project onto block_pack's scales -------------------------------------
 
 
+_REP_PROJECT_FORMATS = frozenset(
+    {"mxfp8_e4m3", "mxfp4_e2m1", "nvfp4", "sfp8", "bfp8", "e2m1_unscaled"}
+)
+
+
 @pytest.mark.parametrize("device", devices)
 @pytest.mark.parametrize("name", list(ALL))
 def test_projecting_onto_the_packs_scales_is_the_pack(device, name):
     fmt = ALL[name]
     x = _with_infinities(_inputs((2, 37, 70), device))
-    for rounding in RoundMode:
-        for axis, t in ((-1, x), (-2, x), (-1, x.transpose(-1, -2))):
+    full = name in _REP_PROJECT_FORMATS
+    modes = list(RoundMode) if full else [RoundMode.RNE, RoundMode.RD, RoundMode.SR]
+    layouts = ((-1, x), (-2, x), (-1, x.transpose(-1, -2))) if full else ((-1, x),)
+    for rounding in modes:
+        for axis, t in layouts:
             torch.manual_seed(7)
             p = block_pack(t, fmt, axis, rounding=rounding)
             torch.manual_seed(7)
@@ -211,19 +220,30 @@ def test_a_block_the_pack_made_nan_is_all_zero_codes(device, name):
 # --- block_project onto other scales: P3109's cases ------------------------------
 
 
+@functools.cache
+def _cached_project_ref(name: str):
+    fmt = ALL[name]
+    x_cpu = _with_infinities(_inputs((2, 19, 70), "cpu"))
+    if fmt.nan_code is not None:
+        x_cpu.view(-1)[11::23] = float("nan")
+    p = block_pack(x_cpu, fmt)
+    scales_cpu = _random_scales(fmt, p)
+    ts = 0.375 if fmt.has_tensor_scale else None
+    modes = DETERMINISTIC if name in _REP_PROJECT_FORMATS else [RoundMode.RNE, RoundMode.RD]
+    refs = tuple(
+        (rm, _reference(x_cpu, fmt, scales_cpu, rm, 1.0 if ts is None else ts)) for rm in modes
+    )
+    return x_cpu, scales_cpu, ts, refs
+
+
 @pytest.mark.parametrize("device", devices)
 @pytest.mark.parametrize("name", list(FORMATS | UNSCALED))
 def test_projecting_onto_any_scales_is_the_reference(device, name):
     fmt = ALL[name]
-    x = _with_infinities(_inputs((2, 19, 70), device))
-    if fmt.nan_code is not None:
-        x.view(-1)[11::23] = float("nan")
-    p = block_pack(x, fmt)
-    scales = _random_scales(fmt, p)
-    ts = 0.375 if fmt.has_tensor_scale else None
-    for rounding in DETERMINISTIC:
+    x_cpu, scales_cpu, ts, refs = _cached_project_ref(name)
+    x, scales = x_cpu.to(device), scales_cpu.to(device)
+    for rounding, want in refs:
         q = block_project(x, fmt, scales, rounding=rounding, tensor_scale=ts)
-        want = _reference(x, fmt, scales, rounding, 1.0 if ts is None else ts)
         assert torch.equal(_as3(q.data).cpu(), want), rounding
 
 

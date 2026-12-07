@@ -52,6 +52,7 @@ from mptorch.quant import (
     PWLTable,
     QLinear,
     Quant,
+    ScaledQuant,
     SplitMac,
     binaryK_gemm_formats,
     binaryK_quantize,
@@ -62,6 +63,7 @@ from mptorch.quant import (
     block_quantize_,
     conv_formats,
     fixedpoint_quantize,
+    fixedpoint_quantize_,
     superfp_quantize,
     superfp_quantize_,
 )
@@ -196,15 +198,31 @@ def _ids(fmt) -> str:
     return "-".join(str(getattr(v, "name", v)) for v in fmt)
 
 
-def _cases(formats):
-    """Every format in float32, and the first and the widest in float16 and
-    bfloat16, whose every word the input holds. Each format meets every
-    rounding mode."""
-    wide = [formats[0], max(formats, key=lambda f: f[0])]
+def _quant_grid(formats):
+    """Orthogonal factoring: all formats on float32 under (RNE, RD, SR),
+    first + last formats across all 9 RoundModes on float32, and first + widest
+    on float16/bfloat16 under (RNE, SR)."""
+    rep = list(dict.fromkeys([formats[0], formats[-1]]))
+    wide = list(dict.fromkeys([formats[0], max(formats, key=lambda f: f[0])]))
+    entries = list(
+        dict.fromkeys(
+            [
+                (f, torch.float32, m)
+                for f in formats
+                for m in (RoundMode.RNE, RoundMode.RD, RoundMode.SR)
+            ]
+            + [(f, torch.float32, m) for f in rep for m in MODES]
+            + [
+                (f, dt, m)
+                for f in wide
+                for dt in (torch.float16, torch.bfloat16)
+                for m in (RoundMode.RNE, RoundMode.SR)
+            ]
+        )
+    )
     return [
-        pytest.param(fmt, dtype, id=f"{_ids(fmt)}-{str(dtype).removeprefix('torch.')}")
-        for dtype in DTYPES
-        for fmt in (formats if dtype == torch.float32 else dict.fromkeys(wide))
+        pytest.param(f, dt, m, id=f"{_ids(f)}-{str(dt).removeprefix('torch.')}-{m.name}")
+        for f, dt, m in entries
     ]
 
 
@@ -213,8 +231,7 @@ def _cases(formats):
 # --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("rounding_mode", MODES, ids=lambda m: m.name)
-@pytest.mark.parametrize("fmt, dtype", _cases(BINARYK))
+@pytest.mark.parametrize("fmt, dtype, rounding_mode", _quant_grid(BINARYK))
 def test_binaryK_quantize(fmt, dtype, rounding_mode):
     K, P, bias, is_signed, sat, subn, domain = fmt
     x = _words(dtype)
@@ -228,8 +245,7 @@ def test_binaryK_quantize(fmt, dtype, rounding_mode):
     _assert_same_words(ref, got)
 
 
-@pytest.mark.parametrize("rounding_mode", MODES, ids=lambda m: m.name)
-@pytest.mark.parametrize("fmt, dtype", _cases(SUPERFP))
+@pytest.mark.parametrize("fmt, dtype, rounding_mode", _quant_grid(SUPERFP))
 def test_superfp_quantize(fmt, dtype, rounding_mode):
     man, exp, binades, bias, is_signed, sat, domain = fmt
     x = _words(dtype)
@@ -243,8 +259,7 @@ def test_superfp_quantize(fmt, dtype, rounding_mode):
     _assert_same_words(ref, got)
 
 
-@pytest.mark.parametrize("rounding_mode", MODES, ids=lambda m: m.name)
-@pytest.mark.parametrize("fmt, dtype", _cases(FIXEDPOINT))
+@pytest.mark.parametrize("fmt, dtype, rounding_mode", _quant_grid(FIXEDPOINT))
 def test_fixedpoint_quantize(fmt, dtype, rounding_mode):
     wl, fl, is_signed, symmetric = fmt
     x = _words(dtype)
@@ -299,19 +314,34 @@ def test_quantize_rejects_what_mps_cannot_hold():
         binaryK_quantize(torch.randn(4, device="mps"), 8, 4, carrier=torch.float64)
 
 
-@pytest.mark.parametrize("rounding_mode", MODES, ids=lambda m: m.name)
-@pytest.mark.parametrize("dtype", DTYPES, ids=str)
-@pytest.mark.parametrize("op", ["binaryK", "superfp"])
+_INPLACE_GRID = list(
+    dict.fromkeys(
+        [(op, torch.float32, m) for op in ("binaryK", "superfp", "fixedpoint") for m in MODES]
+        + [
+            (op, dt, m)
+            for op in ("binaryK", "superfp", "fixedpoint")
+            for dt in (torch.float16, torch.bfloat16)
+            for m in (RoundMode.RNE, RoundMode.SR)
+        ]
+    )
+)
+
+
+@pytest.mark.parametrize("op, dtype, rounding_mode", _INPLACE_GRID, ids=str)
 def test_quantize_in_place(op, dtype, rounding_mode):
-    """binaryK_quant_ and superfp_quant_ write the CPU's out-of-place words
-    into the MPS tensor itself (one buffer bound as the kernel's input and its
-    output), a view off the start of its storage included."""
-    if op == "binaryK":
-        fmt: dict[str, Any] = dict(K=8, P=4, prng_bits=10)
-        fn, fn_ = binaryK_quantize, binaryK_quantize_
-    else:
-        fmt: dict[str, Any] = dict(man_bits=3, exp_bits=4, normal_binades=1, bias=7, prng_bits=10)
-        fn, fn_ = superfp_quantize, superfp_quantize_
+    """binaryK_quant_, superfp_quant_, and fixedpoint_quant_ write the CPU's
+    out-of-place words into the MPS tensor itself, a view off the start of its
+    storage included."""
+    ops_map: dict[str, tuple[Any, Any, dict[str, Any]]] = {
+        "binaryK": (binaryK_quantize, binaryK_quantize_, dict(K=8, P=4, prng_bits=10)),
+        "superfp": (
+            superfp_quantize,
+            superfp_quantize_,
+            dict(man_bits=3, exp_bits=4, normal_binades=1, bias=7, prng_bits=10),
+        ),
+        "fixedpoint": (fixedpoint_quantize, fixedpoint_quantize_, dict(wl=8, fl=4, prng_bits=10)),
+    }
+    fn, fn_, fmt = ops_map[op]
     x = _words(dtype)
     torch.manual_seed(7)
     ref = fn(x[3:], rounding_mode=rounding_mode, **fmt)
@@ -320,6 +350,46 @@ def test_quantize_in_place(op, dtype, rounding_mode):
     assert fn_(y[3:], rounding_mode=rounding_mode, **fmt).data_ptr() == y[3:].data_ptr()
     _assert_same_words(ref, y[3:])
     _assert_same_words(x[:3], y[:3])
+
+
+_SCALED_CASES = [
+    (BinaryK(8, 4, saturation=SaturationMode.SAT_FINITE), RoundMode.RNE),
+    (BinaryK(8, 4, prng_bits=8, saturation=SaturationMode.SAT_FINITE), RoundMode.SR),
+    (BinaryK(8, 4, prng_bits=8, saturation=SaturationMode.SAT_FINITE), RoundMode.SR_B),
+    (SuperFP(3, 4, 2, 7, prng_bits=8, saturation=SaturationMode.SAT_FINITE), RoundMode.SR),
+    (FixedPoint(8, 4, prng_bits=6), RoundMode.SR),
+    (FixedPoint(8, 4), RoundMode.RZ),
+]
+_SCALED_LAYOUTS = [
+    ("tensor", None, (6, 40)),
+    ("row", None, (3, 5, 9)),
+    ("block", 7, (5, 30)),
+]
+_SCALED_GRID = list(
+    dict.fromkeys(
+        [(c, _SCALED_LAYOUTS[2], torch.float32) for c in _SCALED_CASES]
+        + [(c, lay, torch.float32) for c in _SCALED_CASES[:2] for lay in _SCALED_LAYOUTS]
+        + [
+            (c, _SCALED_LAYOUTS[0], dt)
+            for c in (_SCALED_CASES[0], _SCALED_CASES[1])
+            for dt in (torch.float16, torch.bfloat16)
+        ]
+    )
+)
+
+
+@pytest.mark.parametrize("case, layout, dtype", _SCALED_GRID, ids=str)
+def test_scaled_quant_fused(case, layout, dtype):
+    """The Metal fused ScaledQuant kernel gives the CPU kernel's bits, SR
+    included, across granularities and storage dtypes."""
+    fmt, rounding = case
+    granularity, block_size, shape = layout
+    g = torch.Generator().manual_seed(5)
+    x = (torch.randn(*shape, generator=g, dtype=torch.float64) * 1e-2).to(dtype)
+    x = x * torch.logspace(-3, 3, shape[-1]).to(dtype)
+    sq = ScaledQuant(fmt, rounding, granularity=granularity, block_size=block_size)
+    ref, got = _on_both(sq, x)
+    _assert_same_words(ref, got, nan_payloads=False)
 
 
 # --------------------------------------------------------------------------
@@ -382,17 +452,31 @@ def _operands(M: int, K: int, N: int, dtype=torch.float32, seed: int = 0):
     return a, b, prec
 
 
-@pytest.mark.parametrize("rounding_mode", MODES, ids=lambda m: m.name)
-@pytest.mark.parametrize("op", list(GEMMS))
+_GEMM_MODE_GRID = list(
+    dict.fromkeys(
+        [(op, m) for op in GEMMS for m in (RoundMode.RNE, RoundMode.RD, RoundMode.SR)]
+        + [(op, m) for op in ("binaryK", "superfp_fma_mixed") for m in MODES]
+    )
+)
+
+
+@pytest.mark.parametrize("op, rounding_mode", _GEMM_MODE_GRID, ids=str)
 def test_gemm_every_mode(op, rounding_mode):
     a, b, prec = _operands(37, 70, 29)
     ref, got = _on_both(lambda x, y, p: GEMMS[op](x, y, p, rounding_mode), a, b, prec)
     _assert_same_words(ref, got)
 
 
-@pytest.mark.parametrize("rounding_mode", [RoundMode.RNE, RoundMode.SR], ids=lambda m: m.name)
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
-@pytest.mark.parametrize("op", list(GEMMS))
+_GEMM_NARROW_GRID = [
+    *((op, torch.float16, RoundMode.RNE) for op in GEMMS),
+    *(
+        (op, torch.bfloat16, RoundMode.SR)
+        for op in ("binaryK", "superfp", "binaryK_fma", "superfp_fma_mixed")
+    ),
+]
+
+
+@pytest.mark.parametrize("op, dtype, rounding_mode", _GEMM_NARROW_GRID, ids=str)
 def test_gemm_narrow_dtypes(op, dtype, rounding_mode):
     """float16 and bfloat16 operands convert on load and the result on store
     exactly as the CPU converts them."""
@@ -425,25 +509,24 @@ def test_gemm_unquantized_sum(op):
     ],
     ids=str,
 )
-@pytest.mark.parametrize(
-    "trans", [(False, False), (True, False), (False, True), (True, True)], ids=str
-)
-def test_gemm_shapes(shapes, trans):
+def test_gemm_shapes(shapes):
     sa, sb = shapes
-    ta, tb = trans
-    g = torch.Generator().manual_seed(1)
-    a = torch.randn(*sa, generator=g)
-    b = torch.randn(*sb, generator=g)
-    if ta:
-        a = a.transpose(-1, -2).contiguous()
-    if tb:
-        b = b.transpose(-1, -2).contiguous()
-    ref, got = _on_both(
-        lambda x, y: binaryK_matmul(x, y, trans_a=ta, trans_b=tb, rounding_mode=RoundMode.SR, **_B),
-        a,
-        b,
-    )
-    _assert_same_words(ref, got)
+    for ta, tb in ((False, False), (True, False), (False, True), (True, True)):
+        g = torch.Generator().manual_seed(1)
+        a = torch.randn(*sa, generator=g)
+        b = torch.randn(*sb, generator=g)
+        if ta:
+            a = a.transpose(-1, -2).contiguous()
+        if tb:
+            b = b.transpose(-1, -2).contiguous()
+        ref, got = _on_both(
+            lambda x, y, ta=ta, tb=tb: binaryK_matmul(
+                x, y, trans_a=ta, trans_b=tb, rounding_mode=RoundMode.SR, **_B
+            ),
+            a,
+            b,
+        )
+        _assert_same_words(ref, got)
 
 
 @pytest.mark.parametrize("rounding_mode", [RoundMode.RNE, RoundMode.SR], ids=lambda m: m.name)
@@ -459,30 +542,27 @@ def test_gemm_shapes(shapes, trans):
     ],
     ids=str,
 )
-@pytest.mark.parametrize(
-    "trans", [(False, False), (True, False), (False, True), (True, True)], ids=str
-)
-def test_gemm_tile_edges(shapes, trans, rounding_mode):
+def test_gemm_tile_edges(shapes, rounding_mode):
     """Shapes on and off gemm.metal's 16 x 16 tiles and 16-step K stages, in
     both of its K-loops: RNE takes the fixed-length loop for whole stages and
     a shorter one for the last, SR the one variable-length loop."""
     sa, sb = shapes
-    ta, tb = trans
-    g = torch.Generator().manual_seed(3)
-    a = torch.randn(*sa, generator=g)
-    b = torch.randn(*sb, generator=g)
-    if ta:
-        a = a.transpose(-1, -2).contiguous()
-    if tb:
-        b = b.transpose(-1, -2).contiguous()
-    ref, got = _on_both(
-        lambda x, y: binaryK_matmul(
-            x, y, trans_a=ta, trans_b=tb, rounding_mode=rounding_mode, **_B
-        ),
-        a,
-        b,
-    )
-    _assert_same_words(ref, got)
+    for ta, tb in ((False, False), (True, False), (False, True), (True, True)):
+        g = torch.Generator().manual_seed(3)
+        a = torch.randn(*sa, generator=g)
+        b = torch.randn(*sb, generator=g)
+        if ta:
+            a = a.transpose(-1, -2).contiguous()
+        if tb:
+            b = b.transpose(-1, -2).contiguous()
+        ref, got = _on_both(
+            lambda x, y, ta=ta, tb=tb: binaryK_matmul(
+                x, y, trans_a=ta, trans_b=tb, rounding_mode=rounding_mode, **_B
+            ),
+            a,
+            b,
+        )
+        _assert_same_words(ref, got)
 
 
 def test_gemm_strided_views():
@@ -591,9 +671,29 @@ ACC_GEMMS = {
 }
 
 
-@pytest.mark.parametrize("rounding_mode", MODES, ids=lambda m: m.name)
-@pytest.mark.parametrize("acc", list(ACCUMULATIONS))
-@pytest.mark.parametrize("op", list(ACC_GEMMS))
+_ACC_GEMM_GRID = list(
+    dict.fromkeys(
+        [
+            (op, acc, m)
+            for op in ACC_GEMMS
+            for acc in ACCUMULATIONS
+            if not (ACCUMULATIONS[acc]["accumulate_algorithm"] is TREE and "fma" in op)
+            for m in (RoundMode.RNE, RoundMode.SR)
+        ]
+        + [
+            (op, acc, m)
+            for op, acc in (
+                ("binaryK", "kahan"),
+                ("superfp_fma", "block32"),
+                ("binaryK_superfp", "tree64"),
+            )
+            for m in MODES
+        ]
+    )
+)
+
+
+@pytest.mark.parametrize("op, acc, rounding_mode", _ACC_GEMM_GRID, ids=str)
 def test_accumulated_gemm_every_mode(op, acc, rounding_mode):
     """KAHAN, BLOCK and TREE on every op that takes them, in every mode: K = 70
     leaves a partial slab and partial blocks of every size, and nothing is
@@ -722,9 +822,31 @@ def _overflowing_operands():
     return a, b, prec
 
 
-@pytest.mark.parametrize("rounding_mode", MODES, ids=lambda m: m.name)
-@pytest.mark.parametrize("saturation, domain", _NON_DEFAULT_DOMAINS)
-@pytest.mark.parametrize("op", list(DOMAIN_GEMMS))
+_DOMAIN_GEMM_GRID = list(
+    dict.fromkeys(
+        [
+            (op, sat, dom, m)
+            for op in DOMAIN_GEMMS
+            for sat, dom in (
+                (SaturationMode.SAT_NONE, Domain.FINITE),
+                (SaturationMode.SAT_FINITE, Domain.EXTENDED),
+            )
+            for m in (RoundMode.RNE, RoundMode.SR)
+        ]
+        + [
+            (op, sat, dom, m)
+            for op in ("binaryK", "superfp_fma_mixed", "block")
+            for sat, dom in (
+                (SaturationMode.SAT_NONE, Domain.FINITE),
+                (SaturationMode.SAT_FINITE, Domain.EXTENDED),
+            )
+            for m in MODES
+        ]
+    )
+)
+
+
+@pytest.mark.parametrize("op, saturation, domain, rounding_mode", _DOMAIN_GEMM_GRID, ids=str)
 def test_gemm_takes_each_formats_domain(op, saturation, domain, rounding_mode):
     """Every role of every Args kind rounds in the domain it is given, as on
     the CPU, and the domain changes the CPU's result here, so a GPU that read
@@ -826,11 +948,20 @@ def _conv_passes(mac, geometry, device, palette):
     return [t.cpu() for t in (y, dx, dw)]
 
 
-@pytest.mark.parametrize(
-    "rounding_mode", [RoundMode.RNE, RoundMode.RU, RoundMode.SR], ids=lambda m: m.name
+_CONV_PASS_GRID = list(
+    dict.fromkeys(
+        [(op, "2d", m) for op in CONV_MACS for m in (RoundMode.RNE, RoundMode.RU, RoundMode.SR)]
+        + [
+            (op, geo, m)
+            for op in ("binaryK", "superfp_fma", "binaryK_mixed", "binaryK_superfp")
+            for geo in CONV_GEOMETRIES
+            for m in (RoundMode.RNE, RoundMode.SR)
+        ]
+    )
 )
-@pytest.mark.parametrize("geometry", list(CONV_GEOMETRIES))
-@pytest.mark.parametrize("op", list(CONV_MACS))
+
+
+@pytest.mark.parametrize("op, geometry, rounding_mode", _CONV_PASS_GRID, ids=str)
 def test_conv_passes(op, geometry, rounding_mode):
     """Each conv op's forward, input gradient and weight gradient: the
     operand tiles gathered from the convolution's tensors on the GPU are the
@@ -918,9 +1049,26 @@ def _block_input(
     return x.to(dtype)
 
 
-@pytest.mark.parametrize("rounding_mode", MODES, ids=lambda m: m.name)
-@pytest.mark.parametrize("dtype", DTYPES, ids=str)
-@pytest.mark.parametrize("fmt", list(BLOCK_FORMATS))
+_BLOCK_REP = ("mxfp8", "nvfp4", "fos_mse", "sfp_scale", "bfp12")
+_BLOCK_ELEM_GRID = list(
+    dict.fromkeys(
+        [
+            (f, torch.float32, m)
+            for f in BLOCK_FORMATS
+            for m in (RoundMode.RNE, RoundMode.RD, RoundMode.SR)
+        ]
+        + [(f, torch.float32, m) for f in _BLOCK_REP for m in MODES]
+        + [
+            (f, dt, m)
+            for f in _BLOCK_REP
+            for dt in (torch.float16, torch.bfloat16)
+            for m in (RoundMode.RNE, RoundMode.SR)
+        ]
+    )
+)
+
+
+@pytest.mark.parametrize("fmt, dtype, rounding_mode", _BLOCK_ELEM_GRID, ids=str)
 def test_block_elementwise(fmt, dtype, rounding_mode):
     """block_pack's codes and scales, block_unpack's values, block_quantize's
     and block_quantize_'s: the CPU's words, SR and the Four Over Six rules
@@ -960,11 +1108,13 @@ _ONE_THREAD_FORMATS = {
 }
 
 
-@pytest.mark.parametrize(
-    "rounding_mode", [RoundMode.RNE, RoundMode.RD, RoundMode.SR], ids=lambda m: m.name
-)
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=str)
-@pytest.mark.parametrize("fmt", list(_ONE_THREAD_FORMATS))
+_ONE_THREAD_GRID = [
+    *((f, torch.float32, RoundMode.RNE) for f in _ONE_THREAD_FORMATS),
+    *((f, torch.bfloat16, RoundMode.SR) for f in _ONE_THREAD_FORMATS),
+]
+
+
+@pytest.mark.parametrize("fmt, dtype, rounding_mode", _ONE_THREAD_GRID, ids=str)
 def test_block_elementwise_one_thread_per_tile(fmt, dtype, rounding_mode):
     """test_block_elementwise's ops on a tensor with at least 256 tiles per
     tile element along either axis, which the backend packs with one thread
@@ -992,14 +1142,30 @@ def test_block_elementwise_one_thread_per_tile(fmt, dtype, rounding_mode):
             )
 
 
-@pytest.mark.parametrize(
-    "rounding_mode", [RoundMode.RNE, RoundMode.RD, RoundMode.SR], ids=lambda m: m.name
+_BLOCK_GEMM_PAIRS = [
+    ("mxfp8", "mxfp8"),
+    ("mxfp4", "mxfp6"),
+    ("nvfp4_16x16", "nvfp4"),
+    ("sfp4_elem", "sfp_scale"),
+]
+_BLOCK_GEMM_GRID = list(
+    dict.fromkeys(
+        [
+            (pair, kind, RoundMode.RNE)
+            for pair in _BLOCK_GEMM_PAIRS
+            for kind in ("split", "fused", "unquantized", "kahan", "tree")
+        ]
+        + [
+            (pair, kind, m)
+            for pair in (_BLOCK_GEMM_PAIRS[0], _BLOCK_GEMM_PAIRS[2])
+            for kind in ("split", "fused", "tree")
+            for m in (RoundMode.RD, RoundMode.SR)
+        ]
+    )
 )
-@pytest.mark.parametrize("kind", ["split", "fused", "unquantized", "kahan", "tree"])
-@pytest.mark.parametrize(
-    "pair",
-    [("mxfp8", "mxfp8"), ("mxfp4", "mxfp6"), ("nvfp4_16x16", "nvfp4"), ("sfp4_elem", "sfp_scale")],
-)
+
+
+@pytest.mark.parametrize("pair, kind, rounding_mode", _BLOCK_GEMM_GRID, ids=str)
 def test_block_gemm(pair, kind, rounding_mode):
     """custom_matmul_block on operands packed on the GPU: the CPU's words, in
     both orientations of each operand, batched, under every mac and
@@ -1105,7 +1271,11 @@ _SUBNORMAL_CASES = {
 }
 
 
-@pytest.mark.parametrize("rounding_mode", MODES, ids=lambda m: m.name)
+@pytest.mark.parametrize(
+    "rounding_mode",
+    [RoundMode.RNE, RoundMode.RD, RoundMode.RU, RoundMode.SR, RoundMode.SR_B, RoundMode.SR_C],
+    ids=lambda m: m.name,
+)
 @pytest.mark.parametrize("case", list(_SUBNORMAL_CASES))
 def test_subnormal_inputs_round_exactly(case, rounding_mode):
     """A binary32 subnormal *input* rounds as on the CPU, in every mode: the
@@ -1187,8 +1357,7 @@ RO = RoundMode.RO
 
 
 @requires_odd
-@pytest.mark.parametrize("rounding_mode", MODES, ids=lambda m: m.name)
-@pytest.mark.parametrize("op", list(GEMMS))
+@pytest.mark.parametrize("op, rounding_mode", _GEMM_MODE_GRID, ids=str)
 def test_odd_gemm_every_mode(op, rounding_mode):
     """N's four GEMMs and X's four palettes."""
     a, b, prec = _operands(37, 70, 29)
@@ -1310,12 +1479,30 @@ def test_odd_cross_family_gemm_every_mode(op, rounding_mode):
     _assert_same_words(ref, got)
 
 
-@requires_odd_accumulated
-@pytest.mark.parametrize(
-    "rounding_mode", [RoundMode.RNE, RoundMode.RU, RoundMode.RO, RoundMode.SR], ids=lambda m: m.name
+_ODD_ACC_GRID = list(
+    dict.fromkeys(
+        [
+            (op, acc, m)
+            for op in ACC_GEMMS
+            for acc in ACCUMULATIONS
+            if not (ACCUMULATIONS[acc]["accumulate_algorithm"] is TREE and "fma" in op)
+            for m in (RoundMode.RU, RoundMode.SR)
+        ]
+        + [
+            (op, acc, m)
+            for op, acc in (
+                ("binaryK", "kahan"),
+                ("superfp_fma", "block32"),
+                ("binaryK_superfp", "tree64"),
+            )
+            for m in (RoundMode.RNE, RoundMode.RU, RoundMode.RO, RoundMode.SR)
+        ]
+    )
 )
-@pytest.mark.parametrize("acc", list(ACCUMULATIONS))
-@pytest.mark.parametrize("op", list(ACC_GEMMS))
+
+
+@requires_odd_accumulated
+@pytest.mark.parametrize("op, acc, rounding_mode", _ODD_ACC_GRID, ids=str)
 def test_odd_accumulated_gemm(op, acc, rounding_mode):
     """Y's six ops under KAHAN, BLOCK and TREE, the outer format's folds
     included."""
@@ -1360,9 +1547,20 @@ def _odd_conv_check(op, geometry, rounding_mode, **kw):
         assert torch.equal(got.view(torch.int32), ref.view(torch.int32))
 
 
+_ODD_CONV_GEO_GRID = list(
+    dict.fromkeys(
+        [(op, "2d") for op in CONV_MACS]
+        + [
+            (op, geo)
+            for op in ("binaryK", "superfp_fma", "binaryK_mixed")
+            for geo in CONV_GEOMETRIES
+        ]
+    )
+)
+
+
 @requires_odd
-@pytest.mark.parametrize("geometry", list(CONV_GEOMETRIES))
-@pytest.mark.parametrize("op", list(CONV_MACS))
+@pytest.mark.parametrize("op, geometry", _ODD_CONV_GEO_GRID, ids=str)
 def test_odd_conv_passes(op, geometry):
     """X's ten odd conv ops, every pass, over every geometry, under RU."""
     _odd_conv_check(op, geometry, RoundMode.RU)
@@ -1483,10 +1681,25 @@ def _pointwise_operands() -> tuple[torch.Tensor, torch.Tensor]:
     return a, b
 
 
+_PW_GRID = list(
+    dict.fromkeys(
+        [
+            (fmt, cr, m)
+            for fmt in _POINTWISE_FORMATS
+            for cr in (RoundMode.RNE, RoundMode.RO)
+            for m in (RoundMode.RNE, RoundMode.RD, RoundMode.SR)
+        ]
+        + [
+            (fmt, RoundMode.RO, m)
+            for fmt in ("binaryK-12-5-bias127", "superfp-3-4-1-bias22")
+            for m in MODES
+        ]
+    )
+)
+
+
 @requires_odd
-@pytest.mark.parametrize("rounding_mode", MODES, ids=lambda m: m.name)
-@pytest.mark.parametrize("carrier_rounding", [RoundMode.RNE, RoundMode.RO], ids=lambda m: m.name)
-@pytest.mark.parametrize("fmt", list(_POINTWISE_FORMATS))
+@pytest.mark.parametrize("fmt, carrier_rounding, rounding_mode", _PW_GRID, ids=str)
 def test_pointwise_ops_on_subnormals(fmt, carrier_rounding, rounding_mode):
     """Every op of the fused pointwise ops (common/pointwise.h's codes: a + b,
     a - b, a * b, a / b, sqrt(a), y - a, y / a), its step to nearest and
@@ -1544,9 +1757,20 @@ _POINTWISE_TABLES = {
 }
 
 
-@pytest.mark.parametrize("rounding_mode", MODES, ids=lambda m: m.name)
-@pytest.mark.parametrize("table", list(_POINTWISE_TABLES))
-@pytest.mark.parametrize("fmt", list(_POINTWISE_FORMATS))
+_PWL_GRID = list(
+    dict.fromkeys(
+        [
+            (fmt, tbl, m)
+            for fmt in _POINTWISE_FORMATS
+            for tbl in _POINTWISE_TABLES
+            for m in (RoundMode.RNE, RoundMode.SR)
+        ]
+        + [(fmt, "rsqrt", m) for fmt in ("binaryK-12-5-bias127", "fixedpoint-8-125") for m in MODES]
+    )
+)
+
+
+@pytest.mark.parametrize("fmt, table, rounding_mode", _PWL_GRID, ids=str)
 def test_pwl_ops_on_subnormals(fmt, table, rounding_mode):
     """The fused table ops on subnormal-heavy inputs: the range and relu
     tests compare on the words on Metal (common/pointwise.h's metal_less),

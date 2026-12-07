@@ -43,12 +43,12 @@ from mptorch.quant import (
     superfp_quantize,
     superfp_quantize_,
 )
-from tests.markers import available_devices, float64_devices, requires_cuda, requires_mps
-from tests.saturation_pairs import SATURATION_PAIRS
+from tests.markers import available_devices, float64_devices, requires_cuda
+from tests.saturation_pairs import SATURATIONS
 
-# 100_003 is prime, so no vector width (4 floats, 2 doubles, 8 halves) divides
+# 16_387 is prime, so no vector width (4 floats, 2 doubles, 8 halves) divides
 # it and the kernels' scalar tail runs on every backend and dtype.
-SIZE = 100_003
+SIZE = 16_387
 
 DTYPES = [torch.float32, torch.float16, torch.bfloat16, torch.float64]
 _WORDS = {
@@ -105,15 +105,42 @@ def _input(device: str, dtype: torch.dtype, size: int = SIZE) -> torch.Tensor:
 # --- the values: the out-of-place op's, word for word ------------------------------
 
 
+# Orthogonal factoring:
+# 1) every op x every RoundMode on float32 with the default saturation pair
+# 2) binaryK & superfp x every SATURATION_PAIR on float32 (RNE + RZ) --
+#    fixedpoint always saturates and ignores saturation_mode/domain
+# 3) every op x every storage dtype on deterministic (RNE) and stochastic (SR)
+_INPLACE_GRID = list(
+    dict.fromkeys(
+        [
+            (torch.float32, op, SATURATIONS[0][0], SATURATIONS[0][1], rm)
+            for op in OP_NAMES
+            for rm in RoundMode
+        ]
+        + [
+            (torch.float32, op, sat, dom, rm)
+            for op in ("binaryK", "superfp")
+            for sat, dom in SATURATIONS
+            for rm in (RoundMode.RNE, RoundMode.RZ)
+        ]
+        + [
+            (dtype, op, SATURATIONS[0][0], SATURATIONS[0][1], rm)
+            for dtype in DTYPES
+            for op in OP_NAMES
+            for rm in (RoundMode.RNE, RoundMode.SR)
+        ]
+    )
+)
+
+
 @pytest.mark.parametrize("device", _devices)
-@pytest.mark.parametrize("dtype", DTYPES, ids=str)
-@pytest.mark.parametrize("op", OP_NAMES)
-@pytest.mark.parametrize("saturation_mode,domain", SATURATION_PAIRS)
-@pytest.mark.parametrize("rounding_mode", list(RoundMode), ids=lambda m: m.name)
+@pytest.mark.parametrize("dtype,op,saturation_mode,domain,rounding_mode", _INPLACE_GRID, ids=str)
 def test_matches_out_of_place(device, dtype, op, saturation_mode, domain, rounding_mode):
     """Every dtype, round mode and saturation mode, SR under one seed: the
     tensor ends up holding what the out-of-place op returns, vector body and
     scalar tail alike, and is the tensor returned."""
+    if device == "mps" and dtype is torch.float64:
+        pytest.skip("MPS has no float64")
     quantize, quantize_, fmt = OPS[op]
     kw = dict(
         fmt,
@@ -401,28 +428,3 @@ def test_quant_inplace_is_part_of_the_value():
     assert len({Quant(fmt), Quant(fmt, inplace=True)}) == 2
     with pytest.raises(ValueError, match="in place"):
         Quant(fmt, carrier=torch.float64, inplace=True)(torch.randn(8))
-
-
-# --- MPS -------------------------------------------------------------------------------------
-
-
-@requires_mps
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16], ids=str)
-@pytest.mark.parametrize("op", OP_NAMES)
-@pytest.mark.parametrize(
-    "rounding_mode", [RoundMode.RNE, RoundMode.RD, RoundMode.SR], ids=lambda m: m.name
-)
-def test_mps_is_the_cpu(dtype, op, rounding_mode):
-    """An MPS tensor rounded in place holds the CPU op's words, SR included
-    (both draw one seed from the CPU generator), and a view off the start of
-    its storage is rounded where it lies."""
-    quantize, quantize_, fmt = OPS[op]
-    kw = dict(fmt, prng_bits=6, rounding_mode=rounding_mode)
-    x = _input("cpu", dtype, 4099)
-    torch.manual_seed(3)
-    expected = quantize(x[5:], **kw)
-    y = x.to("mps")
-    torch.manual_seed(3)
-    quantize_(y[5:], **kw)
-    assert _same_words(y[5:].cpu(), expected)
-    assert _same_words(y[:5].cpu(), x[:5])

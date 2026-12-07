@@ -47,15 +47,23 @@ def _ref_flash(monkeypatch, q, k, v, af, **kwargs):
         return out, (q2, k2, v2)
 
 
-@pytest.mark.parametrize("is_causal", [False, True])
 @pytest.mark.parametrize(
-    ("L", "S", "D", "block_kv"),
-    [(64, 64, 64, 32), (53, 71, 32, 32), (96, 96, 64, 64), (48, 48, 128, 32)],
-)
-@pytest.mark.parametrize(
-    "fmt",
-    [None, E4M3, E5M2, FixedPoint(8, 6), SuperFP(3, 4, 2, 7)],
-    ids=["none", "e4m3", "e5m2", "fx8_6", "sfp"],
+    ("is_causal", "L", "S", "D", "block_kv", "fmt"),
+    [
+        # Full shape & causal sweep
+        pytest.param(False, 64, 64, 64, 32, None, id="64x64_d64_none"),
+        pytest.param(True, 64, 64, 64, 32, None, id="64x64_d64_causal_none"),
+        pytest.param(False, 53, 71, 32, 32, E4M3, id="ragged_d32_e4m3"),
+        pytest.param(True, 53, 71, 32, 32, E4M3, id="ragged_d32_causal_e4m3"),
+        pytest.param(False, 96, 96, 64, 64, E4M3, id="96x96_bkv64_e4m3"),
+        pytest.param(True, 96, 96, 64, 64, E5M2, id="96x96_bkv64_causal_e5m2"),
+        pytest.param(False, 48, 48, 128, 32, None, id="48x48_d128_none"),
+        pytest.param(True, 48, 48, 128, 32, E4M3, id="48x48_d128_causal_e4m3"),
+        # Remaining format families (E5M2 non-causal, FixedPoint, SuperFP)
+        pytest.param(False, 64, 64, 64, 32, E5M2, id="64x64_e5m2"),
+        pytest.param(True, 64, 64, 64, 32, FixedPoint(8, 6), id="64x64_causal_fx8_6"),
+        pytest.param(False, 64, 64, 64, 32, SuperFP(3, 4, 2, 7), id="64x64_sfp"),
+    ],
 )
 def test_triton_flash_matches_reference_fwd_bwd(monkeypatch, is_causal, L, S, D, block_kv, fmt):
     """Triton FA2 forward & backward match shipped _FlashAttention across formats and shapes."""

@@ -1673,3 +1673,27 @@ def test_qmatmul_with_superfp_block_formats():
     assert torch.equal(y, want)
     y.sum().backward()
     assert a.grad is not None and b.grad is not None
+
+
+@pytest.mark.parametrize("device", available_devices)
+def test_superfp_gemm_formats_fma_end_to_end(device):
+    """``superfp_gemm_formats_fma`` wires ``FusedMac(SuperFP(...))`` into all
+    three passes of ``QLinear``."""
+    from mptorch.quant import QLinear, superfp_gemm_formats_fma
+
+    formats = superfp_gemm_formats_fma(
+        3, 4, 8, 7, rounding_mode=RoundMode.RU, saturation_mode=SaturationMode.SAT_FINITE
+    )
+    mac = FusedMac(SuperFP(3, 4, 8, 7, saturation=SaturationMode.SAT_FINITE), rounding=RoundMode.RU)
+    torch.manual_seed(0)
+    layer = QLinear(16, 8, formats=formats).to(device)
+    x = torch.randn(5, 16, device=device, requires_grad=True)
+    y = layer(x)
+    g = torch.randn_like(y)
+    y.backward(g)
+    w, bias = layer.weight.detach(), layer.bias.detach()
+    assert torch.equal(y.detach(), qmm(x.detach(), w.T, mac) + bias)
+    assert x.grad is not None and layer.weight.grad is not None and layer.bias.grad is not None
+    assert torch.equal(x.grad, qmm(g, w, mac))
+    assert torch.equal(layer.weight.grad, qmm(g.T.contiguous(), x.detach(), mac))
+    assert torch.equal(layer.bias.grad, g.sum(0))

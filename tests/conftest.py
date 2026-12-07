@@ -9,6 +9,9 @@ import torch
 # default now, which is also eager's: eager runs the two as separate kernels.
 # Triton reads it when it compiles a kernel, after this module is imported.
 os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "0")
+# Collapse Triton autotune grids to one config during unit tests so small test
+# shapes do not compile and benchmark every tile schedule from scratch.
+os.environ.setdefault("MPTORCH_TRITON_FAST_AUTOTUNE", "1")
 
 
 @pytest.fixture(scope="function", autouse=True)

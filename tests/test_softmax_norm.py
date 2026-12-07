@@ -507,25 +507,40 @@ def test_labels_and_uniform():
 
 @pytest.mark.parametrize("device", available_devices)
 @pytest.mark.parametrize("backward", [False, True])
-@pytest.mark.parametrize("name", OPS)
-def test_compiles_in_one_graph(device, backward, name):
-    if device == "cuda" and name == "batch_norm" and not backward:
-        pytest.skip("torch's own CUDA batch norm gradient differs once compiled (decomposed)")
-    inputs, _, ours = _case(name, device)
-    inputs = tuple(t.requires_grad_() for t in inputs)
-    f = _formats(name, backward=backward)
+def test_compiles_in_one_graph(device, backward):
+    """Every softmax/norm op compiles in one graph with eager-identical outputs and gradients."""
+    ops = [name for name in OPS if not (device == "cuda" and name == "batch_norm" and not backward)]
+    cases = [_case(name, device) for name in ops]
+    fmts = [_formats(name, backward=backward) for name in ops]
+    flat_inputs: list[torch.Tensor] = []
+    slices: list[tuple[int, int]] = []
+    for inputs, _, _ in cases:
+        start = len(flat_inputs)
+        flat_inputs.extend(t.requires_grad_() for t in inputs)
+        slices.append((start, len(flat_inputs)))
 
     def fn(*ts):
-        return ours(f, *ts)
+        outs = []
+        for (_, _, ours), f, (s, e) in zip(cases, fmts, slices, strict=True):
+            outs.append(ours(f, *ts[s:e]))
+        return tuple(outs)
 
-    want = fn(*inputs)
-    gw = _grads(want, inputs)
+    want_outs = fn(*flat_inputs)
+    grad_outs = tuple(
+        torch.randn(
+            o.shape, generator=torch.Generator().manual_seed(i + 1), dtype=torch.float64
+        ).to(o)
+        for i, o in enumerate(want_outs)
+    )
+    gw = torch.autograd.grad(want_outs, flat_inputs, grad_outs, allow_unused=True)
     torch._dynamo.reset()
     counter = CompileCounterWithBackend("aot_eager")
-    got = torch.compile(fn, backend=counter, fullgraph=True)(*inputs)
+    got_outs = torch.compile(fn, backend=counter, fullgraph=True)(*flat_inputs)
     assert counter.frame_count == 1
-    assert _same(got, want)
-    for g, w in zip(_grads(got, inputs), gw, strict=True):
+    for got, want in zip(got_outs, want_outs, strict=True):
+        assert _same(got, want)
+    gg = torch.autograd.grad(got_outs, flat_inputs, grad_outs, allow_unused=True)
+    for g, w in zip(gg, gw, strict=True):
         assert _same(g, w)
 
 

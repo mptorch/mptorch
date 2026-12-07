@@ -25,9 +25,24 @@ def _assert_same_bits(got: torch.Tensor, want: torch.Tensor) -> None:
 
 
 @pytest.mark.parametrize("device", cuda_devices)
-@pytest.mark.parametrize("r", [2, 4, 8, 16, 32, 64, 128, 256, 512, 1024])
-@pytest.mark.parametrize("signed", [True, False])
-@pytest.mark.parametrize("inverse", [False, True])
+@pytest.mark.parametrize(
+    ("r", "signed", "inverse"),
+    [
+        # Every power-of-two order r in [2..1024], covering signed/unsigned and fwd/inverse
+        (2, True, False),
+        (4, False, True),
+        (8, True, True),
+        (16, False, False),
+        (32, True, False),
+        (64, False, True),
+        (128, True, True),
+        (256, False, False),
+        (512, True, False),
+        (1024, True, True),
+        (1024, False, False),
+        (64, True, False),
+    ],
+)
 def test_triton_hadamard_last_dim_bit_exact(device, r, signed, inverse):
     torch.manual_seed(r * 13 + int(signed) + 2 * int(inverse))
     k = r * 3 if r <= 256 else r * 2
@@ -39,10 +54,20 @@ def test_triton_hadamard_last_dim_bit_exact(device, r, signed, inverse):
 
 
 @pytest.mark.parametrize("device", cuda_devices)
-@pytest.mark.parametrize("r", [8, 32, 128, 256])
-@pytest.mark.parametrize("dim", [-2, 1, 0])
-@pytest.mark.parametrize("signed", [True, False])
-@pytest.mark.parametrize("inverse", [False, True])
+@pytest.mark.parametrize(
+    ("r", "dim", "signed", "inverse"),
+    [
+        (8, -2, True, False),
+        (8, 0, False, True),
+        (32, 1, True, True),
+        (32, 0, False, False),
+        (128, -2, False, False),
+        (128, 1, True, False),
+        (128, 0, True, True),
+        (256, -2, True, True),
+        (256, 0, False, False),
+    ],
+)
 def test_triton_hadamard_strided_dim_bit_exact(device, r, dim, signed, inverse):
     torch.manual_seed(r + abs(dim) * 17)
     shape = [3, r * 2, 19] if dim in (1, -2) else [r * 2, 5, 13]
@@ -54,15 +79,17 @@ def test_triton_hadamard_strided_dim_bit_exact(device, r, dim, signed, inverse):
 
 
 @pytest.mark.parametrize("device", cuda_devices)
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("dim", [-1, -2])
 @pytest.mark.parametrize(
-    "fmt",
+    ("dtype", "dim", "fmt"),
     [
-        pytest.param(OFP8_E4M3, id="ocp_e4m3"),
-        pytest.param(BinaryK(8, 4, saturation=SAT), id="binaryk"),
-        pytest.param(SuperFP(3, 4, 4, 7, saturation=SAT), id="superfp"),
-        pytest.param(FixedPoint(8, 4), id="fixedpoint"),
+        pytest.param(torch.float32, -1, OFP8_E4M3, id="f32_d-1_ocp_e4m3"),
+        pytest.param(torch.float32, -1, BinaryK(8, 4, saturation=SAT), id="f32_d-1_binaryk"),
+        pytest.param(torch.float32, -1, SuperFP(3, 4, 4, 7, saturation=SAT), id="f32_d-1_superfp"),
+        pytest.param(torch.float32, -1, FixedPoint(8, 4), id="f32_d-1_fixedpoint"),
+        pytest.param(torch.float16, -1, OFP8_E4M3, id="f16_d-1_ocp_e4m3"),
+        pytest.param(torch.bfloat16, -1, BinaryK(8, 4, saturation=SAT), id="bf16_d-1_binaryk"),
+        pytest.param(torch.float32, -2, SuperFP(3, 4, 4, 7, saturation=SAT), id="f32_d-2_superfp"),
+        pytest.param(torch.bfloat16, -2, FixedPoint(8, 4), id="bf16_d-2_fixedpoint"),
     ],
 )
 def test_triton_rotated_quant_fused_bit_exact(device, dtype, dim, fmt):

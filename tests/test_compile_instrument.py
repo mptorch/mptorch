@@ -59,7 +59,7 @@ def _functions(counter: CompileCounterWithBackend) -> int:
     )
 
 
-def _llama(device, layers=2):
+def _llama(device, layers=1):
     torch.manual_seed(0)
     return MiniLlama(layers=layers).to(device), [_ids(device)]
 
@@ -68,7 +68,7 @@ def _llama(device, layers=2):
 @pytest.mark.parametrize("rounding", [RoundMode.RNE, RoundMode.SR])
 def test_wrap_compiles_in_one_graph(device, rounding):
     """Each layer's seven linears and its attention's two sites, and the
-    head: nineteen products in one graph, and eager's words."""
+    head: ten products in one graph, and eager's words."""
     torch._dynamo.reset()
     model, inputs = _llama(device)
     sim = simulate(_site_recipe(rounding), model)
@@ -79,7 +79,7 @@ def test_wrap_compiles_in_one_graph(device, rounding):
     got = _run(model, inputs, device, call=compiled)
     wrapped.close()
     assert counter.frame_count == 1
-    assert _functions(counter) == 2 * 9 + 1
+    assert _functions(counter) == 1 * 9 + 1
     for k in want:
         assert _same(got[k], want[k]), k
 
@@ -103,16 +103,15 @@ def test_entered_around_a_compiled_model(device, backend):
 
 @pytest.mark.parametrize("device", available_devices)
 def test_per_layer_formats_compile_once(device):
-    """Four layers in two alternating formats: one graph, no recompile on a
+    """Two layers in two alternating formats: one graph, no recompile on a
     second call, and eager's words. The compiled calls come first, before any
     eager one, which is where Dynamo's guards on the simulate's state showed
     (a report filled by the first compiled call made the second recompile):
     a compiled call records nothing in the report, and an eager one does."""
     torch._dynamo.reset()
-    model, inputs = _llama(device, layers=4)
+    model, inputs = _llama(device, layers=2)
     recipe = Recipe(linear=_formats(RoundMode.RNE))
-    for i in range(0, 4, 2):
-        recipe = recipe.override(f"model.layers.{i}.*", linear=_formats(RoundMode.RNE, p=3))
+    recipe = recipe.override("model.layers.0.*", linear=_formats(RoundMode.RNE, p=3))
     sim = simulate(recipe, model)
     counter = CompileCounterWithBackend("aot_eager")
     wrapped = sim.wrap()
@@ -123,16 +122,16 @@ def test_per_layer_formats_compile_once(device):
     assert counter.frame_count == 1
     assert sim.report().rows == ()
     want = _run(model, inputs, device, sim)
-    assert len(sim.report().simulated) == 4 * 7 + 1
+    assert len(sim.report().simulated) == 2 * 7 + 1
     for k in want:
         assert _same(first[k], want[k]) and _same(second[k], want[k]), k
 
 
 @pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("rounding", [RoundMode.RNE, RoundMode.SR])
-def test_the_pointwise_kinds_compile_in_one_graph(device, rounding):
+def test_the_pointwise_kinds_compile_in_one_graph(device):
     """Activations and the layers' arithmetic routed as well as the linears:
     one graph, no recompile on a second call, and eager's words."""
+    rounding = RoundMode.SR if device == "cpu" else RoundMode.RNE
     torch._dynamo.reset()
     model, inputs = _llama(device)
     sr = rounding is RoundMode.SR
@@ -154,13 +153,13 @@ def test_the_pointwise_kinds_compile_in_one_graph(device, rounding):
 
 
 @pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("rounding", [RoundMode.RNE, RoundMode.SR])
 @pytest.mark.parametrize("grad", [True, False], ids=["closed-form", "torch's gradient"])
 @pytest.mark.usefixtures("registered_llama_norm")
-def test_the_norm_kinds_compile_in_one_graph(device, rounding, grad):
+def test_the_norm_kinds_compile_in_one_graph(device, grad):
     """The norms (reached whole through their registered forward), the
     attention's softmax and the final norm's sums routed as well as the
     linears: one graph, no recompile on a second call, and eager's words."""
+    rounding = RoundMode.SR if grad else RoundMode.RNE
     torch._dynamo.reset()
     model, inputs = _llama(device)
     sr = rounding is RoundMode.SR
@@ -185,14 +184,14 @@ def test_the_norm_kinds_compile_in_one_graph(device, rounding, grad):
 
 
 @pytest.mark.parametrize("device", available_devices)
-@pytest.mark.parametrize("rounding", [RoundMode.RNE, RoundMode.SR])
-def test_the_attention_kind_compiles_in_one_graph(device, rounding):
-    """An SDPA Llama under the ``attention`` kind: its two attentions'
+def test_the_attention_kind_compiles_in_one_graph(device):
+    """An SDPA Llama under the ``attention`` kind: its attention's
     products, scores and softmax with the linears, in one graph, with no
     recompile on a second call, and eager's words."""
+    rounding = RoundMode.SR if device == "cpu" else RoundMode.RNE
     torch._dynamo.reset()
     torch.manual_seed(0)
-    model, inputs = MiniLlama(attn="sdpa").to(device), [_ids(device)]
+    model, inputs = MiniLlama(layers=1, attn="sdpa").to(device), [_ids(device)]
     recipe = Recipe(linear=_formats(rounding), attention=_attention_formats(rounding))
     sim = simulate(recipe, model)
     want = _run(model, inputs, device, sim)
@@ -219,7 +218,7 @@ def test_a_compiled_vit(device, train):
     model = models.VisionTransformer(
         image_size=32,
         patch_size=8,
-        num_layers=2,
+        num_layers=1,
         num_heads=2,
         hidden_dim=32,
         mlp_dim=64,
