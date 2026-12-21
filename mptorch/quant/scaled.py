@@ -44,6 +44,19 @@ def _maxabs(t: torch.Tensor) -> torch.Tensor:
     return torch.maximum(-lo, hi)
 
 
+def _maxabs_2d(t: torch.Tensor) -> torch.Tensor:
+    """``max |t|`` over the last two dimensions, kept as size-1 dimensions,
+    without an ``|t|``-sized temporary."""
+    lo, hi = torch.aminmax(t, dim=-1, keepdim=True)
+    lo = lo.amin(dim=-2, keepdim=True)
+    hi = hi.amax(dim=-2, keepdim=True)
+    return torch.maximum(-lo, hi)
+
+
+def _is_int(v: object) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
 @dataclass(frozen=True)
 class ScaledQuant:
     """Round a tensor to a format after scaling its largest magnitude onto ``target``.
@@ -105,13 +118,19 @@ class ScaledQuant:
         margin: Scale to ``target / 2**margin`` to reserve ``margin`` binades
             of headroom. Defaults to ``0``.
         granularity: Scope of each scale factor: ``"tensor"`` (whole tensor),
-            ``"row"`` (each slice along ``axis``), or ``"block"`` (blocks of
-            ``block_size`` elements along ``axis``; the final block may be
-            shorter). Defaults to ``"tensor"``.
-        axis: Dimension reduced by ``"row"`` or partitioned by ``"block"``.
-            Defaults to ``-1``.
-        block_size: Block length required when ``granularity="block"`` and
-            disallowed otherwise. Defaults to ``None``.
+            ``"row"`` (each slice along ``axis``), or ``"block"`` (1D blocks of
+            ``block_size`` elements along ``axis``, or 2D tiles of
+            ``block_size=(rows, cols)`` along ``axis=(a0, a1)``; trailing
+            blocks/tiles may be shorter). Defaults to ``"tensor"``.
+        axis: Dimension (``int``) reduced by ``"row"`` or partitioned by 1D
+            ``"block"``, or a pair of distinct dimensions (``tuple[int, int]``)
+            partitioned by 2D ``"block"``. Defaults to ``-1`` for ``"tensor"``,
+            ``"row"``, and 1D ``"block"``, and ``(-2, -1)`` for 2D ``"block"``.
+        block_size: Block length (positive ``int``) or 2D tile shape
+            (``tuple[int, int]`` of positive ints, e.g. ``(128, 128)`` for
+            DeepSeek-V3-style FP32-scaled weight tiles) required when
+            ``granularity="block"`` and disallowed otherwise. Defaults to
+            ``None``.
         pow2: Round each scale down to a power of two so scaling and unscaling
             are exact (barring overflow or underflow), leaving only the format
             cast's rounding. Defaults to ``False``.
@@ -150,8 +169,8 @@ class ScaledQuant:
     target: float | None = None
     margin: int = 0
     granularity: str = "tensor"
-    axis: int = -1
-    block_size: int | None = None
+    axis: int | tuple[int, int] | None = None
+    block_size: int | tuple[int, int] | None = None
     pow2: bool = False
     carrier: torch.dtype | None = None
     eps: float = 1e-30
@@ -192,14 +211,54 @@ class ScaledQuant:
             )
         if self.granularity == "block":
             bs = self.block_size
-            if not isinstance(bs, int) or isinstance(bs, bool) or bs < 1:
+            if _is_int(bs):
+                assert isinstance(bs, int)
+                if bs < 1:
+                    raise ValueError(
+                        f"granularity='block' needs a block_size of at least 1, got {bs!r}"
+                    )
+                if self.axis is None:
+                    object.__setattr__(self, "axis", -1)
+                elif not _is_int(self.axis):
+                    raise ValueError(
+                        f"1D block_size={bs} expects an integer axis, got {self.axis!r}"
+                    )
+            elif isinstance(bs, tuple):
+                if len(bs) != 2 or not all(_is_int(b) and b >= 1 for b in bs):
+                    raise ValueError(
+                        f"2D block_size must be a 2-tuple of positive integers, got {bs!r}"
+                    )
+                if self.axis is None:
+                    object.__setattr__(self, "axis", (-2, -1))
+                elif not (
+                    isinstance(self.axis, tuple)
+                    and len(self.axis) == 2
+                    and all(_is_int(a) for a in self.axis)
+                ):
+                    raise ValueError(
+                        f"2D block_size={bs} expects a 2-tuple of integer axes, got {self.axis!r}"
+                    )
+                elif self.axis[0] == self.axis[1]:
+                    raise ValueError(
+                        f"2D axis must name two distinct dimensions, got {self.axis!r}"
+                    )
+            else:
                 raise ValueError(
-                    f"granularity='block' needs a block_size of at least 1, got {bs!r}"
+                    "granularity='block' needs a block_size of at least 1 or a 2-tuple of "
+                    f"positive integers, got {bs!r}"
                 )
-        elif self.block_size is not None:
-            raise ValueError(
-                f"block_size belongs to granularity='block', and this one is {self.granularity!r}"
-            )
+        else:
+            if self.block_size is not None:
+                raise ValueError(
+                    f"block_size belongs to granularity='block', and this one is "
+                    f"{self.granularity!r}"
+                )
+            if self.axis is None:
+                object.__setattr__(self, "axis", -1)
+            elif not _is_int(self.axis):
+                raise ValueError(
+                    f"granularity={self.granularity!r} expects an integer axis, got {self.axis!r}"
+                )
         _checked_carrier(self.carrier)
         if (
             isinstance(fmt, BinaryK | SuperFP | OCPFloat)
@@ -261,16 +320,51 @@ class ScaledQuant:
 
     def _views(self, t: torch.Tensor) -> list[torch.Tensor]:
         """Views of ``t`` that together cover it once, one per scale or
-        tensor of scales: ``t`` itself, ``t`` with the scaled axis last, or
-        its full blocks and its shorter last block. The input, the carrier
-        tensor and the result take the same views, so they line up."""
+        tensor of scales: ``t`` itself, ``t`` with the scaled axis last, its
+        full 1D blocks and shorter last block, or (for 2D blocks) up to four
+        quadrant views of shape ``(*batch, nr, nc, bh, bw)``. The input, the
+        carrier tensor and the result take the same views, so they line up."""
         if self.granularity == "tensor":
             return [t]
+        bs = self.block_size
+        if isinstance(bs, tuple):
+            bh, bw = bs
+            assert isinstance(self.axis, tuple)
+            a0, a1 = self.axis
+            ndim = t.dim()
+            if ndim < 2:
+                raise ValueError(
+                    f"2D block_size={bs} requires a tensor of rank >= 2, got shape {tuple(t.shape)}"
+                )
+            if not (-ndim <= a0 < ndim and -ndim <= a1 < ndim):
+                raise IndexError(f"2D axis={self.axis} out of range for shape {tuple(t.shape)}")
+            if a0 % ndim == a1 % ndim:
+                raise ValueError(
+                    f"2D axis={self.axis} refers to the same dimension ({a0 % ndim}) "
+                    f"for shape {tuple(t.shape)}"
+                )
+            moved = t.movedim((a0, a1), (-2, -1))
+            h, w = moved.shape[-2], moved.shape[-1]
+            full_h, full_w = h // bh * bh, w // bw * bw
+            row_parts: list[torch.Tensor] = []
+            if full_h:
+                row_parts.append(moved.narrow(-2, 0, full_h).unflatten(-2, (full_h // bh, bh)))
+            if full_h < h:
+                row_parts.append(moved.narrow(-2, full_h, h - full_h).unsqueeze(-3))
+            views: list[torch.Tensor] = []
+            for rp in row_parts:
+                if full_w:
+                    views.append(
+                        rp.narrow(-1, 0, full_w).unflatten(-1, (full_w // bw, bw)).movedim(-3, -2)
+                    )
+                if full_w < w:
+                    views.append(rp.narrow(-1, full_w, w - full_w).unsqueeze(-2).movedim(-3, -2))
+            return views
+        assert isinstance(self.axis, int)
         moved = t.movedim(self.axis, -1)
         if self.granularity == "row":
             return [moved]
-        bs = self.block_size
-        assert bs is not None  # checked by __post_init__
+        assert isinstance(bs, int)  # checked by __post_init__
         length = moved.shape[-1]
         full = length // bs * bs
         views = []
@@ -288,6 +382,8 @@ class ScaledQuant:
         dtype)."""
         if self.granularity == "tensor":
             return _amax(view).reshape((1,) * view.dim())
+        if isinstance(self.block_size, tuple):
+            return _maxabs_2d(view)
         return _maxabs(view)
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
@@ -298,11 +394,14 @@ class ScaledQuant:
 
     def _fusable(self, x: torch.Tensor) -> bool:
         """Whether the fused op takes this call: a CPU, CUDA or MPS tensor,
-        with one scale or the scaled axis last."""
+        with one scale or the 1D scaled axis last."""
         if x.device.type not in _FUSED_DEVICES:
             return False
         if self.granularity == "tensor":
             return True
+        if isinstance(self.block_size, tuple):
+            return False
+        assert isinstance(self.axis, int)
         return x.dim() > 0 and self.axis % x.dim() == x.dim() - 1
 
     def _fused_call(self, x: torch.Tensor, wide: bool, widen: bool) -> torch.Tensor:
@@ -345,7 +444,7 @@ class ScaledQuant:
                 scale = self._scale(_maxabs(rows), carrier)
             else:
                 block_size = self.block_size
-                assert block_size is not None  # checked by __post_init__
+                assert isinstance(block_size, int)  # 2D blocks bypass _fused_call
                 if src.is_cuda and block_size <= 256:
                     assert self.target is not None
                     out = _FUSED_1PASS[spec.name](

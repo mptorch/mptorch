@@ -1159,7 +1159,10 @@ axis immediately preceding the packed axis, never across batch dimensions).
 Element storage layout is unchanged; only ``BlockPacked.scales`` shrinks to one
 entry per tile row. Examples include NVIDIA's NVFP4 weight format
 (``dataclasses.replace(NVFP4, block_rows=16)`` for 16×16 tiles) and
-DeepSeek-V3's 128×128 weight tiles.
+128×128 weight tiles with narrow quantized scales. (For DeepSeek-V3-style
+128×128 tiles with unquantized ``float32`` scales, use
+``ScaledQuant(OFP8_E4M3, granularity="block", block_size=(128, 128))``;
+see :doc:`quantizers`.)
 
 A **square** tile (``block_rows == block_size``) covers the exact same set of
 elements along either matrix axis, so quantizing a weight matrix along rows or

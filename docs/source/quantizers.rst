@@ -269,8 +269,13 @@ quantizer usable in any ``*_quant`` slot. Its main options are:
 - ``pow2``: if ``True``, rounds the scale down to a power of two so scaling and
   unscaling are exact and only the format cast rounds.
 - ``granularity``: ``"tensor"`` (one scale for the whole tensor), ``"row"``
-  (one scale per slice along ``axis``), or ``"block"`` (one scale per
-  ``block_size`` elements along ``axis``).
+  (one scale per slice along ``axis``), or ``"block"`` (one scale per 1D block
+  of ``block_size`` elements along ``axis``, or per 2D tile of
+  ``block_size=(rows, cols)`` along ``axis=(a0, a1)``, defaulting to
+  ``(-2, -1)``). For example, DeepSeek-V3's FP32-scaled FP8 scheme pairs
+  ``ScaledQuant(OFP8_E4M3, granularity="block", block_size=128)`` on
+  activations with ``ScaledQuant(OFP8_E4M3, granularity="block",
+  block_size=(128, 128))`` on weights.
 - ``prng_bits``: optional override for the format's ``prng_bits`` when using a
   stochastic rounding mode.
 
@@ -320,10 +325,11 @@ quantizer usable in any ``*_quant`` slot. Its main options are:
    (``binaryK_quant_scaled`` and its ``ocp`` / ``superfp`` / ``fixedpoint``
    siblings) whenever ``granularity="tensor"`` or ``axis`` is the last
    dimension—multiplying, rounding, dividing, and storing in one pass. On CUDA,
-   last-axis ``granularity="row"`` (including wide rows) and
+   last-axis ``granularity="row"`` (including wide rows) and 1D
    ``granularity="block"`` further fuse amax reduction and quantize into a
-   single **1-pass** kernel (``*_quant_scaled_1pass``). Other axes fall back to
-   separate PyTorch passes with bit-identical outputs (except on MPS, where
+   single **1-pass** kernel (``*_quant_scaled_1pass``). Other axes and 2D
+   ``block_size=(rows, cols)`` tiles fall back to separate PyTorch passes
+   (reusing ``_compute_scale``) with bit-identical outputs (except on MPS, where
    both fused kernels preserve ``binary32`` subnormals that PyTorch's separate
    MPS ops flush). On CPU, the fused scaled-quantize kernel also dispatches
    eligible ``BinaryK`` (all deterministic modes) and ``FixedPoint`` (``RNE``)

@@ -195,7 +195,9 @@ The output demonstrates three points:
 3. Wrapping either format in :class:`~mptorch.quant.ScaledQuant` (targeting
    OCP's 448 or 57344, matching Transformer Engine's current amax scaling)
    brings even tiny gradients cleanly into range—allowing E4M3 to hold them
-   without underflow.
+   without underflow. Finer granularities (``"row"``, 1D ``"block"``, or 2D
+   ``block_size=(128, 128)`` tiles as in DeepSeek-V3's FP8 recipe) work the
+   same way; see :doc:`quantizers`.
 
 5. Training the network
 -----------------------

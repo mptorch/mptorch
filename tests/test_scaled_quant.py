@@ -21,7 +21,7 @@ from typing import Any
 import pytest
 import torch
 
-from mptorch import E4M3, E5M2, BinaryK, FixedPoint, RoundMode, SaturationMode, SuperFP
+from mptorch import E4M3, E5M2, OFP8_E4M3, BinaryK, FixedPoint, RoundMode, SaturationMode, SuperFP
 from mptorch.number import MXFP8_E4M3
 from mptorch.quant import QLinear, Quant, ScaledQuant
 from mptorch.quant.ops._checks import _narrowed
@@ -715,3 +715,213 @@ def test_compute_scale_bit_identity(device, in_dtype, out_dtype, pow2, margin):
         assert got.dtype is out_dtype
         assert got.shape == t.shape
         assert torch.equal(got, want)
+
+
+# --- 2D block / tile scaling --------------------------------------------------------
+
+
+def _tile_reference_2d(
+    x: torch.Tensor,
+    sq: ScaledQuant,
+    bh: int,
+    bw: int,
+    axes: tuple[int, int],
+) -> torch.Tensor:
+    """Reference for 2D ``ScaledQuant``: apply ``granularity="tensor"`` to each
+    ``bh x bw`` tile (and shorter edge tiles) independently."""
+    tile_sq = ScaledQuant(
+        sq.fmt,
+        sq.rounding,
+        target=sq.target,
+        margin=sq.margin,
+        granularity="tensor",
+        pow2=sq.pow2,
+        carrier=sq.carrier,
+        eps=sq.eps,
+    )
+    moved = x.movedim(axes, (-2, -1))
+    out = torch.empty_like(moved)
+    h, w = moved.shape[-2], moved.shape[-1]
+    batch_shape = moved.shape[:-2]
+    moved_flat = moved.reshape(-1, h, w)
+    out_flat = out.reshape(-1, h, w)
+    for b in range(moved_flat.shape[0]):
+        for r0 in range(0, h, bh):
+            r1 = min(r0 + bh, h)
+            for c0 in range(0, w, bw):
+                c1 = min(c0 + bw, w)
+                out_flat[b, r0:r1, c0:c1] = tile_sq(moved_flat[b, r0:r1, c0:c1])
+    return out_flat.reshape(*batch_shape, h, w).movedim((-2, -1), axes)
+
+
+@pytest.mark.parametrize("device", available_devices)
+@pytest.mark.parametrize(
+    "shape,block_size,axis",
+    [
+        ((8, 12), (4, 4), None),  # exact multiples (1 quadrant)
+        ((8, 10), (4, 4), None),  # col tail (2 quadrants)
+        ((7, 11), (3, 5), None),  # row + col tails (4 quadrants)
+        ((3, 4), (8, 8), None),  # tile larger than tensor
+        ((7, 11), (3, 5), (1, 0)),  # transposed 2D axes
+        ((3, 7, 11), (3, 5), (0, 2)),  # non-adjacent axes on 3D
+        ((2, 7, 3, 11), (3, 5), (1, 3)),  # non-adjacent axes on 4D
+    ],
+    ids=str,
+)
+def test_2d_block_matches_per_tile_tensor_scaling(device, shape, block_size, axis):
+    x = _data(device, shape=shape)
+    sq = ScaledQuant(OFP8_E4M3, granularity="block", block_size=block_size, axis=axis)
+    axes = (-2, -1) if axis is None else axis
+    assert sq.axis == axes
+    got = sq(x)
+    want = _tile_reference_2d(x, sq, block_size[0], block_size[1], axes)
+    assert got.dtype is x.dtype and got.shape == x.shape
+    assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("device", available_devices)
+@pytest.mark.parametrize(
+    "fmt,rounding,pow2,margin,dtype",
+    [
+        (E4M3_SAT, RoundMode.RNE, False, 0, torch.float32),
+        (OFP8_E4M3, RoundMode.RU, True, 1, torch.float16),
+        (SuperFP(3, 4, 2, 7, saturation=SAT), RoundMode.RD, False, 0, torch.bfloat16),
+        (FixedPoint(8, 4), RoundMode.RNE, True, 0, torch.float32),
+    ],
+    ids=str,
+)
+def test_2d_block_families_options_and_dtypes(device, fmt, rounding, pow2, margin, dtype):
+    x = _data(device, dtype=dtype, shape=(7, 11))
+    sq = ScaledQuant(
+        fmt,
+        rounding,
+        granularity="block",
+        block_size=(3, 5),
+        pow2=pow2,
+        margin=margin,
+    )
+    got = sq(x)
+    want = _tile_reference_2d(x, sq, 3, 5, (-2, -1))
+    assert got.dtype is dtype
+    assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("device", float64_devices)
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32, torch.bfloat16])
+def test_2d_block_in_binary64(device, dtype):
+    x = _data(device, dtype=dtype, shape=(7, 11))
+    sq = ScaledQuant(
+        OFP8_E4M3,
+        granularity="block",
+        block_size=(3, 5),
+        carrier=torch.float64,
+    )
+    got = sq(x)
+    want = _tile_reference_2d(x, sq, 3, 5, (-2, -1))
+    assert got.dtype is dtype
+    assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("device", available_devices)
+def test_2d_block_special_values_isolated_to_their_tile(device):
+    """A zero, Inf, or NaN tile falls back to scale=1 for that tile only,
+    matching per-tile ``ScaledQuant`` while sibling tiles keep scaling."""
+    x = _data(device, shape=(8, 8)) * 1000.0
+    x[:4, :4] = 0.0  # all-zero tile
+    x[:4, 4:] = 1000.0
+    x[0, 4] = float("nan")  # NaN + large finite -> scale=1 -> saturates to 448
+    x[4:, :4] = 1000.0
+    x[4, 0] = float("inf")  # Inf + large finite -> scale=1 -> saturates to 448
+    # x[4:, 4:] stays ordinary finite (~10) and scales normally
+    sq = ScaledQuant(OFP8_E4M3, granularity="block", block_size=(4, 4))
+    got = sq(x)
+    want = _tile_reference_2d(x, sq, 4, 4, (-2, -1))
+    assert _same_bits(got, want)
+    assert torch.equal(got[:4, :4], torch.zeros(4, 4, device=device))
+    assert torch.isnan(got[0, 4])
+    assert torch.all(got[1:4, 4:] == OFP8_E4M3.max_finite)
+    assert torch.all(got[5:, :4] == OFP8_E4M3.max_finite)
+
+
+@pytest.mark.parametrize("device", available_devices)
+def test_2d_square_tile_is_transpose_invariant(device):
+    """Square 2D tiles cover identical sets of elements along both matrix axes,
+    so ``sq(W).T`` and ``sq(W.T)`` are bit-identical in deterministic modes."""
+    w = _data(device, shape=(11, 13))
+    sq = ScaledQuant(OFP8_E4M3, granularity="block", block_size=(4, 4))
+    assert torch.equal(sq(w).T, sq(w.T))
+
+
+@pytest.mark.parametrize("device", available_devices)
+def test_2d_block_qlinear_recompute_and_compile(device):
+    """DeepSeek-V3-style ``1x128`` activations + ``128x128`` weights work in
+    ``QLinear`` with backward recompute (including SR) and ``torch.compile``."""
+    a_q = ScaledQuant(OFP8_E4M3, granularity="block", block_size=128)
+    w_q = ScaledQuant(OFP8_E4M3, granularity="block", block_size=(128, 128))
+    w_q_sr = ScaledQuant(
+        BinaryK(8, 4, prng_bits=8, saturation=SAT),
+        SR,
+        granularity="block",
+        block_size=(16, 16),
+    )
+
+    kept = _step("linear", device, _formats("linear", w_q_sr, flags=(False, False)))
+    again = _step("linear", device, _formats("linear", w_q_sr, flags=(True, True)))
+    _equal(kept, again)
+
+    layer = QLinear(130, 132).to(device)
+    layer.formats.input_quant = a_q
+    layer.formats.weight_quant = w_q
+    x = _data(device, shape=(4, 130)).requires_grad_(True)
+    eager = layer(x)
+    torch._dynamo.reset()
+    compiled = torch.compile(layer, backend="aot_eager", fullgraph=True)(x)
+    assert torch.equal(eager, compiled)
+
+    if device == "cuda":
+        w_det = layer.weight.detach()
+        torch._dynamo.reset()
+        ind = torch.compile(w_q, fullgraph=True)(w_det)
+        # Inductor's float32 division by the scale can differ from eager's by 1 ULP.
+        torch.testing.assert_close(ind, w_q(w_det), rtol=2**-20, atol=0)
+        w_q_p2 = ScaledQuant(OFP8_E4M3, granularity="block", block_size=(128, 128), pow2=True)
+        torch._dynamo.reset()
+        assert torch.equal(torch.compile(w_q_p2, fullgraph=True)(w_det), w_q_p2(w_det))
+
+
+@pytest.mark.parametrize(
+    "kwargs,error",
+    [
+        (dict(granularity="block", block_size=(0, 4)), ValueError),
+        (dict(granularity="block", block_size=(4, -1)), ValueError),
+        (dict(granularity="block", block_size=(4,)), ValueError),
+        (dict(granularity="block", block_size=(4, 4, 4)), ValueError),
+        (dict(granularity="block", block_size=(True, 4)), ValueError),
+        (dict(granularity="block", block_size=(4, 4), axis=-1), ValueError),
+        (dict(granularity="block", block_size=(4, 4), axis=(0, 0)), ValueError),
+        (dict(granularity="block", block_size=(4, 4), axis=(0, 1, 2)), ValueError),
+        (dict(granularity="block", block_size=(4, 4), axis=(True, 1)), ValueError),
+        (dict(granularity="block", block_size=4, axis=(-2, -1)), ValueError),
+        (dict(granularity="row", axis=(-2, -1)), ValueError),
+        (dict(granularity="tensor", axis=(-2, -1)), ValueError),
+    ],
+)
+def test_2d_block_construction_errors(kwargs, error):
+    with pytest.raises(error):
+        ScaledQuant(E4M3_SAT, **kwargs)
+
+
+def test_2d_block_runtime_errors_and_empty():
+    sq = ScaledQuant(OFP8_E4M3, granularity="block", block_size=(4, 4))
+    with pytest.raises(ValueError, match="rank >= 2"):
+        sq(torch.randn(8))
+    with pytest.raises(ValueError, match="same dimension"):
+        ScaledQuant(OFP8_E4M3, granularity="block", block_size=(4, 4), axis=(0, -2))(
+            torch.randn(8, 8)
+        )
+    with pytest.raises(IndexError, match="out of range"):
+        ScaledQuant(OFP8_E4M3, granularity="block", block_size=(4, 4), axis=(0, 3))(
+            torch.randn(8, 8)
+        )
+    empty = torch.empty(0, 8)
+    assert sq(empty).shape == (0, 8)
