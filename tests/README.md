@@ -40,7 +40,7 @@ Layer, GEMM, reduction, and activation tests follow a three-tier structure:
 - **Tier 2 (Statistical):** Realistic low-bit formats checked for finiteness and high cosine similarity / unbiased stochastic means against full-precision PyTorch.
 - **Tier 3 (Bit-Exact Reference):** Independent Python / `Fraction` / `gfloat` / step-by-step references reproducing exact rounding placement, summation order, and overflow/saturation rules word for word.
 
-## Helper & Infrastructure Files (8)
+## Helper & Infrastructure Files
 
 | File | Role |
 | --- | --- |
@@ -53,9 +53,9 @@ Layer, GEMM, reduction, and activation tests follow a three-tier structure:
 | `fixedpoint_gemm_reference.py` | Exact `Fraction`-based step-by-step reference for fixed-point GEMM and stochastic rounding. |
 | `models.py` | Small Hugging Face–style transformer/vision models (Llama, GPT-2, ViT) used by instrumentation and compile tests. |
 
-## Test File Catalog (78)
+## Test File Catalog
 
-### Elementwise Quantizers & Number Formats (15)
+### Elementwise Quantizers & Number Formats
 
 | File | What It Tests |
 | --- | --- |
@@ -75,7 +75,7 @@ Layer, GEMM, reduction, and activation tests follow a three-tier structure:
 | `test_unsigned_zero.py` | P3109 unsigned-zero invariant (no `-0.0` returned by quantizers, GEMMs, or block ops). |
 | `test_format_limits.py` | Carrier range/precision validation, `FormatRangeWarning`, and narrow-storage checks (`check_*_carrier`, `check_*_storage`). |
 
-### Rounding Modes, RNG & Carrier Semantics (6)
+### Rounding Modes, RNG & Carrier Semantics
 
 | File | What It Tests |
 | --- | --- |
@@ -86,7 +86,7 @@ Layer, GEMM, reduction, and activation tests follow a three-tier structure:
 | `test_cast_fast_paths.py` | CPU vs. CUDA bit-for-bit parity across Veltkamp float fast paths and integer fallback paths in binary32 and binary64. |
 | `test_cpu_simd.py` | CPU SIMD (AVX2/NEON) vector loops matching scalar reference loops word for word. |
 
-### GEMM, Accumulators & Fixed-Point Arithmetic (12)
+### GEMM, Accumulators & Fixed-Point Arithmetic
 
 | File | What It Tests |
 | --- | --- |
@@ -103,7 +103,7 @@ Layer, GEMM, reduction, and activation tests follow a three-tier structure:
 | `test_regblock_extended.py` | CUDA vs. CPU bit-for-bit parity for register-blocked SuperFP, block-format, fixed-point and directed binaryK GEMMs, implicit-GEMM `QConv1d/2d/3d`, and the M == 1 GEMV under `qsum`/`qmean`. |
 | `test_regblock_gates.py` | CUDA vs. CPU bit-for-bit parity at shapes past the fast kernels' launch gates (partial tiles, float4 loads, transposed, misaligned, batched broadcast, float16/bfloat16; NaN, infinity and wide-range data), each case checking through `torch.profiler` that the kernel it names ran. |
 
-### Block Formats & Rotations (6)
+### Block Formats & Rotations
 
 | File | What It Tests |
 | --- | --- |
@@ -114,7 +114,7 @@ Layer, GEMM, reduction, and activation tests follow a three-tier structure:
 | `test_freeze_packed.py` | `freeze_packed_` weight-only packed `QLinear` inference, memory savings, serialization, and parity. |
 | `test_rotation.py` | `Hadamard` and `hadamard_rotate` orthogonality, padding, inverse, autograd, `GemmFormats.rotation`, and `Recipe` integration. |
 
-### Layers, Pointwise, Activations, Norms & Attention (14)
+### Layers, Pointwise, Activations, Norms & Attention
 
 | File | What It Tests |
 | --- | --- |
@@ -133,7 +133,7 @@ Layer, GEMM, reduction, and activation tests follow a three-tier structure:
 | `test_attention.py` | `qattention`, `QMultiheadAttention`, and `AttentionFormats` against PyTorch attention forward & backward. |
 | `test_flash_attention.py` | Tiled online-softmax `FlashFormats` attention (causal, mask, dropout, GQA, backward) against exact reference. |
 
-### High-Level API, Recipes, Instrumentation & Event Counting (10)
+### High-Level API, Recipes, Instrumentation & Event Counting
 
 | File | What It Tests |
 | --- | --- |
@@ -148,7 +148,7 @@ Layer, GEMM, reduction, and activation tests follow a three-tier structure:
 | `test_counted_gemm.py` | Counted GEMM and conv twins (`MPTORCH_COUNTING=1`) across algorithms, fixed point, SR, and MPS parity. |
 | `test_simulate_events.py` | `simulate(..., events=True)` end-to-end event aggregation by site, pass, and role. |
 
-### `torch.compile`, TorchInductor, Meta Kernels & Dispatch Integrity (7)
+### `torch.compile`, TorchInductor, Meta Kernels & Dispatch Integrity
 
 | File | What It Tests |
 | --- | --- |
@@ -160,7 +160,7 @@ Layer, GEMM, reduction, and activation tests follow a three-tier structure:
 | `test_compile_instrument.py` | `simulate` and converted models (Llama, GPT-2, ViT) compiling in fullgraph under `torch.compile`. |
 | `test_inductor_lowering.py` | Custom TorchInductor lowerings for elementwise quantizers (bit-for-bit parity and horizontal/vertical fusion). |
 
-### Optional Triton CUDA Kernels (6)
+### Optional Triton CUDA Kernels
 
 | File | What It Tests |
 | --- | --- |
@@ -171,7 +171,7 @@ Layer, GEMM, reduction, and activation tests follow a three-tier structure:
 | `test_triton_contraction.py` | The bit-exact Triton modules run again in a child process with Triton's default FP contraction on, which `conftest.py` turns off for the suite. |
 | `test_triton_hadamard.py` | Single-kernel Triton Hadamard rotation and fused rotated quantization parity, VRAM savings, `opcheck`, and `torch.compile`. |
 
-### Apple Silicon MPS Backend Parity (2)
+### Apple Silicon MPS Backend Parity
 
 | File | What It Tests |
 | --- | --- |

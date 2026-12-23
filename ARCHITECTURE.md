@@ -271,7 +271,7 @@ reuses the kernel. `simulate` (section 8) enters at hop 2 from an intercepted
 | `mptorch/csrc/autograd_ops.cpp` | The kernels registered at the autograd level (section 5). |
 | `mptorch/csrc/common/` | Header-only numerics shared by every backend: casts, policies, Args structs, the host-side drivers. |
 | `mptorch/csrc/cpu/`, `cuda/`, `mps/`, `meta/` | One directory per backend: entry points, kernels, registrations. `cpu/inst/` and `cuda/inst/` hold the kernels' explicit instantiations. |
-| `tests/` | The pytest suite (76 test modules + 8 shared helpers, cataloged in `tests/README.md`). |
+| `tests/` | The pytest suite and its shared helpers, cataloged in `tests/README.md`. |
 | `docs/` | The Sphinx site. Every code block in it is a script under `docs/snippets/` with its recorded output. |
 | `dev/benchmarks/` | Tools that check and measure the shipped code outside pytest: exhaustive sweeps, build-to-build gates, timings. Its `README.md` is the index. |
 | `examples/` | Scripts that apply recipes to pretrained models (GPT-2 perplexity, vision models). |
@@ -391,8 +391,8 @@ redispatches below the autograd keys. Inside a `torch.autograd.Function`'s forwa
 grad mode is off, which is why the layers call straight through.
 
 **Operators that write their argument.** The in-place quantizers
-(`binaryK_quant_`, `superfp_quant_`, `fixedpoint_quant_`, `block_quant_`) follow
-three rules:
+(`binaryK_quant_`, `ocp_quant_`, `superfp_quant_`, `fixedpoint_quant_`,
+`block_quant_`) follow three rules:
 
 - The schema marks the argument `Tensor(a!)` and **returns nothing**, where
   PyTorch's own in-place operators return their argument. A custom operator that
@@ -872,9 +872,9 @@ flowchart TD
 *Fig. 7. The lifecycle of a format, from the value a user writes to the constants
 a cast reads.*
 
-**Formats are frozen dataclasses.** `BinaryK`, `SuperFP`, `FixedPoint` and
-`BlockFormat` (`number/`) hold exactly the parameters their kernels need and hash
-by value. The modes are enums (`number/modes.py`), mirrored in `common/modes.h`.
+**Formats are frozen dataclasses.** `BinaryK`, `OCPFloat`, `SuperFP`,
+`FixedPoint` and `BlockFormat` (`number/`) hold exactly the parameters their
+kernels need and hash by value. The modes are enums (`number/modes.py`), mirrored in `common/modes.h`.
 Semantics follow the IEEE P3109 draft; `docs/source/concepts.rst`, "Relation to
 IEEE P3109", states the correspondence.
 
@@ -1235,7 +1235,9 @@ that computes `ScaledQuant` scales on-device without host sync or subnormal
 flushing. On CUDA, last-axis rowwise (including wide rows) and blockwise
 `ScaledQuant` calls further fuse the amax reduction and quantizer cast into a
 single **1-pass** kernel (`*_quant_scaled_1pass` in `cuda/scaled_quant.cuh`,
-`cuda/ocp_scaled_kernel.cu`, `cuda/superfp_scaled_kernel.cu`). On the CPU, the
+`cuda/ocp_scaled_kernel.cu`, `cuda/superfp_scaled_kernel.cu`). Two-dimensional
+tiles (`block_size=(rows, cols)`) and any other axis run as separate passes over
+the same `_compute_scale` (`ScaledQuant._unfused_call`). On the CPU, the
 fused pointwise (`cpu/pointwise_kernel.h`) and scaled
 quantizer (`cpu/scaled_quant_kernel.cpp`) kernels decouple storage dtypes from
 rounding-mode instantiations: they instantiate once per carrier (`float` or
@@ -1484,7 +1486,7 @@ references.
   `tests/test_stochastic_rounding.py`). `tests/test_binaryk_p3109.py` checks `BinaryK` against a transcription of the
 P3109 text, and `gfloat` serves as a second oracle (`tests/test_ocp_gfloat.py`
 checks exact `OCPFloat` formats against `gfloat`). See `tests/README.md` for
-the full catalog of all 76 test modules (including `test_regblock_extended.py`,
+the full catalog of test modules (including `test_regblock_extended.py`,
 `test_scaled_1pass.py`, `test_inductor_lowering.py`, and `test_triton_*.py`).
 - **Three tiers per layer.** Each layer's test module validates three distinct
   levels:
