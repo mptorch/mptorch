@@ -272,7 +272,7 @@ reuses the kernel. `simulate` (section 8) enters at hop 2 from an intercepted
 | `mptorch/csrc/common/` | Header-only numerics shared by every backend: casts, policies, Args structs, the host-side drivers. |
 | `mptorch/csrc/cpu/`, `cuda/`, `mps/`, `meta/` | One directory per backend: entry points, kernels, registrations. `cpu/inst/` and `cuda/inst/` hold the kernels' explicit instantiations. |
 | `tests/` | The pytest suite and its shared helpers, cataloged in `tests/README.md`. |
-| `docs/` | The Sphinx site. Every code block in it is a script under `docs/snippets/` with its recorded output. |
+| `docs/` | The Sphinx site (`docs/source/`), its recorded snippets (`docs/snippets/`), and tutorial notebooks (`docs/tutorial/`). |
 | `dev/benchmarks/` | Tools that check and measure the shipped code outside pytest: exhaustive sweeps, build-to-build gates, timings. Its `README.md` is the index. |
 | `examples/` | Scripts that apply recipes to pretrained models (GPT-2 perplexity, vision models). |
 | `setup.py`, `pyproject.toml`, `uv.lock` | The build and the environment (section 16). |
@@ -505,7 +505,8 @@ enabled (the default), `_compact_dtype` checks `_QuantSpec.result_stored[0]` to
 see whether the format's entire value set fits losslessly in `float16` or
 `bfloat16`; if so, it saves the 16-bit tensor and widens it back in backward,
 halving saved activation memory (such as `QLinear` inputs) with bit-identical
-gradients. An operand that no requested gradient reads is not saved at all.
+gradients (except NaN payloads, which 16-bit casts canonicalize). An operand
+that no requested gradient reads is not saved at all.
 
 **The straight-through estimator.** A quantizer used as a module
 (`Quantizer`, `quant/modules/quantizer.py`) rounds in the forward pass and, in
@@ -933,8 +934,8 @@ against it (section 17).
 ## 12. One spelling of each cast and three compilers
 
 All of MPTorch's numerics are header-only C++ templates under `common/`:
-the casts of each family (`common/cast_binaryK.h`, `common/cast_superfp.h`,
-`common/cast_fixedpoint.h`), the bit-level helpers they share
+the casts of each family (`common/cast_binaryK.h`, `common/cast_ocp.h`,
+`common/cast_superfp.h`, `common/cast_fixedpoint.h`), the bit-level helpers they share
 (`common/bit_helper.h`), stochastic rounding (`common/stochastic.h`), the mac and
 accumulator policies (`common/gemm_policy.h`, `common/gemm_accumulate.h`) and the
 block-format decode (`common/block_decode.h`). They are
@@ -1230,12 +1231,14 @@ the same random word per element under stochastic rounding. The `*_pwl` operator
 do the same for piecewise-linear tables, and the `*_quant_scaled` operators for
 a quantizer applied at a per-tensor, per-row, or per-block scale, paired with
 the single-pass `_compute_scale` operator (`common/compute_scale.h`,
-`cpu/compute_scale.cpp`, `cuda/compute_scale.cu`, `mps/compute_scale.metal`)
+`cpu/compute_scale.cpp`, `cuda/compute_scale_entry.cpp`,
+`cuda/compute_scale_kernel.cu`, `mps/compute_scale.metal`)
 that computes `ScaledQuant` scales on-device without host sync or subnormal
 flushing. On CUDA, last-axis rowwise (including wide rows) and blockwise
 `ScaledQuant` calls further fuse the amax reduction and quantizer cast into a
 single **1-pass** kernel (`*_quant_scaled_1pass` in `cuda/scaled_quant.cuh`,
-`cuda/ocp_scaled_kernel.cu`, `cuda/superfp_scaled_kernel.cu`). Two-dimensional
+`cuda/binaryK_scaled_kernel.cu`, `cuda/ocp_scaled_kernel.cu`,
+`cuda/superfp_scaled_kernel.cu`, `cuda/fixedpoint_scaled_kernel.cu`). Two-dimensional
 tiles (`block_size=(rows, cols)`) and any other axis run as separate passes over
 the same `_compute_scale` (`ScaledQuant._unfused_call`). On the CPU, the
 fused pointwise (`cpu/pointwise_kernel.h`) and scaled
@@ -1313,11 +1316,13 @@ bit-identical to the scalar code, and the environment variable
   constant-propagate Philox's 4-word refill cadence across all 16 steps.
 - *Dedicated 2D register-blocked `binary32` kernels (`cuda/carrier_sgemm_kernel.cuh`,
   `cuda/inst/{carrier_sgemm,regblock_conv_gemm,regblock_directed_gemm,regblock_gemv}.cu`):*
-  Each thread computes an `8 × 8` (`BM=128, BN=128`) or `4 × 4` (`BM=64, BN=64`)
-  output tile in registers in strict sequential `k = 0..K-1` order, covering
-  carrier-accumulated SGEMMs, `BinaryK` (`RNE`, directed, and `SR`), `SuperFP`,
-  `FixedPoint` (with hardware-directed `RU`/`RD`/`RZ` magic-add casts),
-  block-format GEMMs, implicit-GEMM `QConvNd`, and `M == 1` GEMVs.
+  Each thread computes an `8 × 8` (`BM=128, BN=128`), `4 × 4` (`BM=64, BN=64`),
+  or `4 × 2` (`BM=64, BN=32`) output tile in registers in strict sequential
+  `k = 0..K-1` order, covering deterministic carrier-accumulated SGEMMs,
+  `BinaryK` (`RNE` and directed modes; `SR` stays on the `16 × 16` general
+  kernel), `SuperFP`, `FixedPoint` (with hardware-directed `RU`/`RD`/`RZ`
+  magic-add casts), block-format GEMMs, implicit-GEMM `QConvNd`, and `M == 1`
+  GEMVs.
 - *Optional Triton CUDA backend (`quant/_triton/`):* Loaded lazily when `triton`
   is installed and `MPTORCH_TRITON != 0` (completely bypassed on macOS/CPU-only
   hosts via the zero-Triton `quant/ops/_params.py` split). Provides single-kernel
@@ -1376,8 +1381,8 @@ Apple GPU", states what a user can observe. Two operators have no Metal kernel:
 `cuda/custom_matmul_kernel.cuh`, `cuda/carrier_sgemm_kernel.cuh`,
 `cuda/gemm_backend.cpp`, `quant/_triton/`, `mps/metal_runtime.h`,
 `mps/gemm_backend.h`, `mps/gemm.metal`. Tests: `tests/test_cpu_simd.py`,
-`tests/test_regblock_extended.py`, `tests/test_triton_*.py`,
-`tests/test_mps.py`, `tests/test_devices.py`.
+`tests/test_regblock_extended.py`, `tests/test_regblock_gates.py`,
+`tests/test_triton_*.py`, `tests/test_mps.py`, `tests/test_devices.py`.
 
 ## 16. The build
 
@@ -1487,7 +1492,8 @@ references.
 P3109 text, and `gfloat` serves as a second oracle (`tests/test_ocp_gfloat.py`
 checks exact `OCPFloat` formats against `gfloat`). See `tests/README.md` for
 the full catalog of test modules (including `test_regblock_extended.py`,
-`test_scaled_1pass.py`, `test_inductor_lowering.py`, and `test_triton_*.py`).
+`test_regblock_gates.py`, `test_scaled_1pass.py`, `test_inductor_lowering.py`,
+`test_triton_contraction.py`, and `test_triton_*.py`).
 - **Three tiers per layer.** Each layer's test module validates three distinct
   levels:
   1. *Exact*: with identity quantizers, outputs and gradients must match
@@ -1614,4 +1620,4 @@ The touchpoints, in order. Each refers back to the section that explains it.
 | **Recipe** | A set of rules assigning formats to a model's operations by kind and module name. |
 | **Spec** | A resolved call: the operator, its argument tuple, and the findings of its formats (`_GemmSpec`, `_QuantSpec`). |
 | **Storage dtype** | The PyTorch dtype of the tensor a result is stored in, possibly narrower than the carrier. |
-| **Tile** | A block of the output computed together: 32 x 32 on the CPU, 16 x 16 on CUDA (and 16 x 16, 32 x 32, or 64 x 32 on MPS when 2D register blocking is active). |
+| **Tile** | A block of the output computed together: 32 x 32 on the CPU, 16 x 16 on CUDA (and 64 x 32, 64 x 64, or 128 x 128 on CUDA's register-blocked `binary32` kernels; 16 x 16, 32 x 32, or 64 x 32 on MPS when 2D register blocking is active). |
